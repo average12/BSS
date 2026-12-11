@@ -45,7 +45,6 @@ IAudioPolicyConfigFactoryWin11 : public IInspectable {
     virtual HRESULT STDMETHODCALLTYPE _slot22() = 0;
     virtual HRESULT STDMETHODCALLTYPE _slot23() = 0;
     virtual HRESULT STDMETHODCALLTYPE _slot24() = 0;
-    virtual HRESULT STDMETHODCALLTYPE _slot25() = 0;
     virtual HRESULT STDMETHODCALLTYPE SetPersistedDefaultAudioEndpoint(
         DWORD processId, EDataFlow flow, ERole role, HSTRING deviceId) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetPersistedDefaultAudioEndpoint(
@@ -626,10 +625,10 @@ bool SessionRouter::testPolicyConfigAvailable() {
     if (SUCCEEDED(hr)) {
         ComPtr<IAudioPolicyConfigFactoryWin11> fac11;
         if (SUCCEEDED(RoGetActivationFactory(hClass, __uuidof(IAudioPolicyConfigFactoryWin11), reinterpret_cast<void**>(fac11.GetAddressOf()))) && fac11) {
-            HSTRING outDev = nullptr;
-            HRESULT hrGet = invokeGetPersistedWin11(fac11.Get(), GetCurrentProcessId(), &outDev);
-            if (outDev) WindowsDeleteString(outDev);
-            available = SUCCEEDED(hrGet) || hrGet == HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+            // Activation factory QI for Win11 AudioPolicyConfig IID succeeded -> per-app routing supported!
+            // (Avoid calling GetPersistedDefaultAudioEndpoint on selfPid here since a fresh process with no
+            // audio session returns E_INVALIDARG on Win11!)
+            available = true;
         } else {
             ComPtr<IAudioPolicyConfigFactoryWin10> fac10;
             if (SUCCEEDED(RoGetActivationFactory(hClass, __uuidof(IAudioPolicyConfigFactoryWin10), reinterpret_cast<void**>(fac10.GetAddressOf()))) && fac10) {

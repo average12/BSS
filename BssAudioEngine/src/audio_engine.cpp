@@ -178,6 +178,7 @@ bool AudioEngine::init(int32_t sampleRate, int32_t bufferFrames) {
     running_.store(true, std::memory_order_release);
 
     sessionRouter_.startDeviceWatcher();
+    policyConfigSupported_ = sessionRouter_.testPolicyConfigAvailable();
     mixerThread_ = std::thread(&AudioEngine::mixerThreadMain, this);
     discoveryThread_ = std::thread(&AudioEngine::discoveryThreadMain, this);
     return true;
@@ -200,6 +201,8 @@ void AudioEngine::shutdown() {
 
     {
         std::lock_guard<std::mutex> lk(stateMutex_);
+        autoRoutedPidTargets_.clear();
+        usbSinkExcludedPids_.clear();
         for (auto& [_, rs] : renderStreams_) {
             if (rs) rs->stop();
         }
@@ -651,10 +654,66 @@ void AudioEngine::discoveryThreadMain() {
             // streaming to any BSS Virtual Channel Sink, we MUST exclude that PID & process tree from
             // Process Loopback across ALL channels to guarantee zero double-audio / echo!
             std::unordered_map<std::wstring, int32_t> usbSinkEpToCh;
+            std::unordered_map<int32_t, std::wstring> chToUsbSinkEp;
             for (const auto& [chId, ch] : channels_) {
                 if (ch && ch->usbSinkEnabled) {
                     std::wstring ep = usbMicServer_.getChannelSinkEndpointId(chId);
-                    if (!ep.empty()) usbSinkEpToCh[toLowerW(ep)] = chId;
+                    if (!ep.empty()) {
+                        usbSinkEpToCh[toLowerW(ep)] = chId;
+                        chToUsbSinkEp[chId] = ep;
+                    }
+                }
+            }
+
+            // Collect all process names explicitly claimed by BSS_SRC_APPS channels + map proc -> target USB sink.
+            // Auto-routing each assigned app's Windows Per-App Default Endpoint (eConsole/eMultimedia) directly
+            // into its channel's "<Channel> (BSS Virtual Audio)" sink (just like Elgato Wave Link!):
+            //   1. Ensures Discord APPLICATION audio (videos, chimes, pings, streams) flows cleanly into its
+            //      assigned channel while Discord CALL/VOICE audio independently follows Discord's Voice & Video
+            //      Output Device — allowing BOTH to be heard cleanly (together OR on separate channels!) with ZERO echo!
+            //   2. Eliminates Process Loopback & 1-second idle-resume lag on assigned apps (Browser, Music, Game, Discord).
+            std::unordered_set<std::wstring> claimedProcs;
+            std::unordered_map<std::wstring, std::wstring> procToTargetSinkEp;
+            for (const auto& [chId, ch] : channels_) {
+                if (ch && ch->sourceType == BSS_SRC_APPS) {
+                    auto epIt = chToUsbSinkEp.find(chId);
+                    const std::wstring targetEp = (epIt != chToUsbSinkEp.end()) ? epIt->second : L"";
+                    for (const auto& pn : ch->processNamesLower) {
+                        claimedProcs.insert(pn);
+                        if (!targetEp.empty()) {
+                            procToTargetSinkEp[pn] = targetEp;
+                        }
+                    }
+                }
+            }
+
+            if (policyConfigSupported_) {
+                std::unordered_set<uint32_t> desiredRoutedPids;
+                for (const auto& s : sessions) {
+                    if (s.pid == 0 || s.processName.empty()) continue;
+                    auto pit = procToTargetSinkEp.find(s.processName);
+                    if (pit == procToTargetSinkEp.end()) continue;
+                    desiredRoutedPids.insert(s.pid);
+                    const std::wstring& targetEp = pit->second;
+                    auto rtIt = autoRoutedPidTargets_.find(s.pid);
+                    if (rtIt == autoRoutedPidTargets_.end() || toLowerW(rtIt->second) != toLowerW(targetEp)) {
+                        routeCmds.emplace_back(s.pid, targetEp);
+                        autoRoutedPidTargets_[s.pid] = targetEp;
+                    }
+                }
+                // If an app was unassigned from all BSS_SRC_APPS channels while still running, restore to Windows Default
+                for (auto it = autoRoutedPidTargets_.begin(); it != autoRoutedPidTargets_.end();) {
+                    const uint32_t pid = it->first;
+                    bool stillInSessions = false;
+                    for (const auto& s : sessions) {
+                        if (s.pid == pid) { stillInSessions = true; break; }
+                    }
+                    if (stillInSessions && desiredRoutedPids.count(pid) == 0) {
+                        routeCmds.emplace_back(pid, L"");
+                        it = autoRoutedPidTargets_.erase(it);
+                    } else {
+                        ++it;
+                    }
                 }
             }
 
@@ -674,16 +733,6 @@ void AudioEngine::discoveryThreadMain() {
                 }
             }
             usbSinkExcludedPids_ = usbSinkRoutedPids;
-
-            // Collect all process names explicitly claimed by BSS_SRC_APPS channels
-            std::unordered_set<std::wstring> claimedProcs;
-            for (const auto& [_, ch] : channels_) {
-                if (ch && ch->sourceType == BSS_SRC_APPS) {
-                    for (const auto& pn : ch->processNamesLower) {
-                        claimedProcs.insert(pn);
-                    }
-                }
-            }
 
             // Determine the primary monitored output device ID (for Direct Mode zero-echo volume control)
             std::wstring primaryMonDev = monitorDeviceId_;
@@ -819,10 +868,12 @@ void AudioEngine::discoveryThreadMain() {
                     }
                 }
 
-                // Prune dead or inactive Process Loopback streams to keep RAM & CPU ultra-low
+                // Keep Process Loopback streams WARM for any matched PID whose WASAPI session still exists
+                // (not only while actively playing!) — idle event-driven capture streams use ~0.00% CPU
+                // and eliminate the 1-second lag when an idle channel starts playing again!
                 for (auto pit = ch->procCaptures.begin(); pit != ch->procCaptures.end();) {
                     const uint32_t pid = pit->first;
-                    const bool keep = activePids.count(pid) > 0 && needsLoopbackForPid(pid) &&
+                    const bool keep = matchedPids.count(pid) > 0 && needsLoopbackForPid(pid) &&
                                       pit->second && !pit->second->hasFailed();
                     if (!keep) {
                         if (pit->second) pit->second->stop();
@@ -832,9 +883,18 @@ void AudioEngine::discoveryThreadMain() {
                     }
                 }
 
-                // Spawn Process Loopback streams only for actively playing PIDs that need it (cap at 4 PIDs per channel)
+                // Spawn Process Loopback streams for matched PIDs that need it (prefer active first, cap 6/channel)
                 for (uint32_t pid : activePids) {
-                    if (ch->procCaptures.size() >= 4) break;
+                    if (ch->procCaptures.size() >= 6) break;
+                    if (ch->procCaptures.find(pid) == ch->procCaptures.end() && needsLoopbackForPid(pid)) {
+                        auto cap = std::make_unique<WasapiCaptureStream>(
+                            CaptureKind::ProcessLoopback, L"", pid, sampleRate_);
+                        cap->start();
+                        ch->procCaptures[pid] = std::move(cap);
+                    }
+                }
+                for (uint32_t pid : matchedPids) {
+                    if (ch->procCaptures.size() >= 6) break;
                     if (ch->procCaptures.find(pid) == ch->procCaptures.end() && needsLoopbackForPid(pid)) {
                         auto cap = std::make_unique<WasapiCaptureStream>(
                             CaptureKind::ProcessLoopback, L"", pid, sampleRate_);
@@ -882,10 +942,10 @@ void AudioEngine::discoveryThreadMain() {
             sessionRouter_.applySessionVolume(cmd.pid, cmd.endpointId, cmd.volume, cmd.muted);
         }
 
-        // Sleep up to 1000ms (85% less idle COM polling!) or wake instantly on slider/topology change
+        // Sleep up to 350ms (fast discovery for newly-launched apps while staying <0.05% CPU) or wake instantly
         {
             std::unique_lock<std::mutex> wlk(discoveryWakeMutex_);
-            discoveryWakeCv_.wait_for(wlk, std::chrono::milliseconds(1000), [&]() {
+            discoveryWakeCv_.wait_for(wlk, std::chrono::milliseconds(350), [&]() {
                 return discoveryWakeFlag_ || stopRequested_.load(std::memory_order_acquire);
             });
             discoveryWakeFlag_ = false;

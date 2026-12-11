@@ -100,6 +100,8 @@ struct UsbMicServer::MicSlot {
 
     // Lock-free 48kHz stereo ring buffer (~340ms capacity)
     StereoRingBuffer ring{16384};
+    bool sinkPrimed = false;
+    bool sinkNeedsFadeIn = true;
 
     // USB streaming state
     std::atomic<uint8_t> configuration{0};
@@ -720,32 +722,65 @@ bool UsbMicServer::pullChannelSinkAudio(int32_t channelId, float* dstInterleaved
     if (!slot || !slot->attached.load(std::memory_order_relaxed)) return false;
 
     const size_t avail = slot->ring.availableRead();
-    if (avail == 0 && slot->altSetting1.load(std::memory_order_relaxed) == 0) {
+    const bool altActive = slot->altSetting1.load(std::memory_order_relaxed) != 0;
+    if (avail == 0 && !altActive) {
+        slot->sinkPrimed = false;
+        slot->sinkNeedsFadeIn = true;
         return false;
     }
+
+    // 20ms jitter pre-buffer cushion (~960 frames @ 48kHz) when starting or recovering from underrun:
+    // Windows usbaudio.sys delivers ISO OUT URBs in 10ms bursts; pre-buffering 20ms absorbs ±10ms
+    // USB/mixer clock jitter completely so playback never crackles or drops out!
+    const size_t minPrimeFrames = (engineSampleRate == 48000)
+        ? std::max<size_t>(frames * 2, 960)
+        : std::max<size_t>(static_cast<size_t>(std::ceil(frames * (48000.0 / std::max(engineSampleRate, 8000)))) * 2, 960);
+    if (!slot->sinkPrimed) {
+        if (altActive && avail < minPrimeFrames) {
+            std::memset(dstInterleavedStereo, 0, frames * 2 * sizeof(float));
+            return false;
+        }
+        if (avail == 0) {
+            std::memset(dstInterleavedStereo, 0, frames * 2 * sizeof(float));
+            return false;
+        }
+        slot->sinkPrimed = true;
+        slot->sinkNeedsFadeIn = true;
+    }
+
     if (avail == 0) {
+        slot->sinkPrimed = false;
+        slot->sinkNeedsFadeIn = true;
         std::memset(dstInterleavedStereo, 0, frames * 2 * sizeof(float));
         return false;
     }
 
-    // Keep latency tight (~15-35ms): trim backlog if > 50ms accumulated
-    if (avail > 2400) {
-        slot->ring.discard(avail - 1200);
+    // Generous 100ms drift ceiling (4800 frames) before trimming to 35ms (1680 frames):
+    // Windows usbaudio.sys normally keeps 30-60ms of ISO OUT URBs in flight, so trimming at 50ms
+    // caused audible mid-speech chops!
+    if (avail > 4800) {
+        slot->ring.discard(avail - 1680);
+        slot->sinkNeedsFadeIn = true;
     }
 
+    size_t outValidFrames = 0;
     if (engineSampleRate == 48000) {
         const size_t got = slot->ring.read(dstInterleavedStereo, frames);
         if (got < frames) {
             std::memset(dstInterleavedStereo + got * 2, 0, (frames - got) * 2 * sizeof(float));
+            slot->sinkPrimed = false;
         }
-        return got > 0;
+        outValidFrames = got;
     } else {
         // Lightweight linear resample from 48kHz USB sink -> engineSampleRate
         const double step = 48000.0 / static_cast<double>(std::max(engineSampleRate, 8000));
         const size_t needIn = std::min<size_t>(2048, static_cast<size_t>(std::ceil(frames * step)) + 2);
         float src[4096];
         const size_t got = slot->ring.read(src, needIn);
-        if (got == 0) return false;
+        if (got == 0) {
+            slot->sinkPrimed = false;
+            return false;
+        }
         double ph = 0.0;
         for (size_t i = 0; i < frames; ++i) {
             const size_t i0 = std::min<size_t>(static_cast<size_t>(ph), got - 1);
@@ -755,8 +790,31 @@ bool UsbMicServer::pullChannelSinkAudio(int32_t channelId, float* dstInterleaved
             dstInterleavedStereo[i * 2 + 1] = src[i0 * 2 + 1] + (src[i1 * 2 + 1] - src[i0 * 2 + 1]) * frac;
             ph += step;
         }
-        return true;
+        if (got < needIn) slot->sinkPrimed = false;
+        outValidFrames = frames;
     }
+
+    // Smooth 1ms (48-sample) anti-click fade-in on stream start/recovery and fade-out on tail/underrun
+    if (slot->sinkNeedsFadeIn && outValidFrames > 0) {
+        const size_t fade = std::min<size_t>(outValidFrames, 48);
+        for (size_t i = 0; i < fade; ++i) {
+            const float g = static_cast<float>(i) / static_cast<float>(fade);
+            dstInterleavedStereo[i * 2] *= g;
+            dstInterleavedStereo[i * 2 + 1] *= g;
+        }
+        slot->sinkNeedsFadeIn = false;
+    }
+    if (!slot->sinkPrimed && outValidFrames > 0) {
+        const size_t fade = std::min<size_t>(outValidFrames, 48);
+        for (size_t i = 0; i < fade; ++i) {
+            const size_t idx = outValidFrames - fade + i;
+            const float g = 1.0f - static_cast<float>(i) / static_cast<float>(fade);
+            dstInterleavedStereo[idx * 2] *= g;
+            dstInterleavedStereo[idx * 2 + 1] *= g;
+        }
+        slot->sinkNeedsFadeIn = true;
+    }
+    return outValidFrames > 0;
 }
 
 bool UsbMicServer::isChannelSinkStreaming(int32_t channelId, uint64_t holdMs, bool fallbackIfContended) const {
@@ -1184,9 +1242,9 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
                 int64_t wait100ns = static_cast<int64_t>((static_cast<double>(remTicks) / static_cast<double>(qpf.QuadPart)) * 1e7);
                 if (wait100ns > 500) {
                     LARGE_INTEGER due{};
-                    due.QuadPart = -std::min<int64_t>(wait100ns, 500000); // cap 50ms
+                    due.QuadPart = -std::min<int64_t>(wait100ns, 1500000); // cap 150ms so 4-6 queued URBs never complete early
                     SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-                    WaitForSingleObject(timer, 50);
+                    WaitForSingleObject(timer, 150);
                 }
             }
             if (!connAlive.load(std::memory_order_acquire)) break;
@@ -1329,6 +1387,8 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
                         slot->configuration.store(static_cast<uint8_t>(wVal), std::memory_order_relaxed);
                         slot->altSetting1.store(0, std::memory_order_relaxed);
                         slot->ring.clear();
+                        slot->sinkPrimed = false;
+                        slot->sinkNeedsFadeIn = true;
                         isoClockInit = false;
                         break;
                     case 0x08: inPayload = { slot->configuration.load(std::memory_order_relaxed) }; break;
@@ -1338,6 +1398,8 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
                             const uint8_t oldAlt = slot->altSetting1.exchange(newAlt, std::memory_order_relaxed);
                             if (newAlt == 0) {
                                 slot->ring.clear();
+                                slot->sinkPrimed = false;
+                                slot->sinkNeedsFadeIn = true;
                             } else if (slot->isPlaybackSink) {
                                 slot->lastIsoOutTickMs.store(GetTickCount64(), std::memory_order_relaxed);
                                 if (oldAlt == 0) notifySinkStateChanged();

@@ -361,7 +361,7 @@ void WasapiCaptureStream::threadMain() {
 
     while (!stopRequested_.load(std::memory_order_acquire)) {
         if (useEvent) {
-            WaitForSingleObject(sampleEvent, 25);
+            WaitForSingleObject(sampleEvent, 50);
         } else {
             Sleep(5);
         }

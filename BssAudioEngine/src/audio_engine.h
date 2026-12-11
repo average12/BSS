@@ -194,6 +194,9 @@ private:
     // PIDs currently streaming directly into a BSS Virtual Channel Playback Sink ("Discord (BSS Virtual Audio)", etc.)
     // Excluded from Windows Process Loopback across ALL channels so audio can never be captured twice!
     std::unordered_set<uint32_t> usbSinkExcludedPids_;
+    // Tracks per-app Windows Default Endpoint routes applied automatically for BSS_SRC_APPS channels -> USB channel sinks
+    bool policyConfigSupported_ = false;
+    std::unordered_map<uint32_t, std::wstring> autoRoutedPidTargets_;
 
     // Shared render streams keyed by Windows endpoint device ID
     std::unordered_map<std::wstring, std::unique_ptr<WasapiRenderStream>> renderStreams_;
