@@ -983,9 +983,22 @@ void UsbMicServer::attachWorker(std::shared_ptr<MicSlot> slot) {
                     }
                 }
                 if (savedPhysicalDefaultRender_.empty()) {
-                    // If current default was already a virtual device (e.g. Elgato), preserve current default!
+                    // Preserve current default ONLY if it isn't a dead/legacy virtual cable!
                     const std::wstring curDefR = router_.getDefaultRenderEndpointId();
-                    if (!curDefR.empty()) {
+                    bool curIsDeadCable = false;
+                    for (const auto& d : devs) {
+                        if (d.isCapture == 0 && curDefR == d.id) {
+                            std::wstring nm = toUpperW(d.name);
+                            if (nm.find(L"CABLE INPUT") != std::wstring::npos ||
+                                nm.find(L"VB-AUDIO") != std::wstring::npos ||
+                                nm.find(L"VIRTUAL AUDIO CABLE") != std::wstring::npos ||
+                                nm.find(L"BSS VIRTUAL") != std::wstring::npos) {
+                                curIsDeadCable = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (!curDefR.empty() && !curIsDeadCable) {
                         savedPhysicalDefaultRender_ = curDefR;
                     } else {
                         for (const auto& d : devs) {

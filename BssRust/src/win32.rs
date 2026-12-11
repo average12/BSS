@@ -11,8 +11,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, SetProcessWorkingSetSize,
-    WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes,
+    OpenEventW, SetEvent, SetProcessWorkingSetSize, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
@@ -52,6 +52,21 @@ pub struct HotkeySpec {
     pub combo: String,
 }
 
+const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+const SHUTTING_DOWN_EVENT_NAME: &str = "BettterSoundSystem_ShuttingDown_Event";
+
+fn signal_shutting_down_event() {
+    let ev_name = to_wide_null(SHUTTING_DOWN_EVENT_NAME);
+    unsafe {
+        let h = CreateEventW(std::ptr::null(), 1, 1, ev_name.as_ptr());
+        if !h.is_null() {
+            let _ = SetEvent(h);
+            // Keep handle alive until process exits so a quickly re-launched instance sees it!
+            let _ = Box::leak(Box::new(h as usize));
+        }
+    }
+}
+
 pub struct SingleInstanceGuard {
     handle: HANDLE,
 }
@@ -65,6 +80,18 @@ impl SingleInstanceGuard {
         }
         let err = unsafe { GetLastError() };
         if err == ERROR_ALREADY_EXISTS {
+            // If the user exited and immediately reopened the app while the previous instance is still
+            // detaching virtual USB ports (~1-2s), wait cleanly for the previous instance to finish!
+            let ev_name = to_wide_null(SHUTTING_DOWN_EVENT_NAME);
+            let h_ev = unsafe { OpenEventW(SYNCHRONIZE_ACCESS, 0, ev_name.as_ptr()) };
+            if !h_ev.is_null() {
+                unsafe { CloseHandle(h_ev) };
+                let wait = unsafe { WaitForSingleObject(h, 8_000) };
+                if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                    return Some(Self { handle: h });
+                }
+            }
+
             let msg_name = to_wide_null("BettterSoundSystem_ShowExistingWindow");
             let msg = unsafe { RegisterWindowMessageW(msg_name.as_ptr()) };
             if msg != 0 {
@@ -145,7 +172,11 @@ pub fn set_restore_routes_on_exit(val: bool) {
 /// Returns true to the first caller (either main UI thread or hidden-tray exit thread) so clean
 /// shutdown executes exactly once without racing.
 pub fn claim_shutdown() -> bool {
-    !SHUTDOWN_CLAIMED.swap(true, Ordering::AcqRel)
+    let won = !SHUTDOWN_CLAIMED.swap(true, Ordering::AcqRel);
+    if won {
+        signal_shutting_down_event();
+    }
+    won
 }
 
 pub fn mark_shutdown_complete() {
@@ -157,6 +188,7 @@ pub fn mark_shutdown_complete() {
 /// `App::update()` cannot wake up).
 fn trigger_tray_exit(hwnd: HWND) {
     EXIT_REQUESTED.store(true, Ordering::Release);
+    signal_shutting_down_event();
     unsafe {
         // Remove tray icon and unregister hotkeys immediately for instant visual feedback
         unregister_all_hotkeys(hwnd);

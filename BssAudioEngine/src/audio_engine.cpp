@@ -195,10 +195,39 @@ void AudioEngine::shutdown() {
     if (discoveryThread_.joinable()) discoveryThread_.join();
     if (mixerThread_.joinable()) mixerThread_.join();
 
+    // Before detaching BSS Virtual Audio USB devices:
+    // 1. If Windows Default Playback is currently one of our BSS virtual channel sinks (e.g. "System (BSS Virtual Audio)"),
+    //    hand Windows Default smoothly back to the user's real monitor headphones so Windows NEVER falls back to a silent
+    //    dead virtual cable ("CABLE Input (Legacy)") when our USB sinks unplug!
+    // 2. Restore persisted per-app routes first so running apps (Edge, Discord, games) follow cleanly to real headphones.
+    {
+        std::wstring monDev;
+        std::vector<std::wstring> bssSinks;
+        {
+            std::lock_guard<std::mutex> lk(stateMutex_);
+            monDev = monitorDeviceId_;
+            for (const auto& [chId, ch] : channels_) {
+                if (ch && ch->usbSinkEnabled) {
+                    std::wstring ep = usbMicServer_.getChannelSinkEndpointId(chId);
+                    if (!ep.empty()) bssSinks.push_back(toLowerW(ep));
+                }
+            }
+        }
+        if (!monDev.empty()) {
+            const std::wstring curDef = toLowerW(sessionRouter_.getDefaultRenderEndpointId());
+            for (const auto& ep : bssSinks) {
+                if (!curDef.empty() && curDef == ep) {
+                    sessionRouter_.setDefaultRenderEndpoint(monDev);
+                    break;
+                }
+            }
+        }
+    }
+    sessionRouter_.restoreAllRoutedProcesses();
+
     usbMicServer_.stop();
     sessionRouter_.stopDeviceWatcher();
     soundboard_.stopAll();
-    sessionRouter_.restoreAllRoutedProcesses();
 
     {
         std::lock_guard<std::mutex> lk(stateMutex_);

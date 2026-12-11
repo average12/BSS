@@ -460,30 +460,9 @@ std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstri
                     std::wstring endpointId(idStr);
                     CoTaskMemFree(idStr);
 
-                    if (endpointId != silentSinkId) {
-                        ComPtr<IPropertyStore> ps;
-                        if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps)) && ps) {
-                            PROPVARIANT pv;
-                            PropVariantInit(&pv);
-                            bool skipVirtual = false;
-                            if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &pv))) {
-                                if (pv.vt == VT_LPWSTR && pv.pwszVal) {
-                                    std::wstring fn = toLowerW(pv.pwszVal);
-                                    // Skip legacy third-party loopback cables (never BSS Virtual Channel Sinks! AudioEngine
-                                    // MUST see sessions on "<Channel> (BSS Virtual Audio)" so it excludes those PIDs from
-                                    // duplicate Windows Process Loopback capture!).
-                                    if (fn.find(L"vb-audio") != std::wstring::npos ||
-                                        fn.find(L"virtual audio cable") != std::wstring::npos ||
-                                        fn.find(L"cable in 16ch") != std::wstring::npos) {
-                                        skipVirtual = true;
-                                    }
-                                }
-                                PropVariantClear(&pv);
-                            }
-                            if (skipVirtual) continue;
-                        }
-                    }
-
+                    // Scan ALL active render endpoints (including legacy virtual cables if Windows fell back to one!)
+                    // Our own BettterSoundSystem.exe render streams are already excluded via `pid == selfPid` below,
+                    // so apps stranded on a dead cable (e.g. "CABLE Input (Legacy)") are still discovered & routed!
                     IAudioSessionManager2* mgr = nullptr;
                     if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&mgr))) || !mgr) {
                         continue;

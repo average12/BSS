@@ -4,7 +4,7 @@
 
   <Package Name="Bettter Sound System"
            Manufacturer="Bettter Sound System"
-           Version="2.0.13.0"
+           Version="2.0.14.0"
            UpgradeCode="6F4E8C21-9A3B-4D12-B7E6-20A19F8E5C31"
            Scope="perMachine"
            InstallerVersion="500"
