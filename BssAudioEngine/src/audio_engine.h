@@ -77,6 +77,7 @@ struct MixNode {
     float targetGain = 1.0f;
     bool muted = false;
     bool usbMicEnabled = false;
+    bool lastHadAudio = false;
     float currentGain = 1.0f;
 
     std::vector<std::wstring> outputDeviceIds;

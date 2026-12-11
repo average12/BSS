@@ -228,6 +228,10 @@ struct UsbMicServer::MicSlot {
 
         // Keep latency tight (~15-35ms): trim drift if ring accumulates > 40ms (1920 frames)
         const size_t avail = ring.availableRead();
+        if (avail == 0) {
+            std::memset(dst, 0, bytes);
+            return;
+        }
         if (avail > 2400) {
             ring.discard(avail - 1200);
         }
@@ -862,12 +866,10 @@ void UsbMicServer::pushMixAudio(int32_t mixId, const float* interleavedStereo, s
     }
     if (!slot || !slot->attached.load(std::memory_order_relaxed)) return;
 
-    // Keep ring fresh even while waiting for Discord to open the mic (trim old buffered frames cleanly!)
-    if (!slot->altSetting1.load(std::memory_order_relaxed)) {
-        const size_t avail = slot->ring.availableRead();
-        if (avail > 1440) {
-            slot->ring.discard(avail - 960);
-        }
+    // Zero-cost skip when no app (Discord/OBS) is currently capturing this virtual mic (Alt Setting 0)!
+    // (readPcm16 outputs clean silence if ring is empty, and SET_INTERFACE Alt=0 already clears ring.)
+    if (slot->altSetting1.load(std::memory_order_relaxed) == 0) {
+        return;
     }
 
     if (engineSampleRate == 48000) {

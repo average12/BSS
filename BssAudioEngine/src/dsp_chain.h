@@ -31,6 +31,21 @@ struct BiquadFilter {
     void setBandPass(float sr, float freq, float q);
     void setNotch(float sr, float freq, float q);
 
+    inline void processMono(float& x) {
+        const double xL = static_cast<double>(x);
+        const double outL = b0 * xL + z1L;
+        z1L = b1 * xL - a1 * outL + z2L;
+        z2L = b2 * xL - a2 * outL;
+        if (std::abs(z1L) < 1e-24) z1L = 0.0;
+        if (std::abs(z2L) < 1e-24) z2L = 0.0;
+        x = static_cast<float>(outL);
+    }
+
+    inline void syncRightFromLeft() {
+        z1R = z1L;
+        z2R = z2L;
+    }
+
     inline void processStereo(float& l, float& r) {
         const double xL = static_cast<double>(l);
         const double outL = b0 * xL + z1L;
@@ -67,7 +82,11 @@ public:
     static BssDspParams makeDefaultParams();
 
     void prepare(float sampleRate);
-    void setPreferMonoVoice(bool preferMono) { neuralDenoiser_.setPreferMonoVoice(preferMono); }
+    void setPreferMonoVoice(bool preferMono) {
+        preferMonoVoice_.store(preferMono, std::memory_order_relaxed);
+        neuralDenoiser_.setPreferMonoVoice(preferMono);
+    }
+    bool isRtaActive() const { return rtaActiveCountdown_.load(std::memory_order_relaxed) > 0; }
     void setParams(const BssDspParams& params);
     BssDspParams getParams() const;
 
@@ -88,6 +107,7 @@ private:
     static constexpr int kRtaFftSize = 1024;
 
     float sampleRate_ = 48000.0f;
+    std::atomic<bool> preferMonoVoice_{false};
     mutable std::mutex paramsMutex_;
     BssDspParams params_;
     std::atomic<bool> dirty_{true};

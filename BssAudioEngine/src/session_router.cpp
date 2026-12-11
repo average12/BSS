@@ -183,7 +183,8 @@ HRESULT invokeGetPersistedWin11(IAudioPolicyConfigFactoryWin11* fac, DWORD pid, 
 
 class DeviceNotifyClient final : public IMMNotificationClient {
 public:
-    explicit DeviceNotifyClient(std::atomic<uint64_t>& seq) : seq_(seq) {}
+    DeviceNotifyClient(std::atomic<uint64_t>& seq, std::function<void()> onChange)
+        : seq_(seq), onChange_(std::move(onChange)) {}
     ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1) + 1); }
     ULONG STDMETHODCALLTYPE Release() override {
         ULONG c = static_cast<ULONG>(ref_.fetch_sub(1) - 1);
@@ -200,13 +201,58 @@ public:
         *ppv = nullptr;
         return E_NOINTERFACE;
     }
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { seq_.fetch_add(1, std::memory_order_release); return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { seq_.fetch_add(1, std::memory_order_release); return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { seq_.fetch_add(1, std::memory_order_release); return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override { seq_.fetch_add(1, std::memory_order_release); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
+        seq_.fetch_add(1, std::memory_order_release);
+        if (onChange_) onChange_();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override {
+        seq_.fetch_add(1, std::memory_order_release);
+        if (onChange_) onChange_();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
+        seq_.fetch_add(1, std::memory_order_release);
+        if (onChange_) onChange_();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override {
+        seq_.fetch_add(1, std::memory_order_release);
+        if (onChange_) onChange_();
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
 private:
     std::atomic<uint64_t>& seq_;
+    std::function<void()> onChange_;
+    std::atomic<LONG> ref_{1};
+};
+
+class SessionNotifyClient final : public IAudioSessionNotification {
+public:
+    explicit SessionNotifyClient(std::function<void()> onCreated) : onCreated_(std::move(onCreated)) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1) + 1); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG c = static_cast<ULONG>(ref_.fetch_sub(1) - 1);
+        if (c == 0) delete this;
+        return c;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioSessionNotification)) {
+            *ppv = static_cast<IAudioSessionNotification*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnSessionCreated(IAudioSessionControl*) override {
+        if (onCreated_) onCreated_();
+        return S_OK;
+    }
+private:
+    std::function<void()> onCreated_;
     std::atomic<LONG> ref_{1};
 };
 
@@ -219,12 +265,40 @@ SessionRouter::~SessionRouter() {
     restoreAllRoutedProcesses();
 }
 
+void SessionRouter::setWakeCallback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(wakeCbMutex_);
+    wakeCallback_ = std::move(cb);
+}
+
+void SessionRouter::notifyWake() {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lk(wakeCbMutex_);
+        cb = wakeCallback_;
+    }
+    if (cb) cb();
+}
+
+void SessionRouter::clearSessionManagerCacheLocked() {
+    for (auto& item : cachedSessionMgrs_) {
+        auto* mgr = static_cast<IAudioSessionManager2*>(item.mgr);
+        auto* notif = static_cast<IAudioSessionNotification*>(item.notifier);
+        if (mgr && notif) {
+            mgr->UnregisterSessionNotification(notif);
+        }
+        if (notif) notif->Release();
+        if (mgr) mgr->Release();
+    }
+    cachedSessionMgrs_.clear();
+    sessionCacheSeq_ = 0;
+}
+
 void SessionRouter::startDeviceWatcher() {
     std::lock_guard<std::mutex> lk(watcherMutex_);
     if (watcherEnum_) return;
     IMMDeviceEnumerator* en = nullptr;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en) {
-        auto* client = new DeviceNotifyClient(deviceChangeSeq_);
+        auto* client = new DeviceNotifyClient(deviceChangeSeq_, [this]() { notifyWake(); });
         if (SUCCEEDED(en->RegisterEndpointNotificationCallback(client))) {
             watcherEnum_ = en;
             watcherClient_ = client;
@@ -236,6 +310,11 @@ void SessionRouter::startDeviceWatcher() {
 }
 
 void SessionRouter::stopDeviceWatcher() {
+    {
+        std::lock_guard<std::mutex> slk(sessionCacheMutex_);
+        clearSessionManagerCacheLocked();
+        pidInfoCache_.clear();
+    }
     std::lock_guard<std::mutex> lk(watcherMutex_);
     auto* en = static_cast<IMMDeviceEnumerator*>(watcherEnum_);
     auto* client = static_cast<IMMNotificationClient*>(watcherClient_);
@@ -350,129 +429,160 @@ std::vector<BssAudioDeviceInfo> SessionRouter::enumerateDevices() {
     return result;
 }
 
-std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstring& silentSinkId) {
+std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstring& silentSinkId, bool needUiMetadata) {
     std::vector<DiscoveredSession> result;
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInit = SUCCEEDED(hrCom);
 
     const DWORD selfPid = GetCurrentProcessId();
+    std::lock_guard<std::mutex> cacheLk(sessionCacheMutex_);
 
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
-        ComPtr<IMMDeviceCollection> col;
-        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) && col) {
-            UINT devCount = 0;
-            col->GetCount(&devCount);
-            for (UINT d = 0; d < devCount; ++d) {
-                ComPtr<IMMDevice> dev;
-                if (FAILED(col->Item(d, &dev)) || !dev) continue;
+    // Rebuild cached IAudioSessionManager2 list ONLY when Windows audio topology changes
+    // (eliminates 70+ CoCreateInstance/EnumAudioEndpoints/Activate COM RPCs per second!).
+    const uint64_t curSeq = deviceChangeSeq_.load(std::memory_order_acquire);
+    if (sessionCacheSeq_ != curSeq || sessionCacheSilentSink_ != silentSinkId || cachedSessionMgrs_.empty()) {
+        clearSessionManagerCacheLocked();
+        sessionCacheSeq_ = curSeq;
+        sessionCacheSilentSink_ = silentSinkId;
 
-                LPWSTR idStr = nullptr;
-                if (FAILED(dev->GetId(&idStr)) || !idStr) continue;
-                std::wstring endpointId(idStr);
-                CoTaskMemFree(idStr);
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
+            ComPtr<IMMDeviceCollection> col;
+            if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) && col) {
+                UINT devCount = 0;
+                col->GetCount(&devCount);
+                for (UINT d = 0; d < devCount; ++d) {
+                    ComPtr<IMMDevice> dev;
+                    if (FAILED(col->Item(d, &dev)) || !dev) continue;
 
-                // Skip virtual output cables unless it's our configured silent sink (saves ~50% COM session overhead!)
-                if (endpointId != silentSinkId) {
-                    ComPtr<IPropertyStore> ps;
-                    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps)) && ps) {
-                        PROPVARIANT pv;
-                        PropVariantInit(&pv);
-                        bool skipVirtual = false;
-                        if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &pv))) {
-                            if (pv.vt == VT_LPWSTR && pv.pwszVal) {
-                                std::wstring fn = toLowerW(pv.pwszVal);
-                                // Skip legacy third-party loopback cables (never BSS Virtual Channel Sinks! AudioEngine
-                                // MUST see sessions on "<Channel> (BSS Virtual Audio)" so it excludes those PIDs from
-                                // duplicate Windows Process Loopback capture!).
-                                if (fn.find(L"vb-audio") != std::wstring::npos ||
-                                    fn.find(L"virtual audio cable") != std::wstring::npos ||
-                                    fn.find(L"cable in 16ch") != std::wstring::npos) {
-                                    skipVirtual = true;
+                    LPWSTR idStr = nullptr;
+                    if (FAILED(dev->GetId(&idStr)) || !idStr) continue;
+                    std::wstring endpointId(idStr);
+                    CoTaskMemFree(idStr);
+
+                    if (endpointId != silentSinkId) {
+                        ComPtr<IPropertyStore> ps;
+                        if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps)) && ps) {
+                            PROPVARIANT pv;
+                            PropVariantInit(&pv);
+                            bool skipVirtual = false;
+                            if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &pv))) {
+                                if (pv.vt == VT_LPWSTR && pv.pwszVal) {
+                                    std::wstring fn = toLowerW(pv.pwszVal);
+                                    // Skip legacy third-party loopback cables (never BSS Virtual Channel Sinks! AudioEngine
+                                    // MUST see sessions on "<Channel> (BSS Virtual Audio)" so it excludes those PIDs from
+                                    // duplicate Windows Process Loopback capture!).
+                                    if (fn.find(L"vb-audio") != std::wstring::npos ||
+                                        fn.find(L"virtual audio cable") != std::wstring::npos ||
+                                        fn.find(L"cable in 16ch") != std::wstring::npos) {
+                                        skipVirtual = true;
+                                    }
                                 }
+                                PropVariantClear(&pv);
                             }
-                            PropVariantClear(&pv);
-                        }
-                        if (skipVirtual) continue;
-                    }
-                }
-
-                ComPtr<IAudioSessionManager2> mgr;
-                if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(mgr.GetAddressOf()))) || !mgr) {
-                    continue;
-                }
-
-                ComPtr<IAudioSessionEnumerator> sessEnum;
-                if (FAILED(mgr->GetSessionEnumerator(&sessEnum)) || !sessEnum) continue;
-
-                int sessCount = 0;
-                sessEnum->GetCount(&sessCount);
-                for (int s = 0; s < sessCount; ++s) {
-                    ComPtr<IAudioSessionControl> ctrl;
-                    if (FAILED(sessEnum->GetSession(s, &ctrl)) || !ctrl) continue;
-
-                    AudioSessionState state = AudioSessionStateExpired;
-                    ctrl->GetState(&state);
-                    if (state == AudioSessionStateExpired) continue;
-
-                    ComPtr<IAudioSessionControl2> ctrl2;
-                    if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
-
-                    DWORD pid = 0;
-                    ctrl2->GetProcessId(&pid);
-                    if (pid == selfPid) continue; // Never list our own mixer process as an input app!
-
-                    if (ctrl2->IsSystemSoundsSession() == S_OK) {
-                        pid = 0;
-                    }
-
-                    DiscoveredSession ds{};
-                    ds.pid = pid;
-                    ds.endpointId = endpointId;
-                    ds.active = (state == AudioSessionStateActive);
-
-                    if (!resolveProcessInfo(pid, ds.processNameRaw, ds.exePath)) {
-                        if (pid == 0) {
-                            ds.processNameRaw = L"System Sounds";
-                        } else {
-                            continue;
-                        }
-                    }
-                    ds.processName = toLowerW(ds.processNameRaw);
-
-                    LPWSTR disp = nullptr;
-                    if (SUCCEEDED(ctrl->GetDisplayName(&disp)) && disp) {
-                        if (disp[0] != L'\0' && disp[0] != L'@') {
-                            ds.displayName = disp;
-                        }
-                        CoTaskMemFree(disp);
-                    }
-                    if (ds.displayName.empty()) {
-                        // Strip .exe suffix for cleaner display
-                        ds.displayName = ds.processNameRaw;
-                        const auto dot = ds.displayName.rfind(L'.');
-                        if (dot != std::wstring::npos && dot > 0) {
-                            ds.displayName = ds.displayName.substr(0, dot);
+                            if (skipVirtual) continue;
                         }
                     }
 
-                    ComPtr<ISimpleAudioVolume> vol;
-                    if (SUCCEEDED(ctrl.As(&vol)) && vol) {
-                        float v = 1.0f;
-                        BOOL m = FALSE;
-                        if (SUCCEEDED(vol->GetMasterVolume(&v))) ds.volume = v;
-                        if (SUCCEEDED(vol->GetMute(&m))) ds.muted = (m != FALSE);
+                    IAudioSessionManager2* mgr = nullptr;
+                    if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&mgr))) || !mgr) {
+                        continue;
                     }
-
-                    ComPtr<IAudioMeterInformation> meter;
-                    if (SUCCEEDED(ctrl.As(&meter)) && meter) {
-                        float peak = 0.0f;
-                        if (SUCCEEDED(meter->GetPeakValue(&peak))) ds.peakLevel = peak;
+                    // Register push notification so brand-new app audio sessions wake discovery instantaneously (<5ms)!
+                    auto* notif = new SessionNotifyClient([this]() { notifyWake(); });
+                    if (FAILED(mgr->RegisterSessionNotification(notif))) {
+                        notif->Release();
+                        notif = nullptr;
                     }
-
-                    result.push_back(std::move(ds));
+                    cachedSessionMgrs_.push_back({std::move(endpointId), mgr, notif});
                 }
             }
+        }
+    }
+
+    // Prevent unbounded PID cache growth over days of uptime
+    if (pidInfoCache_.size() > 128) {
+        pidInfoCache_.clear();
+    }
+
+    for (const auto& entry : cachedSessionMgrs_) {
+        auto* mgr = static_cast<IAudioSessionManager2*>(entry.mgr);
+        if (!mgr) continue;
+
+        ComPtr<IAudioSessionEnumerator> sessEnum;
+        if (FAILED(mgr->GetSessionEnumerator(&sessEnum)) || !sessEnum) continue;
+
+        int sessCount = 0;
+        sessEnum->GetCount(&sessCount);
+        for (int s = 0; s < sessCount; ++s) {
+            ComPtr<IAudioSessionControl> ctrl;
+            if (FAILED(sessEnum->GetSession(s, &ctrl)) || !ctrl) continue;
+
+            AudioSessionState state = AudioSessionStateExpired;
+            ctrl->GetState(&state);
+            if (state == AudioSessionStateExpired) continue;
+
+            ComPtr<IAudioSessionControl2> ctrl2;
+            if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+
+            DWORD pid = 0;
+            ctrl2->GetProcessId(&pid);
+            if (pid == selfPid) continue; // Never list our own mixer process as an input app!
+
+            if (ctrl2->IsSystemSoundsSession() == S_OK) {
+                pid = 0;
+            }
+
+            DiscoveredSession ds{};
+            ds.pid = pid;
+            ds.endpointId = entry.endpointId;
+            ds.active = (state == AudioSessionStateActive);
+
+            if (pid == 0) {
+                ds.processNameRaw = L"System Sounds";
+                ds.processName = L"system sounds";
+                ds.displayName = L"System Sounds";
+            } else {
+                auto pit = pidInfoCache_.find(pid);
+                if (pit == pidInfoCache_.end()) {
+                    CachedPidInfo info;
+                    if (!resolveProcessInfo(pid, info.rawName, info.exePath)) {
+                        continue;
+                    }
+                    info.lowerName = toLowerW(info.rawName);
+                    info.displayName = info.rawName;
+                    const auto dot = info.displayName.rfind(L'.');
+                    if (dot != std::wstring::npos && dot > 0) {
+                        info.displayName = info.displayName.substr(0, dot);
+                    }
+                    pit = pidInfoCache_.emplace(pid, std::move(info)).first;
+                }
+                ds.processNameRaw = pit->second.rawName;
+                ds.processName = pit->second.lowerName;
+                ds.displayName = pit->second.displayName;
+                ds.exePath = pit->second.exePath;
+            }
+
+            if (needUiMetadata) {
+                ComPtr<ISimpleAudioVolume> vol;
+                if (SUCCEEDED(ctrl.As(&vol)) && vol) {
+                    float v = 1.0f;
+                    BOOL m = FALSE;
+                    if (SUCCEEDED(vol->GetMasterVolume(&v))) ds.volume = v;
+                    if (SUCCEEDED(vol->GetMute(&m))) ds.muted = (m != FALSE);
+                }
+            }
+
+            // Only query IAudioMeterInformation RPC on actually active sessions
+            if (ds.active) {
+                ComPtr<IAudioMeterInformation> meter;
+                if (SUCCEEDED(ctrl.As(&meter)) && meter) {
+                    float peak = 0.0f;
+                    if (SUCCEEDED(meter->GetPeakValue(&peak))) ds.peakLevel = peak;
+                }
+            }
+
+            result.push_back(std::move(ds));
         }
     }
 

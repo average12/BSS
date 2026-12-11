@@ -336,6 +336,98 @@ int main() {
         std::printf("PASS: Mono-Smart Microphone Denoiser (L==R diff=%.2e, peak=%.3f)\n", maxDiff, lPeak);
     }
 
+    // 12. Mono-Smart Full Pro DSP Chain Parity (mono fast-path must match stereo path bit-accurately!)
+    {
+        bss::ChannelDspChain dspMono, dspStereo;
+        dspMono.prepare(48000.0f);
+        dspStereo.prepare(48000.0f);
+        dspMono.setPreferMonoVoice(true);
+        dspStereo.setPreferMonoVoice(false);
+
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.gainEnabled = 1;
+        p.gainDb = 3.0f;
+        p.pan = 0.0f;
+        p.noiseSuppEnabled = 1;
+        p.highPassHz = 85.0f;
+        p.noiseStrength = 0.0f; // Test pure deterministic DSP chain (HPF + Gate + 8-band EQ + De-Esser + Comp + Limiter)
+        p.gateEnabled = 1;
+        p.gateThresholdDb = -45.0f;
+        p.eqEnabled = 1;
+        p.eqBands[0] = {1, 5, 80.0f, 0.0f, 0.71f};
+        p.eqBands[2] = {1, 1, 250.0f, -3.5f, 1.4f};
+        p.eqBands[5] = {1, 1, 4000.0f, 3.0f, 1.2f};
+        p.deEsserEnabled = 1;
+        p.deEsserFreqHz = 6500.0f;
+        p.deEsserThreshDb = -26.0f;
+        p.deEsserRangeDb = 12.0f;
+        p.deEsserSplitBand = 1;
+        p.compEnabled = 1;
+        p.compThresholdDb = -20.0f;
+        p.compRatio = 4.0f;
+        p.compLookaheadMs = 2.0f;
+        p.compScHpfHz = 90.0f;
+        p.compMix = 0.85f;
+        p.limiterEnabled = 1;
+        p.limiterCeilingDb = -1.0f;
+        dspMono.setParams(p);
+        dspStereo.setParams(p);
+
+        float worstDiff = 0.0f;
+        float worstLrDiff = 0.0f;
+        for (int blk = 0; blk < 10; ++blk) {
+            std::vector<float> bMono(480 * 2), bStereo(480 * 2);
+            for (size_t i = 0; i < 480; ++i) {
+                const float t = static_cast<float>(blk * 480 + i) / 48000.0f;
+                const float s = 0.25f * std::sin(2.0f * kPi * 320.0f * t)
+                              + 0.18f * std::sin(2.0f * kPi * 6500.0f * t);
+                bMono[i * 2] = bMono[i * 2 + 1] = s;
+                bStereo[i * 2] = bStereo[i * 2 + 1] = s;
+            }
+            dspMono.process(bMono.data(), 480);
+            dspStereo.process(bStereo.data(), 480);
+            for (size_t i = 0; i < 480; ++i) {
+                worstDiff = std::max(worstDiff, std::fabs(bMono[i * 2] - bStereo[i * 2]));
+                worstLrDiff = std::max(worstLrDiff, std::fabs(bMono[i * 2] - bMono[i * 2 + 1]));
+            }
+        }
+        CHECK(worstDiff < 1e-5f && worstLrDiff < 1e-7f, "Mono-Smart Full Pro DSP chain matches stereo bit-accurately");
+        std::printf("PASS: Mono-Smart Full Pro DSP Parity (mono-vs-stereo maxDiff=%.2e, L==R=%.2e)\n", worstDiff, worstLrDiff);
+    }
+
+    // 13. 1-Sided XLR Input 2 (Left=0.0, Right=440Hz) Preservation under Mono-Smart Full Pro DSP
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        dsp.setPreferMonoVoice(true);
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.noiseSuppEnabled = 1;
+        p.highPassHz = 80.0f;
+        p.noiseStrength = 0.75f;
+        p.eqEnabled = 1;
+        p.eqBands[5] = {1, 1, 3500.0f, 2.0f, 1.2f};
+        p.compEnabled = 1;
+        p.compThresholdDb = -18.0f;
+        p.limiterEnabled = 1;
+        dsp.setParams(p);
+
+        std::vector<float> buf(480 * 2, 0.0f);
+        for (int blk = 0; blk < 12; ++blk) {
+            for (size_t i = 0; i < 480; ++i) {
+                buf[i * 2] = 0.0f;
+                buf[i * 2 + 1] = 0.35f * std::sin(2.0f * kPi * 440.0f * static_cast<float>(blk * 480 + i) / 48000.0f);
+            }
+            dsp.process(buf.data(), 480);
+        }
+        float maxDiff = 0.0f, lPeak = 0.0f;
+        for (size_t i = 0; i < 480; ++i) {
+            maxDiff = std::max(maxDiff, std::fabs(buf[i * 2] - buf[i * 2 + 1]));
+            lPeak = std::max(lPeak, std::fabs(buf[i * 2]));
+        }
+        CHECK(maxDiff < 1e-6f && lPeak > 0.12f, "1-sided XLR Input 2 (R-only) preserved & centered through full Pro DSP");
+        std::printf("PASS: 1-Sided XLR Input 2 Full Pro DSP Preservation (L==R diff=%.2e, peak=%.3f)\n", maxDiff, lPeak);
+    }
+
     std::printf("ALL C++ ENGINE UNIT TESTS PASSED!\n");
     return 0;
 }

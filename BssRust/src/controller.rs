@@ -54,6 +54,8 @@ pub struct AudioController {
     pub telemetry: BssEngineTelemetry,
     pub policy_config_supported: bool,
     pub usb_mic_driver_available: bool,
+    pub active_usb_mics: i32,
+    pub active_usb_ch_sinks: i32,
     pub process_memory_mb: f64,
     pub process_cpu_percent: f32,
     cpu_monitor: win32::ProcessCpuMonitor,
@@ -183,6 +185,8 @@ impl AudioController {
             telemetry: BssEngineTelemetry::default(),
             policy_config_supported: false,
             usb_mic_driver_available: false,
+            active_usb_mics: 0,
+            active_usb_ch_sinks: 0,
             process_memory_mb: win32::get_process_memory_mb(),
             process_cpu_percent: 0.0,
             cpu_monitor: win32::ProcessCpuMonitor::new(),
@@ -212,7 +216,12 @@ impl AudioController {
         ctrl
     }
 
-    pub fn tick(&mut self, ui_visible: bool, need_sessions: bool) {
+    pub fn refresh_usb_counts(&mut self) {
+        self.active_usb_mics = unsafe { bss_usb_mic_active_count() };
+        self.active_usb_ch_sinks = unsafe { bss_usb_ch_active_count() };
+    }
+
+    pub fn tick(&mut self, ui_visible: bool, need_sessions: bool, fx_rack_open: bool, poll_meters: bool) {
         // 1. Check background engine init completion
         if let Some(rx) = &self.init_rx {
             if let Ok(res) = rx.try_recv() {
@@ -276,6 +285,7 @@ impl AudioController {
                 self.migrate_legacy_cables_to_usb_mics();
                 self.rebrand_all_virtual_cables();
                 self.apply_smart_switch_if_needed();
+                self.refresh_usb_counts();
             }
         }
 
@@ -309,6 +319,7 @@ impl AudioController {
                     for cid in sink_ch_ids {
                         self.sync_channel_to_engine(cid);
                     }
+                    self.refresh_usb_counts();
                 } else {
                     self.driver_install_note = "Driver install was cancelled or failed. Click Install Driver again and accept the UAC prompt.".into();
                 }
@@ -341,6 +352,7 @@ impl AudioController {
             self.last_device_seq = seq;
             self.refresh_devices_now();
             self.apply_smart_switch_if_needed();
+            self.refresh_usb_counts();
         }
 
         // 5. Periodic session/RAM telemetry (throttled aggressively when only Mixer is open!)
@@ -364,6 +376,7 @@ impl AudioController {
             self.last_ram_poll = now;
             self.process_memory_mb = win32::get_process_memory_mb();
             self.process_cpu_percent = self.cpu_monitor.sample();
+            self.refresh_usb_counts();
             let mut tel = BssEngineTelemetry::default();
             if unsafe { bss_engine_get_telemetry(&mut tel) != 0 } {
                 self.telemetry = tel;
@@ -371,7 +384,7 @@ impl AudioController {
         }
 
         // 6. Real-time meters with silky frame-rate-independent perceptual dB ballistics!
-        if ui_visible {
+        if ui_visible && poll_meters {
             let dt = now.duration_since(self.last_meter_tick).as_secs_f32().clamp(0.001, 0.10);
             self.last_meter_tick = now;
             // Smooth 28ms rise / 170ms butter-smooth fall in perceptual dB space (0.0..=1.0)
@@ -402,7 +415,9 @@ impl AudioController {
                 };
                 let final_lvl = if next < 0.004 && target == 0.0 { 0.0 } else { next };
                 self.channel_smooth_levels.insert(m.channel_id, final_lvl);
-                if final_lvl > 0.004 || raw_peak > 0.007 || m.pre_peak_l > 0.007 {
+                // Only keep UI redrawing for pre-fader mic floor when FX Studio is actually open!
+                // On the main Mixer, only rendered post-fader bars should drive repaint rate.
+                if final_lvl > 0.004 || raw_peak > 0.007 || (fx_rack_open && m.pre_peak_l > 0.007) {
                     active = true;
                 }
                 self.channel_meters.insert(m.channel_id, *m);
@@ -693,6 +708,7 @@ impl AudioController {
         self.config.channels.retain(|c| c.id != ch_id);
         self.config.cells.retain(|c| c.channel_id != ch_id);
         unsafe { bss_channel_remove(ch_id) };
+        self.refresh_usb_counts();
         self.rebuild_hotkey_map();
         self.mark_dirty();
     }
@@ -732,6 +748,7 @@ impl AudioController {
                 }
             }
         }
+        self.refresh_usb_counts();
         self.mark_dirty();
     }
 
@@ -799,6 +816,7 @@ impl AudioController {
         self.config.mixes.retain(|m| m.id != mix_id);
         self.config.cells.retain(|c| c.mix_id != mix_id);
         unsafe { bss_mix_remove(mix_id) };
+        self.refresh_usb_counts();
         if self.config.monitor_mix_id == mix_id {
             self.config.monitor_mix_id = self.config.mixes.first().map(|m| m.id).unwrap_or(1);
             self.sync_monitor_to_engine();

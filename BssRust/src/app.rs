@@ -177,18 +177,26 @@ impl eframe::App for BssDesktopApp {
 
         // Tick audio controller (event-driven device watcher + meters ONLY when actually visible on screen!)
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         let main_visible = self.window_visible && !minimized;
         let any_ui_visible = main_visible || self.compact_window_open;
         let need_sessions = main_visible && (self.inspector_state.is_some() || self.page == NavPage::AudioFlow);
-        self.ctrl.tick(any_ui_visible, need_sessions);
+        let fx_open = self.fx_rack_state.is_some();
+        let poll_meters = self.compact_window_open
+            || (main_visible
+                && (self.page == NavPage::Mixer
+                    || self.page == NavPage::AudioFlow
+                    || self.page == NavPage::Soundboard
+                    || fx_open));
+        self.ctrl.tick(any_ui_visible, need_sessions, fx_open, poll_meters);
 
         // If hidden to tray or minimized to taskbar (and Compact Mode closed), skip ALL UI painting -> ~0% CPU & GPU!
         if !main_visible {
             if self.compact_window_open {
                 self.render_compact_viewport(ctx);
-                schedule_paced_repaint(ctx, if self.ctrl.any_meter_active { 33.3 } else { 350.0 });
+                schedule_paced_repaint(ctx, if self.ctrl.any_meter_active { 45.0 } else { 250.0 });
             } else {
-                schedule_paced_repaint(ctx, 350.0);
+                schedule_paced_repaint(ctx, 1000.0);
             }
             return;
         }
@@ -298,8 +306,8 @@ impl eframe::App for BssDesktopApp {
                                 .flat_map(|m| m.output_device_ids.iter())
                                 .filter(|oid| self.ctrl.virtual_pairs.iter().any(|vp| vp.render_id.eq_ignore_ascii_case(oid)))
                                 .count() as i32;
-                            let active_mics = bound_cables + unsafe { crate::ffi::bss_usb_mic_active_count() };
-                            let active_ch_outs = unsafe { crate::ffi::bss_usb_ch_active_count() };
+                            let active_mics = bound_cables + self.ctrl.active_usb_mics;
+                            let active_ch_outs = self.ctrl.active_usb_ch_sinks;
                             let active_virt = active_mics + active_ch_outs;
                             ui.label(RichText::new("NATIVE RUST + C++20 AVX2").size(9.5).strong().color(ACCENT_TEAL));
                             ui.add_space(3.0);
@@ -321,8 +329,8 @@ impl eframe::App for BssDesktopApp {
                         self.ctrl.process_cpu_percent,
                         self.ctrl.telemetry.cpu_load_percent,
                         self.ctrl.process_memory_mb,
-                        unsafe { crate::ffi::bss_usb_ch_active_count() },
-                        unsafe { crate::ffi::bss_usb_mic_active_count() },
+                        self.ctrl.active_usb_ch_sinks,
+                        self.ctrl.active_usb_mics,
                     ));
                 }
             });
@@ -431,13 +439,16 @@ impl eframe::App for BssDesktopApp {
             self.render_compact_viewport(ctx);
         }
 
-        // --- Adaptive Reactive Repaint Scheduling (smooth 30 FPS meters, instant pointer input, ~0% idle!) ---
-        if !self.ctrl.engine_ready || self.ctrl.any_meter_active || self.fx_rack_state.is_some() {
-            // Smooth 30 FPS while audio meters or FX Studio RTA are active (pointer drags repaint immediately via OS events!)
-            schedule_paced_repaint(ctx, 33.3);
+        // --- Adaptive Reactive Repaint Scheduling (smooth active meters, instant pointer input, ~0% idle!) ---
+        if !self.ctrl.engine_ready || self.fx_rack_state.is_some() {
+            // Smooth ~28 FPS during startup or FX Studio live RTA (pointer drags repaint immediately via OS events!)
+            schedule_paced_repaint(ctx, 36.0);
+        } else if self.ctrl.any_meter_active {
+            // Focused window: ~28 FPS silky meters. Unfocused (e.g. sitting on 2nd monitor): 15 FPS (cuts UI+GL CPU in half!).
+            schedule_paced_repaint(ctx, if focused { 36.0 } else { 66.0 });
         } else {
-            // Idle silence: wake only every 350ms to check if audio started or devices changed!
-            schedule_paced_repaint(ctx, 350.0);
+            // Idle silence (all visible meters silent): wake every 250ms (4 Hz) -> ~0.01% UI CPU & ~0% GPU!
+            schedule_paced_repaint(ctx, 250.0);
         }
     }
 

@@ -612,28 +612,58 @@ void ChannelDspChain::process(float* buf, size_t frames) {
     float worstLimGr = 0.0f;
     bool clipped = false;
 
+    const bool preferMono = preferMonoVoice_.load(std::memory_order_relaxed);
+
     // Pre-pass: 1. Input Gain / Mono / Pan  +  2a. 4th-order Rumble HPF  +  2b. DeepFilterNet 3 Neural Voice Denoiser
     if (doGain || doNS) {
         const bool doHpf = doNS && (active_.highPassHz > 20.5f);
         if (doGain || doHpf) {
-            for (size_t i = 0; i < frames; ++i) {
-                float l = buf[i * 2];
-                float r = buf[i * 2 + 1];
-                if (doGain) {
-                    if (active_.monoDownmix) {
-                        const float m = 0.5f * (l + r);
-                        l = m;
-                        r = m;
+            bool preMono = preferMono && (!doGain || std::fabs(active_.pan) < 0.001f);
+            if (preMono && !(doGain && active_.monoDownmix)) {
+                for (size_t i = 0; i < frames; ++i) {
+                    if (buf[i * 2] != buf[i * 2 + 1]) {
+                        preMono = false;
+                        break;
                     }
-                    l *= gainMulL;
-                    r *= gainMulR;
+                }
+            }
+            if (preMono) {
+                for (size_t i = 0; i < frames; ++i) {
+                    float m = (doGain && active_.monoDownmix)
+                        ? 0.5f * (buf[i * 2] + buf[i * 2 + 1])
+                        : buf[i * 2];
+                    if (doGain) m *= gainMulL;
+                    if (doHpf) {
+                        hpf1_.processMono(m);
+                        hpf2_.processMono(m);
+                    }
+                    buf[i * 2] = m;
+                    buf[i * 2 + 1] = m;
                 }
                 if (doHpf) {
-                    hpf1_.processStereo(l, r);
-                    hpf2_.processStereo(l, r);
+                    hpf1_.syncRightFromLeft();
+                    hpf2_.syncRightFromLeft();
                 }
-                buf[i * 2] = l;
-                buf[i * 2 + 1] = r;
+            } else {
+                for (size_t i = 0; i < frames; ++i) {
+                    float l = buf[i * 2];
+                    float r = buf[i * 2 + 1];
+                    if (doGain) {
+                        if (active_.monoDownmix) {
+                            const float m = 0.5f * (l + r);
+                            l = m;
+                            r = m;
+                        }
+                        l *= gainMulL;
+                        r *= gainMulR;
+                    }
+                    if (doHpf) {
+                        hpf1_.processStereo(l, r);
+                        hpf2_.processStereo(l, r);
+                    }
+                    buf[i * 2] = l;
+                    buf[i * 2 + 1] = r;
+                }
             }
         }
         if (doNS && nsStrength > 0.01f) {
@@ -674,6 +704,211 @@ void ChannelDspChain::process(float* buf, size_t frames) {
         return;
     }
 
+    // Hoist active EQ bands once per 10ms block (eliminates 8x per-sample branch checks)
+    int activeEqIdx[BSS_MAX_EQ_BANDS];
+    bool activeEqDual[BSS_MAX_EQ_BANDS];
+    int activeEqCount = 0;
+    if (doEq) {
+        for (int b = 0; b < BSS_MAX_EQ_BANDS; ++b) {
+            if (eqBandActive_[b]) {
+                activeEqIdx[activeEqCount] = b;
+                activeEqDual[activeEqCount] = eqBandDualStage_[b];
+                ++activeEqCount;
+            }
+        }
+    }
+
+    // Mono-Smart Pro DSP fast path: when L == R (USB mics, centered XLR after denoiser, mono downmix),
+    // run Gate + 8-Band 64-bit EQ + Split-Band De-Esser + Broadcast Compressor + Limiter ONCE per sample!
+    bool mainMono = preferMono && (!doGain || std::fabs(active_.pan) < 0.001f);
+    if (mainMono) {
+        for (size_t i = 0; i < frames; ++i) {
+            if (buf[i * 2] != buf[i * 2 + 1]) {
+                mainMono = false;
+                break;
+            }
+        }
+    }
+
+    if (mainMono) {
+        for (size_t i = 0; i < frames; ++i) {
+            float m = buf[i * 2];
+
+            // 3. Noise Gate (with hysteresis + hold)
+            if (doGate) {
+                const float peak = std::fabs(m);
+                gateEnv_ = gateEnvCoeff * gateEnv_ + (1.0f - gateEnvCoeff) * peak;
+
+                bool open = (gateHoldSamples_ > 0);
+                if (gateEnv_ >= gateThreshLin) {
+                    open = true;
+                    gateHoldSamples_ = gateHoldMax;
+                } else if (gateEnv_ >= gateCloseThreshLin && gateHoldSamples_ > 0) {
+                    gateHoldSamples_ = gateHoldMax;
+                } else if (gateHoldSamples_ > 0) {
+                    --gateHoldSamples_;
+                }
+
+                const float target = open ? 1.0f : gateFloorLin;
+                const float c = (target > gateGain_) ? gateAtkCoeff : gateRelCoeff;
+                gateGain_ = c * gateGain_ + (1.0f - c) * target;
+
+                m *= gateGain_;
+            } else {
+                gateGain_ = 1.0f;
+            }
+
+            // 4. Pro 8-Band 64-bit Parametric EQ (hoisted active bands, mono)
+            for (int k = 0; k < activeEqCount; ++k) {
+                const int b = activeEqIdx[k];
+                eqFilters_[b].processMono(m);
+                if (activeEqDual[k]) {
+                    eqFiltersStage2_[b].processMono(m);
+                }
+            }
+
+            // Feed demand-driven RTA spectrum post-EQ (zero cost when FX Rack closed!)
+            if (doRta) {
+                rtaRing_[rtaWriteIdx_] = m;
+                rtaWriteIdx_ = (rtaWriteIdx_ + 1) & (kRtaFftSize - 1);
+            }
+
+            // 5. Pro Relative-Sibilance Split-Band De-Esser (mono)
+            if (doDeEss) {
+                float sib = m;
+                deEssSib1_.processMono(sib);
+                deEssSib2_.processMono(sib);
+                const float sibPeak = std::fabs(sib);
+
+                float body = m;
+                deEssBodyLP_.processMono(body);
+                const float bodyPeak = std::fabs(body);
+
+                const float scC = (sibPeak > deEssSibEnv_) ? deEssAtk : deEssRel;
+                deEssSibEnv_ = scC * deEssSibEnv_ + (1.0f - scC) * sibPeak;
+                deEssBodyEnv_ = deEssBodyCoeff * deEssBodyEnv_ + (1.0f - deEssBodyCoeff) * bodyPeak;
+
+                if (deEssListen) {
+                    m = sib * 1.4f;
+                } else {
+                    const float effThresh = std::max(deEssThreshLin, deEssBodyEnv_ * 0.22f);
+                    float targetGrDb = 0.0f;
+                    if (deEssSibEnv_ > effThresh) {
+                        const float overDb = fastLinToDb(deEssSibEnv_ / std::max(effThresh, kMinLinear));
+                        targetGrDb = -std::min(overDb * 0.78f, deEssMaxRangeDb);
+                    }
+
+                    const float grC = (targetGrDb < deEssGrDb_) ? deEssAtk : deEssRel;
+                    deEssGrDb_ = grC * deEssGrDb_ + (1.0f - grC) * targetGrDb;
+                    if (deEssGrDb_ < worstDeEssGr) worstDeEssGr = deEssGrDb_;
+
+                    if (deEssSplitBand) {
+                        if ((++deEssUpdateCounter_ & 15) == 0) {
+                            if (std::fabs(deEssGrDb_ - deEssLastFilterDb_) > 0.08f) {
+                                if (deEssGrDb_ > -0.05f) {
+                                    deEssDynFilter_.setBypass();
+                                    deEssLastFilterDb_ = 0.0f;
+                                } else {
+                                    deEssDynFilter_.setPeaking(sampleRate_, deEssFreqHz_, deEssGrDb_, deEssBandwidthQ_);
+                                    deEssLastFilterDb_ = deEssGrDb_;
+                                }
+                            }
+                        }
+                        if (deEssLastFilterDb_ < -0.05f) {
+                            deEssDynFilter_.processMono(m);
+                        }
+                    } else if (deEssGrDb_ < -0.05f) {
+                        m *= fastDbToLin(deEssGrDb_);
+                    }
+                }
+            } else {
+                deEssGrDb_ = 0.0f;
+            }
+
+            // 6. Pro Broadcast Compressor (mono)
+            if (doComp) {
+                float sc = m;
+                if (compUseScHpf) {
+                    compScHpf_.processMono(sc);
+                }
+                const float scPeak = std::fabs(sc);
+                const float scEnergy = sc * sc;
+                compRmsSq_ = compRmsCoeff * compRmsSq_ + (1.0f - compRmsCoeff) * scEnergy;
+                const float detLin = 0.70f * std::sqrt(std::max(compRmsSq_, 1e-12f)) + 0.30f * scPeak;
+                const float inDb = fastLinToDb(detLin);
+                if (inDb > peakCompInDb) peakCompInDb = inDb;
+
+                float desiredGrDb = 0.0f;
+                const float over = inDb - compThresh;
+                if (compKnee > 0.01f && over > -compHalfKnee && over < compHalfKnee) {
+                    const float x = over + compHalfKnee;
+                    desiredGrDb = -compSlope * (x * x) * compInvTwoKnee;
+                } else if (over >= compHalfKnee) {
+                    desiredGrDb = -compSlope * over;
+                }
+
+                const float relCoeff = (compGrSmoothDb_ < -6.0f && desiredGrDb > compGrSmoothDb_ + 3.0f)
+                    ? compFastRelCoeff
+                    : compRelCoeff;
+                const float c = (desiredGrDb < compGrSmoothDb_) ? compAtkCoeff : relCoeff;
+                compGrSmoothDb_ = c * compGrSmoothDb_ + (1.0f - c) * desiredGrDb;
+                if (compGrSmoothDb_ < worstCompGr) worstCompGr = compGrSmoothDb_;
+
+                float dryM = m;
+                if (compLa > 0) {
+                    compDelayL_[compDelayWriteIdx_] = m;
+                    compDelayR_[compDelayWriteIdx_] = m;
+                    const int readIdx = (compDelayWriteIdx_ + kMaxLookaheadSamples - compLa) & (kMaxLookaheadSamples - 1);
+                    dryM = compDelayL_[readIdx];
+                    compDelayWriteIdx_ = (compDelayWriteIdx_ + 1) & (kMaxLookaheadSamples - 1);
+                }
+
+                const float g = (compGrSmoothDb_ < -0.001f ? fastDbToLin(compGrSmoothDb_) : 1.0f) * compMakeupLin;
+                m = dryM * ((1.0f - compMix) + g * compMix);
+            } else {
+                compGrSmoothDb_ = 0.0f;
+            }
+
+            // 7. Brickwall Limiter (Clipguard)
+            if (doLimiter) {
+                const float peak = std::fabs(m);
+                const float desiredGain = (peak > limCeiling) ? (limCeiling / peak) : 1.0f;
+                if (desiredGain < limiterGain_) {
+                    limiterGain_ = desiredGain;
+                } else {
+                    limiterGain_ = limRelCoeff * limiterGain_ + (1.0f - limRelCoeff) * 1.0f;
+                }
+                m = std::clamp(m * limiterGain_, -limCeiling, limCeiling);
+
+                if (limiterGain_ < 0.999f) {
+                    const float lgr = fastLinToDb(limiterGain_);
+                    if (lgr < worstLimGr) worstLimGr = lgr;
+                }
+            } else {
+                limiterGain_ = 1.0f;
+            }
+
+            if (std::fabs(m) >= 0.995f) clipped = true;
+            buf[i * 2] = m;
+            buf[i * 2 + 1] = m;
+        }
+
+        // Keep Right biquad states synced so any future stereo transition (e.g. panning) is click-free
+        for (int k = 0; k < activeEqCount; ++k) {
+            const int b = activeEqIdx[k];
+            eqFilters_[b].syncRightFromLeft();
+            if (activeEqDual[k]) eqFiltersStage2_[b].syncRightFromLeft();
+        }
+        if (doDeEss) {
+            deEssSib1_.syncRightFromLeft();
+            deEssSib2_.syncRightFromLeft();
+            deEssBodyLP_.syncRightFromLeft();
+            deEssDynFilter_.syncRightFromLeft();
+        }
+        if (doComp && compUseScHpf) {
+            compScHpf_.syncRightFromLeft();
+        }
+    } else {
     for (size_t i = 0; i < frames; ++i) {
         float l = buf[i * 2];
         float r = buf[i * 2 + 1];
@@ -703,15 +938,12 @@ void ChannelDspChain::process(float* buf, size_t frames) {
             gateGain_ = 1.0f;
         }
 
-        // 4. Pro 8-Band 64-bit Parametric EQ
-        if (doEq) {
-            for (int b = 0; b < BSS_MAX_EQ_BANDS; ++b) {
-                if (eqBandActive_[b]) {
-                    eqFilters_[b].processStereo(l, r);
-                    if (eqBandDualStage_[b]) {
-                        eqFiltersStage2_[b].processStereo(l, r);
-                    }
-                }
+        // 4. Pro 8-Band 64-bit Parametric EQ (hoisted active bands)
+        for (int k = 0; k < activeEqCount; ++k) {
+            const int b = activeEqIdx[k];
+            eqFilters_[b].processStereo(l, r);
+            if (activeEqDual[k]) {
+                eqFiltersStage2_[b].processStereo(l, r);
             }
         }
 
@@ -864,6 +1096,7 @@ void ChannelDspChain::process(float* buf, size_t frames) {
 
         buf[i * 2] = l;
         buf[i * 2 + 1] = r;
+    }
     }
 
     if (doRta && ++rtaBlockDecim_ >= 3) {

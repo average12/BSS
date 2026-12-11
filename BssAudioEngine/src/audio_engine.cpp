@@ -152,6 +152,7 @@ inline void decayMeter(std::atomic<float>& atom, float instant, float attack = 0
 
 AudioEngine::AudioEngine() : usbMicServer_(sessionRouter_), soundboard_(48000) {
     usbMicServer_.setOnSinkStateChanged([this]() { wakeDiscovery(); });
+    sessionRouter_.setWakeCallback([this]() { wakeDiscovery(); });
 }
 
 AudioEngine::~AudioEngine() {
@@ -942,10 +943,11 @@ void AudioEngine::discoveryThreadMain() {
             sessionRouter_.applySessionVolume(cmd.pid, cmd.endpointId, cmd.volume, cmd.muted);
         }
 
-        // Sleep up to 350ms (fast discovery for newly-launched apps while staying <0.05% CPU) or wake instantly
+        // Event-driven discovery: OnSessionCreated, OnDeviceAdded/Removed, USB sink start, and UI
+        // actions wake us in <5ms, so the background fallback check only needs to run every 2000ms!
         {
             std::unique_lock<std::mutex> wlk(discoveryWakeMutex_);
-            discoveryWakeCv_.wait_for(wlk, std::chrono::milliseconds(350), [&]() {
+            discoveryWakeCv_.wait_for(wlk, std::chrono::milliseconds(2000), [&]() {
                 return discoveryWakeFlag_ || stopRequested_.load(std::memory_order_acquire);
             });
             discoveryWakeFlag_ = false;
@@ -1049,8 +1051,9 @@ void AudioEngine::processAudioBlock(size_t frames) {
             }
         } else if (ch->sourceType == BSS_SRC_CAPTURE_DEVICE || ch->sourceType == BSS_SRC_RENDER_LOOPBACK) {
             if (ch->deviceCapture && ch->deviceCapture->isRunning()) {
-                ch->deviceCapture->readFrames(ch->audioBuf.data(), frames);
-                hasPcmSource = true;
+                if (ch->deviceCapture->readFrames(ch->audioBuf.data(), frames) > 0) {
+                    hasPcmSource = true;
+                }
             }
         } else if (ch->sourceType == BSS_SRC_APPS || ch->sourceType == BSS_SRC_SYSTEM_OTHER) {
             const bool sinkStreaming = ch->usbSinkEnabled &&
@@ -1062,7 +1065,8 @@ void AudioEngine::processAudioBlock(size_t frames) {
             }
             for (auto& [pid, pc] : ch->procCaptures) {
                 if (pc && pc->isRunning()) {
-                    pc->readFrames(tmpCapBuf_.data(), frames);
+                    const size_t got = pc->readFrames(tmpCapBuf_.data(), frames);
+                    if (got == 0) continue;
                     // 0ms real-time echo guard: whenever this channel's USB playback sink is streaming
                     // (or this PID is routed to any BSS USB playback sink), drain ProcessLoopback silently
                     // without summing it so audio NEVER enters twice!
@@ -1089,7 +1093,10 @@ void AudioEngine::processAudioBlock(size_t frames) {
         decayMeter(ch->prePeakR, preR);
 
         // Run Built-in Real-Time DSP Chain + VST3 Plugin Slots
-        if (hasPcmSource) {
+        // Skip heavy neural/DSP/VST3 inference when the channel is completely muted & settled (and FX Rack closed)!
+        const bool fullyMutedSettled =
+            ch->muted && ch->targetGain == 0.0f && ch->currentGain < 1e-5f && !ch->dsp.isRtaActive();
+        if (hasPcmSource && !fullyMutedSettled) {
             ch->dsp.process(ch->audioBuf.data(), frames);
             for (auto& vst : ch->vstSlots) {
                 if (vst && vst->isLoaded() && !vst->isBypassed()) {
@@ -1234,10 +1241,11 @@ void AudioEngine::processAudioBlock(size_t frames) {
         decayMeter(mix->peakR, mPeakR);
         decayMeter(mix->rms, mRms);
 
-        // Direct Zero-Hop PCM Feed to Virtual USB Microphone (if enabled for this mix!)
-        if (mix->usbMicEnabled) {
+        // Direct Zero-Hop PCM Feed to Virtual USB Microphone (skip sustained silent blocks!)
+        if (mix->usbMicEnabled && (mixHasAudio || mix->lastHadAudio)) {
             usbMicServer_.pushMixAudio(mixId, mix->mixBuf.data(), frames, sampleRate_);
         }
+        mix->lastHadAudio = mixHasAudio;
 
         // Accumulate into every physical/cable output endpoint bound to this mix
         if (mixHasAudio) {

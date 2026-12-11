@@ -3,6 +3,7 @@
 #include "bss_engine_api.h"
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -29,7 +30,8 @@ public:
     SessionRouter();
     ~SessionRouter();
 
-    // Event-driven device change watcher (zero polling!)
+    // Event-driven device & audio session change watcher (zero polling!)
+    void setWakeCallback(std::function<void()> cb);
     void startDeviceWatcher();
     void stopDeviceWatcher();
     uint64_t deviceChangeSeq() const { return deviceChangeSeq_.load(std::memory_order_acquire); }
@@ -37,8 +39,9 @@ public:
     // Enumerate all active Render and Capture audio devices
     std::vector<BssAudioDeviceInfo> enumerateDevices();
 
-    // Enumerate all audio sessions across active Render endpoints (skipping virtual output sinks if requested)
-    std::vector<DiscoveredSession> enumerateSessions(const std::wstring& silentSinkId = L"");
+    // Enumerate all audio sessions across active Render endpoints using cached IAudioSessionManager2
+    // (rebuilt only on device hot-plug + instant IAudioSessionNotification push wakeup!).
+    std::vector<DiscoveredSession> enumerateSessions(const std::wstring& silentSinkId = L"", bool needUiMetadata = false);
 
     // Set volume/mute for all sessions matching pid on a specific render endpoint (Direct Mode, cached to avoid redundant COM!)
     void applySessionVolume(uint32_t pid, const std::wstring& endpointId, float volume, bool muted);
@@ -68,13 +71,37 @@ private:
         bool muted = false;
     };
 
+    struct CachedPidInfo {
+        std::wstring rawName;
+        std::wstring lowerName;
+        std::wstring displayName;
+        std::wstring exePath;
+    };
+
+    struct CachedSessionMgr {
+        std::wstring endpointId;
+        void* mgr = nullptr;      // IAudioSessionManager2*
+        void* notifier = nullptr; // IAudioSessionNotification*
+    };
+
     bool setPersistedEndpointInternal(uint32_t pid, const std::wstring& endpointId);
+    void clearSessionManagerCacheLocked();
+    void notifyWake();
 
     std::mutex routedMutex_;
     std::unordered_set<uint32_t> routedPids_;
 
     std::mutex volCacheMutex_;
     std::unordered_map<uint64_t, AppliedVol> volCache_;
+
+    std::mutex wakeCbMutex_;
+    std::function<void()> wakeCallback_;
+
+    std::mutex sessionCacheMutex_;
+    uint64_t sessionCacheSeq_ = 0;
+    std::wstring sessionCacheSilentSink_;
+    std::vector<CachedSessionMgr> cachedSessionMgrs_;
+    std::unordered_map<uint32_t, CachedPidInfo> pidInfoCache_;
 
     std::atomic<uint64_t> deviceChangeSeq_{1};
     void* watcherEnum_ = nullptr;   // IMMDeviceEnumerator*
