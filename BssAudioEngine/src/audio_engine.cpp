@@ -203,6 +203,7 @@ void AudioEngine::shutdown() {
     {
         std::lock_guard<std::mutex> lk(stateMutex_);
         autoRoutedPidTargets_.clear();
+        lastRerouteTickMs_.clear();
         usbSinkExcludedPids_.clear();
         for (auto& [_, rs] : renderStreams_) {
             if (rs) rs->stop();
@@ -709,6 +710,7 @@ void AudioEngine::discoveryThreadMain() {
             }
 
             if (policyConfigSupported_) {
+                const uint64_t nowMs = GetTickCount64();
                 std::unordered_set<uint32_t> desiredRoutedPids;
                 for (const auto& s : sessions) {
                     if (s.pid == 0 || s.processName.empty()) continue;
@@ -716,10 +718,20 @@ void AudioEngine::discoveryThreadMain() {
                     if (pit == procToTargetSinkEp.end()) continue;
                     desiredRoutedPids.insert(s.pid);
                     const std::wstring& targetEp = pit->second;
+                    const std::wstring targetEpLow = toLowerW(targetEp);
                     auto rtIt = autoRoutedPidTargets_.find(s.pid);
-                    if (rtIt == autoRoutedPidTargets_.end() || toLowerW(rtIt->second) != toLowerW(targetEp)) {
-                        routeCmds.emplace_back(s.pid, targetEp);
-                        autoRoutedPidTargets_[s.pid] = targetEp;
+                    const bool targetChanged = (rtIt == autoRoutedPidTargets_.end() || toLowerW(rtIt->second) != targetEpLow);
+                    // Also self-heal if the app is actively playing on a DIFFERENT endpoint (e.g. user just
+                    // switched Windows Default Output to "System (BSS Virtual Audio)" while Edge/Discord was open!)
+                    const bool playingOnWrongEndpoint =
+                        s.active && !s.endpointId.empty() && toLowerW(s.endpointId) != targetEpLow;
+                    if (targetChanged || playingOnWrongEndpoint) {
+                        const uint64_t prevTick = lastRerouteTickMs_.count(s.pid) ? lastRerouteTickMs_[s.pid] : 0;
+                        if (targetChanged || (nowMs - prevTick) >= 1800) {
+                            routeCmds.emplace_back(s.pid, targetEp);
+                            autoRoutedPidTargets_[s.pid] = targetEp;
+                            lastRerouteTickMs_[s.pid] = nowMs;
+                        }
                     }
                 }
                 // If an app was unassigned from all BSS_SRC_APPS channels while still running, restore to Windows Default
@@ -731,6 +743,7 @@ void AudioEngine::discoveryThreadMain() {
                     }
                     if (stillInSessions && desiredRoutedPids.count(pid) == 0) {
                         routeCmds.emplace_back(pid, L"");
+                        lastRerouteTickMs_.erase(pid);
                         it = autoRoutedPidTargets_.erase(it);
                     } else {
                         ++it;
@@ -746,7 +759,15 @@ void AudioEngine::discoveryThreadMain() {
                 const auto sit = usbSinkEpToCh.find(toLowerW(s.endpointId));
                 if (sit == usbSinkEpToCh.end()) continue;
                 const int32_t ownerChId = sit->second;
-                const bool sinkLive = s.active || usbMicServer_.isChannelSinkStreaming(ownerChId, 5000);
+                // Only count an inactive (state=0) session if its channel explicitly owns that process
+                // (prevents stale state=0 Edge sessions on "System (BSS Virtual Audio)" from suppressing routing!)
+                auto ownerIt = channels_.find(ownerChId);
+                const bool ownerClaimsProc = (ownerIt != channels_.end() && ownerIt->second &&
+                    ownerIt->second->sourceType == BSS_SRC_APPS &&
+                    std::find(ownerIt->second->processNamesLower.begin(),
+                              ownerIt->second->processNamesLower.end(),
+                              s.processName) != ownerIt->second->processNamesLower.end());
+                const bool sinkLive = s.active || (ownerClaimsProc && usbMicServer_.isChannelSinkStreaming(ownerChId, 5000));
                 if (sinkLive) {
                     ++usbSinkAppCounts[ownerChId];
                     if (s.pid != 0) usbSinkRoutedPids.insert(s.pid);

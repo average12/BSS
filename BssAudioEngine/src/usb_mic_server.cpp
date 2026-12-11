@@ -1081,6 +1081,11 @@ void UsbMicServer::resolveAndBrandEndpoint(std::shared_ptr<MicSlot> slot) {
                     slot->endpointId = d.id;
                     desiredName = slot->mixName;
                 }
+                // Wake AudioEngine discovery immediately so running apps (Edge, Discord, games)
+                // auto-route to this channel sink in <10ms instead of waiting for fallback poll!
+                if (slot->isPlaybackSink) {
+                    notifySinkStateChanged();
+                }
                 if (!desiredName.empty()) {
                     router_.renameAudioEndpoint(d.id, desiredName, L"BSS Virtual Audio");
                     // Windows usbaudio.sys PnP occasionally writes the raw USB product string into

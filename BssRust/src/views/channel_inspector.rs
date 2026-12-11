@@ -474,18 +474,88 @@ pub fn render_channel_inspector_modal(
                                         .size(12.0)
                                         .color(TEXT_MUTED),
                                     );
-                                } else {
-                                    ui.label(RichText::new(if src_type == 3 { "Built-in Soundboard Bus" } else { "System Catch-All Bus" }).size(13.5).strong());
+                                } else if src_type == 3 {
+                                    ui.label(RichText::new("Built-in Soundboard Bus").size(13.5).strong());
                                     ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new(if src_type == 3 {
-                                            "All pads triggered in the Soundboard tab route directly into this channel."
-                                        } else {
-                                            "Automatically captures all Windows apps that aren't explicitly assigned to another channel."
-                                        })
-                                        .size(12.0)
-                                        .color(TEXT_MUTED),
+                                        RichText::new("All pads triggered in the Soundboard tab route directly into this channel.")
+                                            .size(12.0)
+                                            .color(TEXT_MUTED),
                                     );
+                                } else {
+                                    ui.label(RichText::new("System Catch-All Bus").size(13.5).strong());
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("Captures Windows system audio and any app not assigned to another channel.")
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.add_space(8.0);
+                                    let sys_ep = crate::ffi::usb_ch_get_endpoint(ch_id);
+                                    let claimed: HashSet<String> = ctrl.config.channels.iter()
+                                        .filter(|c| c.source_type == 0)
+                                        .flat_map(|c| c.process_names.iter().map(|p| p.to_ascii_lowercase()))
+                                        .collect();
+                                    let mut sys_apps: Vec<(String, String, String, bool)> = Vec::new();
+                                    let mut seen_sys = HashSet::new();
+                                    for s in &ctrl.sessions {
+                                        if s.process_name.is_empty() { continue; }
+                                        let key = s.process_name.to_ascii_lowercase();
+                                        let on_sys_sink = !sys_ep.is_empty() && s.endpoint_id.eq_ignore_ascii_case(&sys_ep) && s.is_active;
+                                        let unclaimed = !claimed.contains(&key);
+                                        if (on_sys_sink || unclaimed) && seen_sys.insert(key) {
+                                            let disp = if s.display_name.is_empty() {
+                                                s.process_name.trim_end_matches(".exe").to_string()
+                                            } else {
+                                                s.display_name.clone()
+                                            };
+                                            sys_apps.push((s.process_name.clone(), disp, s.exe_path.clone(), s.is_active));
+                                        }
+                                    }
+                                    let app_channels: Vec<(i32, String)> = ctrl.config.channels.iter()
+                                        .filter(|c| c.source_type == 0)
+                                        .map(|c| (c.id, c.name.clone()))
+                                        .collect();
+                                    let mut move_req: Option<(String, i32)> = None;
+
+                                    ScrollArea::vertical().max_height(215.0).show(ui, |ui| {
+                                        if sys_apps.is_empty() {
+                                            ui.label(RichText::new("No unassigned apps currently playing on System.").size(11.5).color(TEXT_MUTED));
+                                        } else {
+                                            for (proc_name, disp, exe_path, is_act) in &sys_apps {
+                                                ui.horizontal(|ui| {
+                                                    let (irect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                                                    if !exe_path.is_empty() {
+                                                        if let Some(tex) = tex_cache.get_exe_icon(ui.ctx(), exe_path) {
+                                                            ui.painter().image(tex.id(), irect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                                                        } else {
+                                                            draw_letter_icon(ui.painter(), irect, disp);
+                                                        }
+                                                    } else {
+                                                        draw_letter_icon(ui.painter(), irect, disp);
+                                                    }
+                                                    ui.label(RichText::new(disp).size(12.5).color(if *is_act { TEXT_PRIMARY } else { TEXT_SECONDARY }));
+                                                    if *is_act {
+                                                        ui.label(RichText::new("• Playing").size(10.5).color(ACCENT_TEAL));
+                                                    }
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        ui.menu_button("Move ▾", |ui| {
+                                                            for (tid, tname) in &app_channels {
+                                                                if ui.button(tname).clicked() {
+                                                                    move_req = Some((proc_name.clone(), *tid));
+                                                                    ui.close_menu();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                });
+                                                ui.add_space(3.0);
+                                            }
+                                        }
+                                    });
+                                    if let Some((pname, tid)) = move_req {
+                                        ctrl.assign_process_to_channel(&pname, tid);
+                                    }
                                 }
                             } else {
                                 // Quick Audio Effects Tab (VST3 Plugins FIRST at top, followed by built-in AVX2 DSP)
