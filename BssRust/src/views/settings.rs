@@ -26,20 +26,21 @@ pub fn render_settings_view(
 
     ScrollArea::vertical().show(ui, |ui| {
         // --- 1. Unlimited Virtual Outputs Manager ---
-        settings_card(ui, "Virtual Outputs & BSS Virtual Microphones (Unlimited)", |ui| {
+        settings_card(ui, "Virtual Audio Devices (Outputs & Microphones)", |ui| {
             let usb_ok = ctrl.usb_mic_driver_available;
-            let active_usb = unsafe { ffi::bss_usb_mic_active_count() };
-            let total_virt = ctrl.virtual_pairs.len() as i32 + active_usb;
+            let active_mics = unsafe { ffi::bss_usb_mic_active_count() };
+            let active_ch_sinks = unsafe { ffi::bss_usb_ch_active_count() };
+            let total_virt = ctrl.virtual_pairs.len() as i32 + active_mics + active_ch_sinks;
 
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(if usb_ok {
                         format!(
-                            "● Unlimited Virtual USB Mic Engine READY (WHQL USB/IP UDE + native usbaudio.sys) — {} virtual outputs active (scales up to 16+)",
-                            total_virt
+                            "● BSS Virtual Audio Engine READY (WHQL USB/IP UDE + usbaudio.sys) — {} virtual mics + {} channel outputs active ({} total)",
+                            active_mics, active_ch_sinks, total_virt
                         )
                     } else {
-                        "⚠ USB/IP UDE driver not detected — using legacy kernel virtual cables only.".to_string()
+                        "⚠ USB/IP UDE driver not detected — click Install Driver below for native BSS Virtual Audio devices.".to_string()
                     })
                     .size(12.5)
                     .color(if usb_ok { ACCENT_TEAL } else { ACCENT_AMBER }),
@@ -53,23 +54,37 @@ pub fn render_settings_view(
                     ctrl.config.settings.auto_rename_virtual_mics = auto_ren;
                     ctrl.mark_dirty();
                 }
-                ui.label(RichText::new("Auto-rename & brand Virtual Mics as 'BSS Virtual Audio' when mixes are renamed").size(12.5));
+                ui.label(RichText::new("Auto-rename & brand Virtual Audio devices as 'BSS Virtual Audio' when channels or mixes are renamed").size(12.5));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Re-brand All Now").clicked() {
                         ctrl.rebrand_all_virtual_cables();
                         ctrl.refresh_devices_now();
-                        state.status_banner = "Re-branded all BSS Virtual Audio microphones.".into();
+                        state.status_banner = "Re-branded all BSS Virtual Audio devices.".into();
                     }
                 });
             });
 
             ui.add_space(6.0);
+            for ch in &ctrl.config.channels {
+                if usb_ok && crate::controller::channel_uses_virtual_playback(ch.source_type) {
+                    let ep = ffi::usb_ch_get_endpoint(ch.id);
+                    ui.label(
+                        RichText::new(format!(
+                            "  • {} (BSS Virtual Audio)  →  Channel Output Device (48 kHz Stereo, {})",
+                            ch.name,
+                            if ep.is_empty() { "Attaching..." } else { "Online" }
+                        ))
+                        .size(12.0)
+                        .color(TEXT_PRIMARY),
+                    );
+                }
+            }
             for m in &ctrl.config.mixes {
                 if m.use_usb_virtual_mic {
                     let ep = ffi::usb_mic_get_endpoint(m.id);
                     ui.label(
                         RichText::new(format!(
-                            "  • {}  →  Direct BSS Virtual USB Mic (48 kHz Stereo, {})",
+                            "  • {} (BSS Virtual Audio)  →  Virtual Microphone (48 kHz Stereo, {})",
                             m.name,
                             if ep.is_empty() { "Attaching..." } else { "Online" }
                         ))

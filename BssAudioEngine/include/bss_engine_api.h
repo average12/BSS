@@ -199,13 +199,20 @@ BSS_API int32_t bss_test_policy_config();
 BSS_API int32_t bss_rename_audio_endpoint(const wchar_t* deviceId, const wchar_t* newDeviceDesc, const wchar_t* newInterfaceName);
 BSS_API uint64_t bss_get_device_change_seq();
 
-// Unlimited Virtual USB Microphones (USB/IP + Windows native usbaudio.sys, up to 16+ simultaneous mixes)
+// Unlimited Virtual USB Microphones (Capture-Only for Mixes -> Discord/OBS Input Devices)
 BSS_API int32_t bss_usb_mic_driver_available();
 BSS_API int32_t bss_usb_mic_enable_for_mix(int32_t mixId, const wchar_t* mixName);
 BSS_API int32_t bss_usb_mic_disable_for_mix(int32_t mixId);
 BSS_API int32_t bss_usb_mic_rename_for_mix(int32_t mixId, const wchar_t* mixName);
 BSS_API int32_t bss_usb_mic_get_endpoint_id(int32_t mixId, wchar_t* outId, int32_t maxLen);
 BSS_API int32_t bss_usb_mic_active_count();
+
+// Unlimited Virtual USB Playback Channels (Playback-Only for Input Channels -> Windows/Discord Output Devices)
+BSS_API int32_t bss_usb_ch_enable(int32_t channelId, const wchar_t* channelName);
+BSS_API int32_t bss_usb_ch_disable(int32_t channelId);
+BSS_API int32_t bss_usb_ch_rename(int32_t channelId, const wchar_t* channelName);
+BSS_API int32_t bss_usb_ch_get_endpoint_id(int32_t channelId, wchar_t* outId, int32_t maxLen);
+BSS_API int32_t bss_usb_ch_active_count();
 
 // Channel Management
 BSS_API int32_t bss_channel_upsert(

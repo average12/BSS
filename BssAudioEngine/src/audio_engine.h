@@ -43,6 +43,7 @@ struct ChannelNode {
     bool muted = false;
     float currentGain = 1.0f;
     bool hasSignal = false;
+    bool usbSinkEnabled = false;
 
     // Audio sources
     std::unique_ptr<WasapiCaptureStream> deviceCapture; // for CaptureDevice or RenderLoopback
@@ -105,12 +106,19 @@ public:
     bool renameAudioEndpoint(const std::wstring& deviceId, const std::wstring& newDesc, const std::wstring& newInterfaceName);
     uint64_t deviceChangeSeq() const { return sessionRouter_.deviceChangeSeq(); }
 
-    // Unlimited Virtual USB Microphones
+    // Unlimited Virtual USB Microphones (for Output Mixes)
     bool enableUsbMicForMix(int32_t mixId, const std::wstring& mixName);
     bool disableUsbMicForMix(int32_t mixId);
     bool renameUsbMicForMix(int32_t mixId, const std::wstring& mixName);
     std::wstring getUsbMicEndpointId(int32_t mixId) const;
     int32_t activeUsbMicCount() const;
+
+    // Unlimited Virtual USB Playback Channels (for Input Channels -> Windows/Discord Output Devices)
+    bool enableUsbChannelSink(int32_t channelId, const std::wstring& channelName);
+    bool disableUsbChannelSink(int32_t channelId);
+    bool renameUsbChannelSink(int32_t channelId, const std::wstring& channelName);
+    std::wstring getUsbChannelSinkEndpointId(int32_t channelId) const;
+    int32_t activeUsbChannelSinkCount() const;
 
     // Channels
     bool upsertChannel(int32_t id, BssChannelSourceType srcType, const std::wstring& deviceId,

@@ -237,13 +237,20 @@ extern "C" {
     ) -> i32;
     pub fn bss_get_device_change_seq() -> u64;
 
-    // Unlimited Virtual USB Microphones (USB/IP + native usbaudio.sys)
+    // Unlimited Virtual USB Microphones (Capture-Only for Mixes -> Discord/OBS Input Devices)
     pub fn bss_usb_mic_driver_available() -> i32;
     pub fn bss_usb_mic_enable_for_mix(mix_id: i32, mix_name: *const u16) -> i32;
     pub fn bss_usb_mic_disable_for_mix(mix_id: i32) -> i32;
     pub fn bss_usb_mic_rename_for_mix(mix_id: i32, mix_name: *const u16) -> i32;
     pub fn bss_usb_mic_get_endpoint_id(mix_id: i32, out_id: *mut u16, max_len: i32) -> i32;
     pub fn bss_usb_mic_active_count() -> i32;
+
+    // Unlimited Virtual USB Playback Sinks (Playback-Only for Input Channels -> Windows/Discord Output Devices)
+    pub fn bss_usb_ch_enable(channel_id: i32, channel_name: *const u16) -> i32;
+    pub fn bss_usb_ch_disable(channel_id: i32) -> i32;
+    pub fn bss_usb_ch_rename(channel_id: i32, channel_name: *const u16) -> i32;
+    pub fn bss_usb_ch_get_endpoint_id(channel_id: i32, out_id: *mut u16, max_len: i32) -> i32;
+    pub fn bss_usb_ch_active_count() -> i32;
 
     pub fn bss_channel_upsert(
         channel_id: i32,
@@ -343,6 +350,16 @@ pub fn rename_audio_endpoint(dev_id: &str, desc: &str, iface_brand: &str) -> boo
 pub fn usb_mic_get_endpoint(mix_id: i32) -> String {
     let mut buf = [0u16; BSS_MAX_ID_STR];
     let ok = unsafe { bss_usb_mic_get_endpoint_id(mix_id, buf.as_mut_ptr(), buf.len() as i32) };
+    if ok != 0 {
+        from_wide_buf(&buf)
+    } else {
+        String::new()
+    }
+}
+
+pub fn usb_ch_get_endpoint(ch_id: i32) -> String {
+    let mut buf = [0u16; BSS_MAX_ID_STR];
+    let ok = unsafe { bss_usb_ch_get_endpoint_id(ch_id, buf.as_mut_ptr(), buf.len() as i32) };
     if ok != 0 {
         from_wide_buf(&buf)
     } else {

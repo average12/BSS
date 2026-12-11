@@ -56,9 +56,11 @@ public:
     // Rename a Windows audio endpoint description and/or interface brand (e.g. "BSS Virtual Audio")
     bool renameAudioEndpoint(const std::wstring& deviceId, const std::wstring& newDesc, const std::wstring& newInterfaceName);
 
-    // Query or restore the Windows default physical capture device (prevents PnP USB virtual mic hijacking!)
+    // Query or restore the Windows default physical capture/render devices (prevents PnP USB virtual device hijacking!)
     std::wstring getDefaultCaptureEndpointId();
     bool setDefaultCaptureEndpoint(const std::wstring& deviceId);
+    std::wstring getDefaultRenderEndpointId();
+    bool setDefaultRenderEndpoint(const std::wstring& deviceId);
 
 private:
     struct AppliedVol {

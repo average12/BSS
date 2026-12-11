@@ -351,6 +351,44 @@ int32_t AudioEngine::activeUsbMicCount() const {
     return usbMicServer_.activeCount();
 }
 
+bool AudioEngine::enableUsbChannelSink(int32_t channelId, const std::wstring& channelName) {
+    bool ok = usbMicServer_.enableChannelSink(channelId, channelName);
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = channels_.find(channelId);
+        if (it != channels_.end() && it->second) {
+            it->second->usbSinkEnabled = ok;
+        }
+    }
+    wakeDiscovery();
+    return ok;
+}
+
+bool AudioEngine::disableUsbChannelSink(int32_t channelId) {
+    bool ok = usbMicServer_.disableChannelSink(channelId);
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = channels_.find(channelId);
+        if (it != channels_.end() && it->second) {
+            it->second->usbSinkEnabled = false;
+        }
+    }
+    wakeDiscovery();
+    return ok;
+}
+
+bool AudioEngine::renameUsbChannelSink(int32_t channelId, const std::wstring& channelName) {
+    return usbMicServer_.renameChannelSink(channelId, channelName);
+}
+
+std::wstring AudioEngine::getUsbChannelSinkEndpointId(int32_t channelId) const {
+    return usbMicServer_.getChannelSinkEndpointId(channelId);
+}
+
+int32_t AudioEngine::activeUsbChannelSinkCount() const {
+    return usbMicServer_.activeChannelSinkCount();
+}
+
 bool AudioEngine::upsertChannel(int32_t id, BssChannelSourceType srcType, const std::wstring& deviceId,
                                 const std::wstring& procNamesSemi, float volume, bool muted) {
     {
@@ -362,6 +400,7 @@ bool AudioEngine::upsertChannel(int32_t id, BssChannelSourceType srcType, const 
             chPtr->id = id;
             chPtr->dsp.prepare(static_cast<float>(sampleRate_));
             chPtr->audioBuf.assign(static_cast<size_t>(bufferFrames_) * 2, 0.0f);
+            chPtr->usbSinkEnabled = usbMicServer_.hasChannelSink(id);
         }
 
         const bool sourceChanged = isNew || chPtr->sourceType != srcType || chPtr->deviceId != deviceId;
@@ -402,6 +441,7 @@ bool AudioEngine::upsertChannel(int32_t id, BssChannelSourceType srcType, const 
 }
 
 bool AudioEngine::removeChannel(int32_t id) {
+    usbMicServer_.disableChannelSink(id);
     std::lock_guard<std::mutex> lk(stateMutex_);
     auto it = channels_.find(id);
     if (it == channels_.end()) return false;
@@ -602,6 +642,16 @@ void AudioEngine::discoveryThreadMain() {
         {
             std::lock_guard<std::mutex> lk(stateMutex_);
 
+            // Collect all active BSS Virtual Channel Playback Sink endpoint IDs so apps explicitly
+            // playing to "<Channel> (BSS Virtual Audio)" bypass duplicate Process Loopback & Direct Mode!
+            std::unordered_set<std::wstring> allUsbSinkEps;
+            for (const auto& [chId, ch] : channels_) {
+                if (ch && ch->usbSinkEnabled) {
+                    std::wstring ep = usbMicServer_.getChannelSinkEndpointId(chId);
+                    if (!ep.empty()) allUsbSinkEps.insert(ep);
+                }
+            }
+
             // Collect all process names explicitly claimed by BSS_SRC_APPS channels
             std::unordered_set<std::wstring> claimedProcs;
             for (const auto& [_, ch] : channels_) {
@@ -644,6 +694,12 @@ void AudioEngine::discoveryThreadMain() {
                 int32_t matchedCount = 0;
 
                 for (const auto& s : sessions) {
+                    // Any app already outputting directly into a BSS Virtual Channel Playback Sink
+                    // ("Discord (BSS Virtual Audio)", "Game (BSS Virtual Audio)", etc.) is ingested
+                    // natively via UsbMicServer ISO OUT -> skip Process Loopback & session volume hijack!
+                    if (!s.endpointId.empty() && allUsbSinkEps.count(s.endpointId) > 0) {
+                        continue;
+                    }
                     bool match = false;
                     if (ch->sourceType == BSS_SRC_APPS) {
                         for (const auto& targetName : ch->processNamesLower) {
@@ -891,12 +947,20 @@ void AudioEngine::processAudioBlock(size_t frames) {
                 soundboard_.renderAdd(ch->audioBuf.data(), frames);
                 hasPcmSource = true;
             }
+            if (ch->usbSinkEnabled && usbMicServer_.pullChannelSinkAudio(chId, tmpCapBuf_.data(), frames, sampleRate_)) {
+                avxAddInPlace(ch->audioBuf.data(), tmpCapBuf_.data(), totalFloats);
+                hasPcmSource = true;
+            }
         } else if (ch->sourceType == BSS_SRC_CAPTURE_DEVICE || ch->sourceType == BSS_SRC_RENDER_LOOPBACK) {
             if (ch->deviceCapture && ch->deviceCapture->isRunning()) {
                 ch->deviceCapture->readFrames(ch->audioBuf.data(), frames);
                 hasPcmSource = true;
             }
         } else if (ch->sourceType == BSS_SRC_APPS || ch->sourceType == BSS_SRC_SYSTEM_OTHER) {
+            if (ch->usbSinkEnabled && usbMicServer_.pullChannelSinkAudio(chId, tmpCapBuf_.data(), frames, sampleRate_)) {
+                avxAddInPlace(ch->audioBuf.data(), tmpCapBuf_.data(), totalFloats);
+                hasPcmSource = true;
+            }
             for (auto& [pid, pc] : ch->procCaptures) {
                 if (pc && pc->isRunning()) {
                     pc->readFrames(tmpCapBuf_.data(), frames);

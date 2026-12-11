@@ -84,6 +84,8 @@ pub struct AudioController {
     last_meter_tick: Instant,
     save_pending: bool,
     last_dirty_at: Instant,
+    pending_ch_usb_renames: HashMap<i32, String>,
+    last_ch_rename_at: Instant,
     pub any_meter_active: bool,
 }
 
@@ -112,8 +114,8 @@ pub fn spawn_audio_bootstrap(initial_cfg: Option<MixerConfig>) -> (MixerConfig, 
                 if boot_cfg.monitor_device_id.is_empty() {
                     if let Some(d) = pre_devs
                         .iter()
-                        .find(|d| !d.is_capture && d.is_default && !d.is_virtual)
-                        .or_else(|| pre_devs.iter().find(|d| !d.is_capture && !d.is_virtual))
+                        .find(|d| !d.is_capture && d.is_default && !d.is_virtual && !is_bss_virtual_device(d))
+                        .or_else(|| pre_devs.iter().find(|d| !d.is_capture && !d.is_virtual && !is_bss_virtual_device(d)))
                     {
                         boot_cfg.monitor_device_id = d.id.clone();
                         if let Some(pm) = boot_cfg.mixes.iter_mut().find(|m| m.id == boot_cfg.monitor_mix_id) {
@@ -202,6 +204,8 @@ impl AudioController {
             last_meter_tick: now,
             save_pending: false,
             last_dirty_at: now,
+            pending_ch_usb_renames: HashMap::new(),
+            last_ch_rename_at: now,
             any_meter_active: false,
         };
         ctrl.rebuild_hotkey_map();
@@ -227,8 +231,8 @@ impl AudioController {
                     if let Some(def_out_id) = self
                         .devices
                         .iter()
-                        .find(|d| !d.is_capture && d.is_default && !d.is_virtual)
-                        .or_else(|| self.devices.iter().find(|d| !d.is_capture && !d.is_virtual))
+                        .find(|d| !d.is_capture && d.is_default && !d.is_virtual && !is_bss_virtual_device(d))
+                        .or_else(|| self.devices.iter().find(|d| !d.is_capture && !d.is_virtual && !is_bss_virtual_device(d)))
                         .map(|d| d.id.clone())
                     {
                         self.config.monitor_device_id = def_out_id.clone();
@@ -282,7 +286,7 @@ impl AudioController {
                 self.driver_installing = false;
                 self.usb_mic_driver_available = installed;
                 if installed {
-                    self.driver_install_note = "Virtual Audio Driver installed! Attaching Discord & Stream virtual microphones...".into();
+                    self.driver_install_note = "Virtual Audio Driver installed! Attaching BSS virtual microphones & channel outputs...".into();
                     self.refresh_devices_now();
                     self.migrate_legacy_cables_to_usb_mics();
                     let usb_mix_ids: Vec<i32> = self
@@ -294,6 +298,16 @@ impl AudioController {
                         .collect();
                     for mid in usb_mix_ids {
                         self.sync_mix_to_engine(mid);
+                    }
+                    let sink_ch_ids: Vec<i32> = self
+                        .config
+                        .channels
+                        .iter()
+                        .filter(|c| channel_uses_virtual_playback(c.source_type))
+                        .map(|c| c.id)
+                        .collect();
+                    for cid in sink_ch_ids {
+                        self.sync_channel_to_engine(cid);
                     }
                 } else {
                     self.driver_install_note = "Driver install was cancelled or failed. Click Install Driver again and accept the UAC prompt.".into();
@@ -429,7 +443,16 @@ impl AudioController {
             self.any_meter_active = false;
         }
 
-        // 7. Debounced auto-save (600ms after last edit)
+        // 7. Debounced channel USB endpoint renames (400ms after last keystroke -> zero COM stutter while typing!)
+        if !self.pending_ch_usb_renames.is_empty() && now.duration_since(self.last_ch_rename_at) >= Duration::from_millis(400) {
+            let pending: Vec<(i32, String)> = self.pending_ch_usb_renames.drain().collect();
+            for (cid, name) in pending {
+                let wn = to_wide_null(&name);
+                unsafe { bss_usb_ch_rename(cid, wn.as_ptr()) };
+            }
+        }
+
+        // 8. Debounced auto-save (600ms after last edit)
         if self.save_pending && now.duration_since(self.last_dirty_at) >= Duration::from_millis(600) {
             self.save_pending = false;
             save_config(&self.config);
@@ -547,7 +570,7 @@ impl AudioController {
         if !self.config.settings.auto_rename_virtual_mics {
             return;
         }
-        // Keep USB mics and any manually-bound legacy cable pairs named cleanly
+        // Keep USB mics, USB channel playback sinks, and any manually-bound legacy cable pairs named cleanly
         for mix in &self.config.mixes {
             if mix.use_usb_virtual_mic {
                 let wn = to_wide_null(&mix.name);
@@ -558,6 +581,14 @@ impl AudioController {
                     let render_desc = format!("{} Cable Sink", mix.name);
                     ffi::rename_audio_endpoint(&pair.capture_id, &mix.name, "BSS Virtual Audio");
                     ffi::rename_audio_endpoint(&pair.render_id, &render_desc, "BSS Legacy Cable");
+                }
+            }
+        }
+        if self.usb_mic_driver_available {
+            for ch in &self.config.channels {
+                if channel_uses_virtual_playback(ch.source_type) {
+                    let wn = to_wide_null(&ch.name);
+                    unsafe { bss_usb_ch_rename(ch.id, wn.as_ptr()) };
                 }
             }
         }
@@ -585,14 +616,34 @@ impl AudioController {
     }
 
     pub fn sync_channel_to_engine(&mut self, ch_id: i32) {
-        if let Some(ch) = self.config.channels.iter().find(|c| c.id == ch_id) {
+        if let Some(ch) = self.config.channels.iter().find(|c| c.id == ch_id).cloned() {
             let dev = to_wide_null(&ch.device_id);
             let procs = to_wide_null(&ch.process_names.join(";"));
             unsafe {
                 bss_channel_upsert(ch.id, ch.source_type, dev.as_ptr(), procs.as_ptr(), ch.master_volume, ch.muted as i32);
                 let dsp = ch.dsp.to_native();
                 bss_channel_set_dsp(ch.id, &dsp);
+                if self.usb_mic_driver_available && channel_uses_virtual_playback(ch.source_type) {
+                    let wn = to_wide_null(&ch.name);
+                    bss_usb_ch_enable(ch.id, wn.as_ptr());
+                } else {
+                    bss_usb_ch_disable(ch.id);
+                }
             }
+        }
+        self.mark_dirty();
+    }
+
+    pub fn rename_channel(&mut self, ch_id: i32, new_name: String) {
+        let clean = if new_name.trim().is_empty() { "Channel".to_string() } else { new_name };
+        let mut should_rename_usb = false;
+        if let Some(ch) = self.config.channels.iter_mut().find(|c| c.id == ch_id) {
+            ch.name = clean.clone();
+            should_rename_usb = self.usb_mic_driver_available && channel_uses_virtual_playback(ch.source_type);
+        }
+        if should_rename_usb {
+            self.pending_ch_usb_renames.insert(ch_id, clean);
+            self.last_ch_rename_at = Instant::now();
         }
         self.mark_dirty();
     }
@@ -1057,6 +1108,12 @@ pub fn sync_secondary_assets(cfg: &MixerConfig, usb_ok: bool) {
                 unsafe { bss_usb_mic_enable_for_mix(mix.id, wn.as_ptr()) };
             }
         }
+        for ch in &cfg.channels {
+            if channel_uses_virtual_playback(ch.source_type) {
+                let wn = to_wide_null(&ch.name);
+                unsafe { bss_usb_ch_enable(ch.id, wn.as_ptr()) };
+            }
+        }
     }
 
     for ch in &cfg.channels {
@@ -1085,15 +1142,30 @@ pub fn sync_config_to_engine(cfg: &MixerConfig, _devices: &[AudioDeviceInfo], us
     sync_secondary_assets(cfg, usb_ok);
 }
 
+/// Channels with source_type Apps (0), Soundboard (3), or System Catch-All (4)
+/// each get a native Playback-Only USB Output Device named "<ChannelName> (BSS Virtual Audio)"
+/// so Discord, games, and Windows Sound Settings show every channel just like Elgato Wave Link.
+pub fn channel_uses_virtual_playback(source_type: i32) -> bool {
+    matches!(source_type, 0 | 3 | 4)
+}
+
 pub fn is_bss_virtual_device(d: &AudioDeviceInfo) -> bool {
-    d.parent_id.to_ascii_uppercase().contains("VID_1209&PID_B5")
+    let pid = d.parent_id.to_ascii_uppercase();
+    pid.contains("VID_1209&PID_B5")
+        || pid.contains("VID_1209&PID_B6")
         || d.name.to_ascii_lowercase().contains("bss virtual")
 }
 
 pub fn detect_virtual_mic_pairs(devices: &[AudioDeviceInfo]) -> Vec<VirtualMicPair> {
     let mut pairs = Vec::new();
-    let renders: Vec<&AudioDeviceInfo> = devices.iter().filter(|d| !d.is_capture && d.is_virtual).collect();
-    let captures: Vec<&AudioDeviceInfo> = devices.iter().filter(|d| d.is_capture && d.is_virtual).collect();
+    let renders: Vec<&AudioDeviceInfo> = devices
+        .iter()
+        .filter(|d| !d.is_capture && d.is_virtual && !is_bss_virtual_device(d))
+        .collect();
+    let captures: Vec<&AudioDeviceInfo> = devices
+        .iter()
+        .filter(|d| d.is_capture && d.is_virtual && !is_bss_virtual_device(d))
+        .collect();
     let mut used = HashSet::new();
 
     let is_16ch = |name: &str| {

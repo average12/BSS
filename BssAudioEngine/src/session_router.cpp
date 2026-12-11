@@ -333,11 +333,12 @@ std::vector<BssAudioDeviceInfo> SessionRouter::enumerateDevices() {
                     for (auto& ch : u) ch = static_cast<wchar_t>(std::towupper(ch));
                     return u;
                 }();
-                const bool isBssUsbMic = parentUp.find(L"VID_1209&PID_B5") != std::wstring::npos;
+                const bool isBssUsbDev = parentUp.find(L"VID_1209&PID_B5") != std::wstring::npos ||
+                                         parentUp.find(L"VID_1209&PID_B6") != std::wstring::npos;
 
                 info.isCapture = (flow == eCapture) ? 1 : 0;
                 info.isDefault = (idW == defaultId) ? 1 : 0;
-                info.isVirtual = (isBssUsbMic || isLikelyVirtualDevice(friendlyName)) ? 1 : 0;
+                info.isVirtual = (isBssUsbDev || isLikelyVirtualDevice(friendlyName)) ? 1 : 0;
                 info.sampleRate = devSampleRate;
                 info.channels = devChannels;
 
@@ -693,6 +694,43 @@ std::wstring SessionRouter::getDefaultCaptureEndpointId() {
 }
 
 bool SessionRouter::setDefaultCaptureEndpoint(const std::wstring& deviceId) {
+    if (deviceId.empty()) return false;
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(hrCom);
+    bool ok = false;
+
+    ComPtr<IPolicyConfigBss> pc;
+    if (SUCCEEDED(CoCreateInstance(CLSID_PolicyConfigBss, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pc))) && pc) {
+        HRESULT hr1 = pc->SetDefaultEndpoint(deviceId.c_str(), eConsole);
+        HRESULT hr2 = pc->SetDefaultEndpoint(deviceId.c_str(), eMultimedia);
+        HRESULT hr3 = pc->SetDefaultEndpoint(deviceId.c_str(), eCommunications);
+        ok = SUCCEEDED(hr1) || SUCCEEDED(hr2) || SUCCEEDED(hr3);
+    }
+    if (comInit) CoUninitialize();
+    return ok;
+}
+
+std::wstring SessionRouter::getDefaultRenderEndpointId() {
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(hrCom);
+    std::wstring res;
+
+    ComPtr<IMMDeviceEnumerator> en;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en) {
+        ComPtr<IMMDevice> defDev;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(defDev->GetId(&id)) && id) {
+                res = id;
+                CoTaskMemFree(id);
+            }
+        }
+    }
+    if (comInit) CoUninitialize();
+    return res;
+}
+
+bool SessionRouter::setDefaultRenderEndpoint(const std::wstring& deviceId) {
     if (deviceId.empty()) return false;
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInit = SUCCEEDED(hrCom);

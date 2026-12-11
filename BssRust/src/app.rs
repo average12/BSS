@@ -298,8 +298,9 @@ impl eframe::App for BssDesktopApp {
                                 .flat_map(|m| m.output_device_ids.iter())
                                 .filter(|oid| self.ctrl.virtual_pairs.iter().any(|vp| vp.render_id.eq_ignore_ascii_case(oid)))
                                 .count() as i32;
-                            let active_virt = bound_cables
-                                + unsafe { crate::ffi::bss_usb_mic_active_count() };
+                            let active_mics = bound_cables + unsafe { crate::ffi::bss_usb_mic_active_count() };
+                            let active_ch_outs = unsafe { crate::ffi::bss_usb_ch_active_count() };
+                            let active_virt = active_mics + active_ch_outs;
                             ui.label(RichText::new("NATIVE RUST + C++20 AVX2").size(9.5).strong().color(ACCENT_TEAL));
                             ui.add_space(3.0);
                             ui.horizontal(|ui| {
@@ -309,15 +310,19 @@ impl eframe::App for BssDesktopApp {
                             });
                             if self.ctrl.engine_ready && !self.ctrl.usb_mic_driver_available && active_virt == 0 {
                                 ui.label(RichText::new("Virtual Driver Needed").size(11.5).color(ACCENT_AMBER));
+                            } else if active_ch_outs > 0 {
+                                ui.label(RichText::new(format!("{} Outputs • {} Mics", active_ch_outs, active_mics)).size(11.5).color(TEXT_MUTED));
                             } else {
                                 ui.label(RichText::new(format!("{} Virtual Outputs Ready", active_virt)).size(11.5).color(TEXT_MUTED));
                             }
                         });
                     card_resp.response.on_hover_text(format!(
-                        "Total Process CPU: {:.2}% (matches Task Manager)\nAudio DSP Budget: {:.1}% of 10ms block\nWorking Set RAM: {:.1} MB",
+                        "Total Process CPU: {:.2}% (matches Task Manager)\nAudio DSP Budget: {:.1}% of 10ms block\nWorking Set RAM: {:.1} MB\nVirtual Channel Outputs: {}  |  Virtual Mics: {}",
                         self.ctrl.process_cpu_percent,
                         self.ctrl.telemetry.cpu_load_percent,
                         self.ctrl.process_memory_mb,
+                        unsafe { crate::ffi::bss_usb_ch_active_count() },
+                        unsafe { crate::ffi::bss_usb_mic_active_count() },
                     ));
                 }
             });

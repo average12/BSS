@@ -380,7 +380,7 @@ pub fn render_mix_editor_modal(
                                 });
                                 ui.add_space(3.0);
                                 ui.label(
-                                    RichText::new("Keep Discord Output Device on your Headphones / Windows Default — BSS captures Discord automatically.")
+                                    RichText::new("Discord Output Device: Pick Discord (BSS Virtual Audio) — or leave on Headphones (both work!).")
                                         .size(11.0)
                                         .color(TEXT_MUTED),
                                 );
@@ -391,7 +391,12 @@ pub fn render_mix_editor_modal(
             ui.add_space(10.0);
 
             // === SECTION 3: Physical Speakers & Output Device Routing ===
-            let renders: Vec<_> = ctrl.devices.iter().filter(|d| !d.is_capture).cloned().collect();
+            let renders: Vec<_> = ctrl
+                .devices
+                .iter()
+                .filter(|d| !d.is_capture && !crate::controller::is_bss_virtual_device(d))
+                .cloned()
+                .collect();
             let mut outs = ctrl.config.mixes[idx].output_device_ids.clone();
             let selected_count = renders.iter().filter(|d| outs.iter().any(|id| id.eq_ignore_ascii_case(&d.id))).count();
             let legacy_count = renders.iter().filter(|d| d.is_virtual).count();
@@ -714,7 +719,7 @@ pub fn render_smart_switch_modal(
     // Seed priority list with connected physical render devices if empty
     if ctrl.config.settings.smart_switch_priority_ids.is_empty() {
         for d in &ctrl.devices {
-            if !d.is_capture && !d.is_virtual {
+            if !d.is_capture && !d.is_virtual && !crate::controller::is_bss_virtual_device(d) {
                 ctrl.config.settings.smart_switch_priority_ids.push(d.id.clone());
             }
         }
@@ -850,7 +855,12 @@ pub fn render_smart_switch_modal(
                 .show(ui, |ui| {
                     ui.label(RichText::new("MIXER OUTPUT POPOVER VISIBILITY").size(10.5).strong().color(TEXT_SECONDARY));
                     ui.add_space(6.0);
-                    let renders: Vec<_> = ctrl.devices.iter().filter(|d| !d.is_capture).cloned().collect();
+                    let renders: Vec<_> = ctrl
+                        .devices
+                        .iter()
+                        .filter(|d| !d.is_capture && !crate::controller::is_bss_virtual_device(d))
+                        .cloned()
+                        .collect();
                     let mut hidden = ctrl.config.settings.hidden_output_device_ids.clone();
                     let mut hid_changed = false;
 

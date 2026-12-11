@@ -138,6 +138,41 @@ BSS_API int32_t bss_usb_mic_active_count() {
     return eng ? eng->activeUsbMicCount() : 0;
 }
 
+BSS_API int32_t bss_usb_ch_enable(int32_t channelId, const wchar_t* channelName) {
+    auto* eng = getEngine();
+    return eng && eng->enableUsbChannelSink(channelId, safeWStr(channelName)) ? 1 : 0;
+}
+
+BSS_API int32_t bss_usb_ch_disable(int32_t channelId) {
+    auto* eng = getEngine();
+    return eng && eng->disableUsbChannelSink(channelId) ? 1 : 0;
+}
+
+BSS_API int32_t bss_usb_ch_rename(int32_t channelId, const wchar_t* channelName) {
+    auto* eng = getEngine();
+    return eng && eng->renameUsbChannelSink(channelId, safeWStr(channelName)) ? 1 : 0;
+}
+
+BSS_API int32_t bss_usb_ch_get_endpoint_id(int32_t channelId, wchar_t* outId, int32_t maxLen) {
+    auto* eng = getEngine();
+    if (!eng || !outId || maxLen <= 0) return 0;
+    std::wstring ep = eng->getUsbChannelSinkEndpointId(channelId);
+    if (ep.empty()) {
+        outId[0] = L'\0';
+        return 0;
+    }
+    size_t n = ep.size();
+    if (n >= static_cast<size_t>(maxLen)) n = static_cast<size_t>(maxLen - 1);
+    std::memcpy(outId, ep.c_str(), n * sizeof(wchar_t));
+    outId[n] = L'\0';
+    return 1;
+}
+
+BSS_API int32_t bss_usb_ch_active_count() {
+    auto* eng = getEngine();
+    return eng ? eng->activeUsbChannelSinkCount() : 0;
+}
+
 BSS_API int32_t bss_channel_upsert(
     int32_t channelId,
     int32_t sourceType,

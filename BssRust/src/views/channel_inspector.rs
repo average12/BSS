@@ -1,5 +1,6 @@
 use crate::controller::AudioController;
 use crate::ffi::{bss_vst3_open_editor, bss_vst3_set_bypass, to_wide_null};
+use crate::icons::{draw_icon, Icon};
 use crate::theme::*;
 use crate::views::TextureCache;
 use crate::win32;
@@ -84,8 +85,7 @@ pub fn render_channel_inspector_modal(
                         .font(egui::FontId::proportional(15.0)),
                 );
                 if resp.changed() {
-                    ctrl.config.channels[ch_idx].name = if name.trim().is_empty() { "Channel".into() } else { name };
-                    ctrl.mark_dirty();
+                    ctrl.rename_channel(ch_id, name);
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -249,13 +249,46 @@ pub fn render_channel_inspector_modal(
                             ui.set_min_height(345.0);
                             if !state.tab_effects {
                                 let src_type = ctrl.config.channels[ch_idx].source_type;
+                                let ch_name_now = ctrl.config.channels[ch_idx].name.clone();
+                                if crate::controller::channel_uses_virtual_playback(src_type) && ctrl.usb_mic_driver_available {
+                                    let ep_ready = !crate::ffi::usb_ch_get_endpoint(ch_id).is_empty();
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(0x10, 0x1A, 0x18))
+                                        .stroke(Stroke::new(1.0, ACCENT_TEAL.linear_multiply(0.28)))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(vec2(9.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                                draw_icon(ui.painter(), Icon::SpeakerOn, ir.center(), 13.0, ACCENT_TEAL);
+                                                ui.label(RichText::new("Output Device:").size(11.0).color(TEXT_MUTED));
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("{} (BSS Virtual Audio)", ch_name_now))
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    ui.label(
+                                                        RichText::new(if ep_ready { "Ready" } else { "Attaching..." })
+                                                            .size(10.0)
+                                                            .color(if ep_ready { ACCENT_TEAL } else { ACCENT_AMBER }),
+                                                    );
+                                                });
+                                            });
+                                        });
+                                    ui.add_space(7.0);
+                                }
                                 if src_type == 0 {
                                     // Per-App Channel List + Searchable "+ Add app" Picker
                                     let running: HashSet<String> = ctrl.sessions.iter().map(|s| s.process_name.to_ascii_lowercase()).collect();
                                     let assigned = ctrl.config.channels[ch_idx].process_names.clone();
                                     let mut to_remove_proc: Option<String> = None;
 
-                                    ScrollArea::vertical().max_height(285.0).show(ui, |ui| {
+                                    ScrollArea::vertical().max_height(242.0).show(ui, |ui| {
                                         if assigned.is_empty() {
                                             ui.label(
                                                 RichText::new("No apps assigned yet. Click + Add app below to pick from running or installed apps.")
@@ -416,7 +449,7 @@ pub fn render_channel_inspector_modal(
                                     let list: Vec<_> = ctrl
                                         .devices
                                         .iter()
-                                        .filter(|d| d.is_capture == want_cap && (!want_cap || !crate::controller::is_bss_virtual_device(d)))
+                                        .filter(|d| d.is_capture == want_cap && !crate::controller::is_bss_virtual_device(d))
                                         .cloned()
                                         .collect();
                                     egui::ComboBox::from_id_salt("ch_dev_source_combo")

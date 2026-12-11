@@ -24,19 +24,31 @@ public:
     bool start();
     void stop();
 
-    // Enable or update a Capture-Only 48kHz Stereo Virtual USB Microphone for a mix.
+    // Enable or update a Capture-Only 48kHz Stereo Virtual USB Microphone for a mix (appears under Input Devices).
     // Attachment & Windows branding happen asynchronously so UI/engine never block.
     bool enableForMix(int32_t mixId, const std::wstring& mixName);
     bool disableForMix(int32_t mixId);
     bool renameForMix(int32_t mixId, const std::wstring& newName);
 
+    // Enable or update a Playback-Only 48kHz Stereo Virtual USB Output for an input channel
+    // (appears under Output Devices in Windows/Discord/Games as "<Channel Name> (BSS Virtual Audio)"!).
+    bool enableChannelSink(int32_t channelId, const std::wstring& channelName);
+    bool disableChannelSink(int32_t channelId);
+    bool renameChannelSink(int32_t channelId, const std::wstring& newName);
+
     // Real-time lock-free audio feed called directly from AudioEngine::processAudioBlock().
     void pushMixAudio(int32_t mixId, const float* interleavedStereo, size_t frames, int32_t engineSampleRate);
+    // Real-time lock-free pull of audio played by Windows/Discord into a channel's Virtual USB Playback Sink.
+    // Returns true if audio was active and written to dstInterleavedStereo.
+    bool pullChannelSinkAudio(int32_t channelId, float* dstInterleavedStereo, size_t frames, int32_t engineSampleRate);
 
-    // Query resolved Windows WASAPI capture endpoint ID (empty while still enumerating).
+    // Query resolved Windows WASAPI endpoint IDs (empty while still enumerating).
     std::wstring getEndpointId(int32_t mixId) const;
+    std::wstring getChannelSinkEndpointId(int32_t channelId) const;
     bool hasSlotForMix(int32_t mixId) const;
+    bool hasChannelSink(int32_t channelId) const;
     int32_t activeCount() const;
+    int32_t activeChannelSinkCount() const;
 
 private:
     struct MicSlot;
@@ -62,10 +74,12 @@ private:
 
     mutable std::mutex slotsMutex_;
     std::unordered_map<int32_t, std::shared_ptr<MicSlot>> slotsByMix_;
+    std::unordered_map<int32_t, std::shared_ptr<MicSlot>> slotsByChannel_;
     std::unordered_map<std::string, std::shared_ptr<MicSlot>> slotsByBusId_;
 
     std::mutex attachMutex_;
     std::wstring savedPhysicalDefaultMic_;
+    std::wstring savedPhysicalDefaultRender_;
 
     std::mutex clientThreadsMutex_;
     std::vector<std::thread> clientThreads_;

@@ -207,7 +207,7 @@ pub fn render_mixer_view(
                                 let mut renders: Vec<_> = ctrl
                                     .devices
                                     .iter()
-                                    .filter(|d| !d.is_capture)
+                                    .filter(|d| !d.is_capture && !crate::controller::is_bss_virtual_device(d))
                                     .filter(|d| {
                                         let is_cur = d.id.eq_ignore_ascii_case(&ctrl.config.monitor_device_id);
                                         if state.show_hidden_devices_in_pop || is_cur {
