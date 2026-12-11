@@ -44,6 +44,7 @@ struct ChannelNode {
     float currentGain = 1.0f;
     bool hasSignal = false;
     bool usbSinkEnabled = false;
+    bool usbSinkWasStreaming = false;
 
     // Audio sources
     std::unique_ptr<WasapiCaptureStream> deviceCapture; // for CaptureDevice or RenderLoopback
@@ -189,6 +190,10 @@ private:
 
     // Optional Silent Virtual Sink device ID for full isolated App-Channel DSP & independent per-mix mute
     std::wstring silentSinkDeviceId_;
+
+    // PIDs currently streaming directly into a BSS Virtual Channel Playback Sink ("Discord (BSS Virtual Audio)", etc.)
+    // Excluded from Windows Process Loopback across ALL channels so audio can never be captured twice!
+    std::unordered_set<uint32_t> usbSinkExcludedPids_;
 
     // Shared render streams keyed by Windows endpoint device ID
     std::unordered_map<std::wstring, std::unique_ptr<WasapiRenderStream>> renderStreams_;

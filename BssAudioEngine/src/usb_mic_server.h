@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -41,6 +42,11 @@ public:
     // Real-time lock-free pull of audio played by Windows/Discord into a channel's Virtual USB Playback Sink.
     // Returns true if audio was active and written to dstInterleavedStereo.
     bool pullChannelSinkAudio(int32_t channelId, float* dstInterleavedStereo, size_t frames, int32_t engineSampleRate);
+    // Returns true if Windows/Discord is actively streaming to this channel's Virtual USB Playback Sink
+    // (or received ISO OUT audio within holdMs). Lock-free try-lock safe for the real-time audio thread.
+    bool isChannelSinkStreaming(int32_t channelId, uint64_t holdMs = 3000, bool fallbackIfContended = false) const;
+    // Optional callback invoked when a playback sink transitions to active streaming (wakes session discovery).
+    void setOnSinkStateChanged(std::function<void()> cb);
 
     // Query resolved Windows WASAPI endpoint IDs (empty while still enumerating).
     std::wstring getEndpointId(int32_t mixId) const;
@@ -62,10 +68,14 @@ private:
     void handleClientSocket(uintptr_t sockVal);
     void attachWorker(std::shared_ptr<MicSlot> slot);
     void resolveAndBrandEndpoint(std::shared_ptr<MicSlot> slot);
+    void notifySinkStateChanged();
 
     SessionRouter& router_;
     std::wstring usbipExe_;
     uint16_t port_ = 32450;
+
+    mutable std::mutex cbMutex_;
+    std::function<void()> onSinkStateChanged_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};

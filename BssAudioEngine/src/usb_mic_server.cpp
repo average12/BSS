@@ -109,6 +109,7 @@ struct UsbMicServer::MicSlot {
     std::atomic<bool> active{true};
     std::atomic<bool> attached{false};
     std::atomic<bool> attachInFlight{false};
+    std::atomic<uint64_t> lastIsoOutTickMs{0};
     std::atomic<uintptr_t> clientSock{~uintptr_t(0)};
 
     // Simple fractional accumulator for non-48kHz engine sample rates
@@ -186,6 +187,7 @@ struct UsbMicServer::MicSlot {
         auto pushBytes = [&](const uint8_t* ptr, size_t len) {
             const size_t frames = len / 4;
             if (frames == 0) return;
+            lastIsoOutTickMs.store(GetTickCount64(), std::memory_order_relaxed);
             if (scratch.size() < frames * 2) scratch.resize(frames * 2);
             const int16_t* in = reinterpret_cast<const int16_t*>(ptr);
             if (muted) {
@@ -360,6 +362,7 @@ void UsbMicServer::detachStaleBssPorts(const std::wstring& usbipExe) {
     if (usbipExe.empty()) return;
     const std::string listing = runHiddenProcess(L"\"" + usbipExe + L"\" port", 2500);
     int currentPort = -1;
+    bool detachedAny = false;
     size_t pos = 0;
     while (pos < listing.size()) {
         size_t nl = listing.find('\n', pos);
@@ -370,8 +373,12 @@ void UsbMicServer::detachStaleBssPorts(const std::wstring& usbipExe) {
             currentPort = std::atoi(line.c_str() + 5);
         } else if (currentPort >= 0 && line.find("127.0.0.1:32450/") != std::string::npos) {
             runHiddenProcess(L"\"" + usbipExe + L"\" detach -p " + std::to_wstring(currentPort), 2500);
+            detachedAny = true;
             currentPort = -1;
         }
+    }
+    if (detachedAny) {
+        Sleep(300);
     }
 }
 
@@ -422,10 +429,10 @@ bool UsbMicServer::start() {
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
-    // Clean any orphaned BSS ports asynchronously on first start
+    // Detach any orphaned BSS ports BEFORE accepting new connections so Windows PnP never sees duplicate VID/PID!
     const std::wstring exeCopy = usbipExe_;
-    acceptThread_ = std::thread(&UsbMicServer::acceptThreadMain, this);
     detachStaleBssPorts(exeCopy);
+    acceptThread_ = std::thread(&UsbMicServer::acceptThreadMain, this);
     return true;
 }
 
@@ -752,6 +759,38 @@ bool UsbMicServer::pullChannelSinkAudio(int32_t channelId, float* dstInterleaved
     }
 }
 
+bool UsbMicServer::isChannelSinkStreaming(int32_t channelId, uint64_t holdMs, bool fallbackIfContended) const {
+    if (!running_.load(std::memory_order_relaxed)) return false;
+    std::shared_ptr<MicSlot> slot;
+    {
+        std::unique_lock<std::mutex> lk(slotsMutex_, std::try_to_lock);
+        if (!lk.owns_lock()) return fallbackIfContended;
+        auto it = slotsByChannel_.find(channelId);
+        if (it == slotsByChannel_.end()) return false;
+        slot = it->second;
+    }
+    if (!slot || !slot->attached.load(std::memory_order_relaxed)) return false;
+    if (slot->altSetting1.load(std::memory_order_relaxed) != 0) return true;
+    const uint64_t lastMs = slot->lastIsoOutTickMs.load(std::memory_order_relaxed);
+    if (lastMs == 0) return false;
+    const uint64_t nowMs = GetTickCount64();
+    return nowMs >= lastMs && (nowMs - lastMs) <= holdMs;
+}
+
+void UsbMicServer::setOnSinkStateChanged(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(cbMutex_);
+    onSinkStateChanged_ = std::move(cb);
+}
+
+void UsbMicServer::notifySinkStateChanged() {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lk(cbMutex_);
+        cb = onSinkStateChanged_;
+    }
+    if (cb) cb();
+}
+
 void UsbMicServer::pushMixAudio(int32_t mixId, const float* interleavedStereo, size_t frames, int32_t engineSampleRate) {
     if (!running_.load(std::memory_order_relaxed) || !interleavedStereo || frames == 0) return;
 
@@ -904,11 +943,24 @@ void UsbMicServer::attachWorker(std::shared_ptr<MicSlot> slot) {
         uint32_t attachEc = 1;
         std::string attachOut = runHiddenProcess(cmd, 6000, &attachEc);
 
-        // Retry up to 2 times if first attach coincided with fresh driver startup or Windows logon
-        for (int retry = 0; retry < 2 && !slot->attached.load(std::memory_order_acquire) && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire); ++retry) {
-            Sleep(500);
-            if (!slot->attached.load(std::memory_order_acquire)) {
-                attachOut = runHiddenProcess(cmd, 6000, &attachEc);
+        // If usbip.exe returned 0, the kernel VHCI port is ALREADY allocated — wait up to 3s for its TCP
+        // handshake without blindly re-running attach (which would create duplicate VID/PID USB devices!).
+        if (attachEc == 0) {
+            for (int w = 0; w < 60 && !slot->attached.load(std::memory_order_acquire) && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire); ++w) {
+                Sleep(50);
+            }
+        } else {
+            // Only retry attach if usbip.exe actually returned a non-zero error code (e.g. during driver boot)
+            for (int retry = 0; retry < 2 && attachEc != 0 && !slot->attached.load(std::memory_order_acquire) && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire); ++retry) {
+                Sleep(500);
+                if (!slot->attached.load(std::memory_order_acquire)) {
+                    attachOut = runHiddenProcess(cmd, 6000, &attachEc);
+                    if (attachEc == 0) {
+                        for (int w = 0; w < 60 && !slot->attached.load(std::memory_order_acquire) && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire); ++w) {
+                            Sleep(50);
+                        }
+                    }
+                }
             }
         }
 
@@ -1051,7 +1103,7 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
         if (it != slotsByBusId_.end()) slot = it->second;
     }
 
-    if (!slot || !slot->active.load(std::memory_order_acquire)) {
+    if (!slot || !slot->active.load(std::memory_order_acquire) || slot->attached.exchange(true, std::memory_order_acq_rel)) {
         uint8_t rep[8]{0x01, 0x11, 0x00, 0x03, 0, 0, 0, 1};
         sendAll(s, rep, 8);
         closesocket(s);
@@ -1060,12 +1112,12 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
 
     uint8_t rep[8]{0x01, 0x11, 0x00, 0x03, 0, 0, 0, 0};
     if (!sendAll(s, rep, 8) || !writeSummary(*slot)) {
+        slot->attached.store(false, std::memory_order_release);
         closesocket(s);
         return;
     }
 
     slot->clientSock.store(sockVal, std::memory_order_release);
-    slot->attached.store(true, std::memory_order_release);
 
     // Async ISO IN Pacer thread so queued Windows usbaudio.sys URBs never stall or drop frames!
     std::mutex sendMutex;
@@ -1282,8 +1334,14 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
                     case 0x08: inPayload = { slot->configuration.load(std::memory_order_relaxed) }; break;
                     case 0x0B: // SET_INTERFACE
                         if ((wIdx & 0xFF) == 1) {
-                            slot->altSetting1.store(static_cast<uint8_t>(wVal & 0xFF), std::memory_order_relaxed);
-                            if ((wVal & 0xFF) == 0) slot->ring.clear();
+                            const uint8_t newAlt = static_cast<uint8_t>(wVal & 0xFF);
+                            const uint8_t oldAlt = slot->altSetting1.exchange(newAlt, std::memory_order_relaxed);
+                            if (newAlt == 0) {
+                                slot->ring.clear();
+                            } else if (slot->isPlaybackSink) {
+                                slot->lastIsoOutTickMs.store(GetTickCount64(), std::memory_order_relaxed);
+                                if (oldAlt == 0) notifySinkStateChanged();
+                            }
                             isoClockInit = false;
                         }
                         break;
@@ -1330,7 +1388,11 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
             if (!sendRetSubmit(seq, status, actualLen, false, 0, inPayload, noPkts, ctrlFrameOut)) break;
         } else if (ep == 1 && isIso && ((dir == 1 && !slot->isPlaybackSink) || (dir == 0 && slot->isPlaybackSink))) {
             // If usbaudio.sys is actively submitting ISO URBs, streaming alt-setting 1 is guaranteed active
-            slot->altSetting1.store(1, std::memory_order_relaxed);
+            const uint8_t prevAlt = slot->altSetting1.exchange(1, std::memory_order_relaxed);
+            if (dir == 0 && slot->isPlaybackSink) {
+                slot->lastIsoOutTickMs.store(GetTickCount64(), std::memory_order_relaxed);
+                if (prevAlt == 0) notifySinkStateChanged();
+            }
             uint32_t totalBytes = 0;
             for (const auto& p : pkts) totalBytes += p.length;
             if (totalBytes == 0) totalBytes = bufLen;

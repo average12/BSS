@@ -383,8 +383,10 @@ std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstri
                         if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &pv))) {
                             if (pv.vt == VT_LPWSTR && pv.pwszVal) {
                                 std::wstring fn = toLowerW(pv.pwszVal);
-                                if (fn.find(L"bss virtual") != std::wstring::npos ||
-                                    fn.find(L"vb-audio") != std::wstring::npos ||
+                                // Skip legacy third-party loopback cables (never BSS Virtual Channel Sinks! AudioEngine
+                                // MUST see sessions on "<Channel> (BSS Virtual Audio)" so it excludes those PIDs from
+                                // duplicate Windows Process Loopback capture!).
+                                if (fn.find(L"vb-audio") != std::wstring::npos ||
                                     fn.find(L"virtual audio cable") != std::wstring::npos ||
                                     fn.find(L"cable in 16ch") != std::wstring::npos) {
                                     skipVirtual = true;

@@ -150,7 +150,9 @@ inline void decayMeter(std::atomic<float>& atom, float instant, float attack = 0
 
 } // namespace
 
-AudioEngine::AudioEngine() : usbMicServer_(sessionRouter_), soundboard_(48000) {}
+AudioEngine::AudioEngine() : usbMicServer_(sessionRouter_), soundboard_(48000) {
+    usbMicServer_.setOnSinkStateChanged([this]() { wakeDiscovery(); });
+}
 
 AudioEngine::~AudioEngine() {
     shutdown();
@@ -642,15 +644,36 @@ void AudioEngine::discoveryThreadMain() {
         {
             std::lock_guard<std::mutex> lk(stateMutex_);
 
-            // Collect all active BSS Virtual Channel Playback Sink endpoint IDs so apps explicitly
-            // playing to "<Channel> (BSS Virtual Audio)" bypass duplicate Process Loopback & Direct Mode!
-            std::unordered_set<std::wstring> allUsbSinkEps;
+            // Collect all active BSS Virtual Channel Playback Sink endpoint IDs (lowercased!) so any app
+            // outputting to "<Channel> (BSS Virtual Audio)" bypasses duplicate Windows Process Loopback!
+            // Windows Process Loopback (INCLUDE_TARGET_PROCESS_TREE) captures ALL render streams of a PID
+            // across EVERY endpoint in Windows — including our USB sink — so if a PID or process is
+            // streaming to any BSS Virtual Channel Sink, we MUST exclude that PID & process tree from
+            // Process Loopback across ALL channels to guarantee zero double-audio / echo!
+            std::unordered_map<std::wstring, int32_t> usbSinkEpToCh;
             for (const auto& [chId, ch] : channels_) {
                 if (ch && ch->usbSinkEnabled) {
                     std::wstring ep = usbMicServer_.getChannelSinkEndpointId(chId);
-                    if (!ep.empty()) allUsbSinkEps.insert(ep);
+                    if (!ep.empty()) usbSinkEpToCh[toLowerW(ep)] = chId;
                 }
             }
+
+            std::unordered_set<uint32_t> usbSinkRoutedPids;
+            std::unordered_set<std::wstring> usbSinkRoutedProcs;
+            std::unordered_map<int32_t, int32_t> usbSinkAppCounts;
+            for (const auto& s : sessions) {
+                if (s.endpointId.empty()) continue;
+                const auto sit = usbSinkEpToCh.find(toLowerW(s.endpointId));
+                if (sit == usbSinkEpToCh.end()) continue;
+                const int32_t ownerChId = sit->second;
+                const bool sinkLive = s.active || usbMicServer_.isChannelSinkStreaming(ownerChId, 5000);
+                if (sinkLive) {
+                    ++usbSinkAppCounts[ownerChId];
+                    if (s.pid != 0) usbSinkRoutedPids.insert(s.pid);
+                    if (!s.processName.empty()) usbSinkRoutedProcs.insert(s.processName);
+                }
+            }
+            usbSinkExcludedPids_ = usbSinkRoutedPids;
 
             // Collect all process names explicitly claimed by BSS_SRC_APPS channels
             std::unordered_set<std::wstring> claimedProcs;
@@ -693,11 +716,23 @@ void AudioEngine::discoveryThreadMain() {
                 float bestPeak = 0.0f;
                 int32_t matchedCount = 0;
 
+                const bool chUsbSinkLive = ch->usbSinkEnabled && usbMicServer_.isChannelSinkStreaming(chId, 5000);
+
                 for (const auto& s : sessions) {
-                    // Any app already outputting directly into a BSS Virtual Channel Playback Sink
-                    // ("Discord (BSS Virtual Audio)", "Game (BSS Virtual Audio)", etc.) is ingested
-                    // natively via UsbMicServer ISO OUT -> skip Process Loopback & session volume hijack!
-                    if (!s.endpointId.empty() && allUsbSinkEps.count(s.endpointId) > 0) {
+                    // Any app outputting to ANY BSS Virtual Channel Playback Sink ("Discord (BSS Virtual Audio)",
+                    // "Game (BSS Virtual Audio)", etc.) is ingested natively via UsbMicServer ISO OUT ->
+                    // skip Process Loopback & Direct Mode session volume hijack across ALL endpoints of that
+                    // PID and process tree so Windows Process Loopback NEVER duplicates the USB sink audio!
+                    if (!s.endpointId.empty() && usbSinkEpToCh.count(toLowerW(s.endpointId)) > 0) {
+                        continue;
+                    }
+                    if (s.pid != 0 && usbSinkRoutedPids.count(s.pid) > 0) {
+                        continue;
+                    }
+                    if (!s.processName.empty() && usbSinkRoutedProcs.count(s.processName) > 0) {
+                        continue;
+                    }
+                    if (ch->sourceType == BSS_SRC_APPS && chUsbSinkLive) {
                         continue;
                     }
                     bool match = false;
@@ -724,7 +759,8 @@ void AudioEngine::discoveryThreadMain() {
                     }
                 }
 
-                ch->activeAppCount = matchedCount;
+                const auto scIt = usbSinkAppCounts.find(chId);
+                ch->activeAppCount = matchedCount + (scIt != usbSinkAppCounts.end() ? scIt->second : 0);
                 ch->sessionPeakFallback = bestPeak;
                 ch->pidEndpoints = pidEp;
 
@@ -957,6 +993,9 @@ void AudioEngine::processAudioBlock(size_t frames) {
                 hasPcmSource = true;
             }
         } else if (ch->sourceType == BSS_SRC_APPS || ch->sourceType == BSS_SRC_SYSTEM_OTHER) {
+            const bool sinkStreaming = ch->usbSinkEnabled &&
+                usbMicServer_.isChannelSinkStreaming(chId, 4000, ch->usbSinkWasStreaming);
+            ch->usbSinkWasStreaming = sinkStreaming;
             if (ch->usbSinkEnabled && usbMicServer_.pullChannelSinkAudio(chId, tmpCapBuf_.data(), frames, sampleRate_)) {
                 avxAddInPlace(ch->audioBuf.data(), tmpCapBuf_.data(), totalFloats);
                 hasPcmSource = true;
@@ -964,8 +1003,16 @@ void AudioEngine::processAudioBlock(size_t frames) {
             for (auto& [pid, pc] : ch->procCaptures) {
                 if (pc && pc->isRunning()) {
                     pc->readFrames(tmpCapBuf_.data(), frames);
-                    avxAddInPlace(ch->audioBuf.data(), tmpCapBuf_.data(), totalFloats);
-                    hasPcmSource = true;
+                    // 0ms real-time echo guard: whenever this channel's USB playback sink is streaming
+                    // (or this PID is routed to any BSS USB playback sink), drain ProcessLoopback silently
+                    // without summing it so audio NEVER enters twice!
+                    const bool suppressPc =
+                        (ch->sourceType == BSS_SRC_APPS && sinkStreaming) ||
+                        (usbSinkExcludedPids_.count(pid) > 0);
+                    if (!suppressPc) {
+                        avxAddInPlace(ch->audioBuf.data(), tmpCapBuf_.data(), totalFloats);
+                        hasPcmSource = true;
+                    }
                 }
             }
         }
