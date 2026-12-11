@@ -11,6 +11,7 @@ use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, SetProcessWorkingSetSize,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
@@ -20,8 +21,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
 use windows_sys::Win32::UI::Shell::{
-    ExtractIconExW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    ExtractIconExW, ShellExecuteExW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NOTIFYICONDATAW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -209,6 +210,51 @@ pub fn set_current_dir_to_exe() {
         if let Some(parent) = exe.parent() {
             let _ = std::env::set_current_dir(parent);
         }
+    }
+}
+
+/// Runs the bundled WHQL Virtual USB Audio driver installer elevated via UAC and waits for completion.
+pub fn install_usb_mic_driver_elevated() -> bool {
+    let exe_dir = match std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        Some(d) => d,
+        None => return false,
+    };
+
+    let candidates = [
+        exe_dir.join("driver").join("install_usb_mic_driver.cmd"),
+        exe_dir.join("install_usb_mic_driver.cmd"),
+        exe_dir.join("..").join("..").join("..").join("installer").join("stage").join("driver").join("install_usb_mic_driver.cmd"),
+    ];
+    let Some(script_path) = candidates.into_iter().find(|p| p.exists()) else {
+        return false;
+    };
+
+    let verb = to_wide_null("runas");
+    let file = to_wide_null("cmd.exe");
+    let params = to_wide_null(&format!("/d /c call \"{}\"", script_path.display()));
+    let work_dir = script_path
+        .parent()
+        .map(|d| to_wide_null(&d.to_string_lossy()))
+        .unwrap_or_else(|| to_wide_null("."));
+
+    unsafe {
+        let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file.as_ptr();
+        sei.lpParameters = params.as_ptr();
+        sei.lpDirectory = work_dir.as_ptr();
+        sei.nShow = SW_HIDE;
+
+        if ShellExecuteExW(&mut sei) == 0 {
+            return false;
+        }
+        if !sei.hProcess.is_null() {
+            let _ = WaitForSingleObject(sei.hProcess, 35_000);
+            let _ = CloseHandle(sei.hProcess);
+        }
+        true
     }
 }
 

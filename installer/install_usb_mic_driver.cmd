@@ -1,15 +1,51 @@
 @echo off
 setlocal
-REM Idempotent installer for the WHQL-signed usbip-win2 virtual USB host controller
-REM Enables unlimited (>3) zero-crosstalk BSS Virtual Audio Microphones via native usbaudio.sys
-pnputil /enum-devices /deviceids 2>nul | findstr /i "ROOT\USBIP_WIN2\UDE" >nul
-if %errorlevel%==0 (
-    exit /b 0
+set "LOG=%TEMP%\bss_usb_driver_install.log"
+set "DRV=%~dp0"
+set "APP=%~dp0.."
+
+echo [BSS Virtual Audio Driver Install %DATE% %TIME%] > "%LOG%"
+echo DRV=%DRV% >> "%LOG%"
+echo APP=%APP% >> "%LOG%"
+
+REM 1. Install WHQL-signed usbip2_filter companion extension INF for USB\ROOT_HUB30
+if exist "%DRV%usbip2_filter.inf" (
+    echo Installing usbip2_filter.inf... >> "%LOG%"
+    "%SystemRoot%\System32\pnputil.exe" /add-driver "%DRV%usbip2_filter.inf" /install >> "%LOG%" 2>&1
 )
-if exist "%~dp0usbip2_ude.inf" (
-    pnputil /add-driver "%~dp0usbip2_ude.inf" >nul 2>&1
-    if exist "%~dp0..\devnode.exe" (
-        "%~dp0..\devnode.exe" install "%~dp0usbip2_ude.inf" "ROOT\USBIP_WIN2\UDE" >nul 2>&1
+
+REM 2. Always stage usbip2_ude.inf into DriverStore
+if exist "%DRV%usbip2_ude.inf" (
+    echo Staging usbip2_ude.inf... >> "%LOG%"
+    "%SystemRoot%\System32\pnputil.exe" /add-driver "%DRV%usbip2_ude.inf" >> "%LOG%" 2>&1
+)
+
+REM 3. If VHCI controller is already live & responding, we are done (idempotent upgrade!)
+if exist "%APP%\usbip.exe" (
+    "%APP%\usbip.exe" port >> "%LOG%" 2>&1
+    if %errorlevel%==0 (
+        echo VHCI controller already active and responding. >> "%LOG%"
+        exit /b 0
     )
+)
+
+REM 4. Otherwise create & bind the ROOT\USBIP_WIN2\UDE Emulated Host Controller node
+if exist "%DRV%usbip2_ude.inf" (
+    if exist "%APP%\devnode.exe" (
+        echo Running devnode.exe install... >> "%LOG%"
+        "%APP%\devnode.exe" install "%DRV%usbip2_ude.inf" "ROOT\USBIP_WIN2\UDE" >> "%LOG%" 2>&1
+    )
+)
+
+REM 5. Re-apply filter extension INF so it binds cleanly to the new ROOT_HUB30
+if exist "%DRV%usbip2_filter.inf" (
+    "%SystemRoot%\System32\pnputil.exe" /add-driver "%DRV%usbip2_filter.inf" /install >> "%LOG%" 2>&1
+)
+
+REM 6. Final verification
+if exist "%APP%\usbip.exe" (
+    echo Final usbip.exe port check: >> "%LOG%"
+    "%APP%\usbip.exe" port >> "%LOG%" 2>&1
+    echo Final exit code: %errorlevel% >> "%LOG%"
 )
 exit /b 0

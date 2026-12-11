@@ -202,16 +202,19 @@ pub fn render_mixer_view(
                                 ui.separator();
                                 ui.add_space(6.0);
 
-                                // Output device list
+                                // Output device list (hide virtual loopback cables by default so only real headphones/speakers appear!)
                                 let hidden = ctrl.config.settings.hidden_output_device_ids.clone();
                                 let mut renders: Vec<_> = ctrl
                                     .devices
                                     .iter()
                                     .filter(|d| !d.is_capture)
                                     .filter(|d| {
-                                        state.show_hidden_devices_in_pop
-                                            || d.id.eq_ignore_ascii_case(&ctrl.config.monitor_device_id)
-                                            || !hidden.iter().any(|h| h.eq_ignore_ascii_case(&d.id))
+                                        let is_cur = d.id.eq_ignore_ascii_case(&ctrl.config.monitor_device_id);
+                                        if state.show_hidden_devices_in_pop || is_cur {
+                                            true
+                                        } else {
+                                            !d.is_virtual && !hidden.iter().any(|h| h.eq_ignore_ascii_case(&d.id))
+                                        }
                                     })
                                     .cloned()
                                     .collect();
@@ -249,7 +252,7 @@ pub fn render_mixer_view(
                                 });
 
                                 ui.add_space(6.0);
-                                ui.checkbox(&mut state.show_hidden_devices_in_pop, RichText::new("Show hidden devices").size(12.0).color(TEXT_MUTED));
+                                ui.checkbox(&mut state.show_hidden_devices_in_pop, RichText::new("Show hidden & virtual devices").size(12.0).color(TEXT_MUTED));
                             });
                     });
 
@@ -344,6 +347,44 @@ pub fn render_mixer_view(
     });
 
     ui.add_space((14.0 * scale).clamp(12.0, 20.0));
+
+    // Actionable 1-click banner if the WHQL Virtual Audio Driver isn't installed yet (e.g. fresh PC or portable copy)
+    if ctrl.engine_ready && !ctrl.usb_mic_driver_available {
+        egui::Frame::new()
+            .fill(Color32::from_rgb(0x2B, 0x20, 0x13))
+            .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.linear_multiply(0.65)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(vec2(14.0, 9.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Virtual Audio Driver not installed — Discord / OBS virtual outputs (Discord Mix, Stream Mix) require the bundled WHQL driver.")
+                            .size(12.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let lbl = if ctrl.driver_installing { "Installing..." } else { "Install Driver (Admin)" };
+                        if ui
+                            .add_enabled(
+                                !ctrl.driver_installing,
+                                egui::Button::new(RichText::new(lbl).size(12.0).strong().color(Color32::from_rgb(0x12, 0x12, 0x12)))
+                                    .fill(ACCENT_AMBER)
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(vec2(150.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            ctrl.start_driver_install();
+                        }
+                    });
+                });
+                if !ctrl.driver_install_note.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(&ctrl.driver_install_note).size(11.5).color(ACCENT_AMBER));
+                }
+            });
+        ui.add_space(10.0);
+    }
 
     // 2. Fluid Full-Screen Matrix Grid (Channels x Mixes)
     let shrunk = ctrl.config.settings.shrink_mixes_view;

@@ -4,7 +4,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $stage = Join-Path $PSScriptRoot "stage"
 $driverStage = Join-Path $stage "driver"
 $distDir = Join-Path $root "dist"
-$outMsi = Join-Path $distDir "BettterSoundSystem-2.0.5-x64.msi"
+$outMsi = Join-Path $distDir "BettterSoundSystem-2.0.6-x64.msi"
 
 New-Item -ItemType Directory -Force -Path $driverStage, $distDir | Out-Null
 
@@ -32,6 +32,11 @@ $udeDir = (Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\usbip2_
 if (!$udeDir) { throw "Could not find WHQL usbip2_ude driver package in DriverStore." }
 foreach ($f in @("usbip2_ude.inf", "usbip2_ude.cat", "usbip2_ude.sys")) {
     Copy-Item (Join-Path $udeDir $f) $driverStage -Force
+}
+$fltDir = (Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\usbip2_filter.inf_*" -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+if (!$fltDir) { throw "Could not find WHQL usbip2_filter companion driver package in DriverStore." }
+foreach ($f in @("usbip2_filter.inf", "usbip2_filter.cat", "usbip2_filter.sys")) {
+    Copy-Item (Join-Path $fltDir $f) $driverStage -Force
 }
 Copy-Item (Join-Path $PSScriptRoot "install_usb_mic_driver.cmd") $driverStage -Force
 

@@ -74,6 +74,9 @@ pub struct AudioController {
     // Background init & app scanner receivers
     init_rx: Option<Receiver<BgInitResult>>,
     apps_rx: Option<Receiver<Vec<InstalledApp>>>,
+    driver_install_rx: Option<Receiver<bool>>,
+    pub driver_installing: bool,
+    pub driver_install_note: String,
 
     last_device_seq: u64,
     last_session_poll: Instant,
@@ -190,6 +193,9 @@ impl AudioController {
             hotkeys_dirty: true,
             init_rx: Some(init_rx),
             apps_rx: None,
+            driver_install_rx: None,
+            driver_installing: false,
+            driver_install_note: String::new(),
             last_device_seq: 0,
             last_session_poll: now,
             last_ram_poll: now,
@@ -263,8 +269,35 @@ impl AudioController {
                     self.mark_dirty();
                 }
 
+                self.migrate_legacy_cables_to_usb_mics();
                 self.rebrand_all_virtual_cables();
                 self.apply_smart_switch_if_needed();
+            }
+        }
+
+        // 1b. Check async elevated Virtual Audio Driver install completion
+        if let Some(rx) = &self.driver_install_rx {
+            if let Ok(installed) = rx.try_recv() {
+                self.driver_install_rx = None;
+                self.driver_installing = false;
+                self.usb_mic_driver_available = installed;
+                if installed {
+                    self.driver_install_note = "Virtual Audio Driver installed! Attaching Discord & Stream virtual microphones...".into();
+                    self.refresh_devices_now();
+                    self.migrate_legacy_cables_to_usb_mics();
+                    let usb_mix_ids: Vec<i32> = self
+                        .config
+                        .mixes
+                        .iter()
+                        .filter(|m| m.use_usb_virtual_mic)
+                        .map(|m| m.id)
+                        .collect();
+                    for mid in usb_mix_ids {
+                        self.sync_mix_to_engine(mid);
+                    }
+                } else {
+                    self.driver_install_note = "Driver install was cancelled or failed. Click Install Driver again and accept the UAC prompt.".into();
+                }
             }
         }
 
@@ -444,11 +477,77 @@ impl AudioController {
         self.sessions = ffi::enum_sessions();
     }
 
+    pub fn start_driver_install(&mut self) {
+        if self.driver_installing || self.driver_install_rx.is_some() {
+            return;
+        }
+        self.driver_installing = true;
+        self.driver_install_note = "Waiting for Administrator approval to install Virtual Audio Driver...".into();
+        let (tx, rx) = mpsc::channel();
+        self.driver_install_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("bss-drv-install".into())
+            .spawn(move || {
+                let _ = win32::install_usb_mic_driver_elevated();
+                std::thread::sleep(Duration::from_millis(600));
+                let ok = unsafe { bss_usb_mic_driver_available() != 0 };
+                let _ = tx.send(ok);
+            })
+            .ok();
+    }
+
+    /// Restores legacy virtual cable endpoint names back to clean neutral names so freed VB-Cables
+    /// no longer clutter Discord's Output Device picker as "Discord Mix Input (BSS Virtual Audio)".
+    pub fn unbrand_legacy_cable(&self, render_id: &str) {
+        if let Some(pair) = self.virtual_pairs.iter().find(|p| p.render_id.eq_ignore_ascii_case(render_id)) {
+            let tag = if pair.driver_tag.is_empty() || pair.driver_tag.eq_ignore_ascii_case("BSS Virtual Audio") {
+                "Virtual Audio Cable"
+            } else {
+                &pair.driver_tag
+            };
+            ffi::rename_audio_endpoint(&pair.render_id, "CABLE Input (Legacy)", tag);
+            ffi::rename_audio_endpoint(&pair.capture_id, "CABLE Output (Legacy)", tag);
+        }
+    }
+
+    /// Automatically upgrades non-Personal mixes from legacy 2-way VB-Cables to Capture-Only
+    /// Direct BSS Virtual USB Mics whenever the WHQL USB driver is ready.
+    /// Eliminates bogus "Discord Mix Input" devices appearing in Discord's Output Device dropdown!
+    pub fn migrate_legacy_cables_to_usb_mics(&mut self) {
+        if !self.usb_mic_driver_available {
+            return;
+        }
+        let mut to_sync = Vec::new();
+        let mut freed_cables = Vec::new();
+        for mix in &mut self.config.mixes {
+            let is_personal = mix.id == 1 || mix.name.to_ascii_lowercase().contains("personal");
+            if is_personal || mix.use_usb_virtual_mic {
+                continue;
+            }
+            let only_legacy_cables = !mix.output_device_ids.is_empty()
+                && mix
+                    .output_device_ids
+                    .iter()
+                    .all(|oid| self.virtual_pairs.iter().any(|vp| vp.render_id.eq_ignore_ascii_case(oid)));
+            if only_legacy_cables || mix.output_device_ids.is_empty() {
+                freed_cables.extend(mix.output_device_ids.drain(..));
+                mix.use_usb_virtual_mic = true;
+                to_sync.push(mix.id);
+            }
+        }
+        for rid in freed_cables {
+            self.unbrand_legacy_cable(&rid);
+        }
+        for mid in to_sync {
+            self.sync_mix_to_engine(mid);
+        }
+    }
+
     pub fn rebrand_all_virtual_cables(&self) {
         if !self.config.settings.auto_rename_virtual_mics {
             return;
         }
-        // Re-brand legacy virtual cable pairs bound to mixes so Discord always shows "BSS Virtual Audio"
+        // Keep USB mics and any manually-bound legacy cable pairs named cleanly
         for mix in &self.config.mixes {
             if mix.use_usb_virtual_mic {
                 let wn = to_wide_null(&mix.name);
@@ -456,9 +555,9 @@ impl AudioController {
             }
             for out_id in &mix.output_device_ids {
                 if let Some(pair) = self.virtual_pairs.iter().find(|p| p.render_id.eq_ignore_ascii_case(out_id)) {
-                    let render_desc = format!("{} Input", mix.name);
+                    let render_desc = format!("{} Cable Sink", mix.name);
                     ffi::rename_audio_endpoint(&pair.capture_id, &mix.name, "BSS Virtual Audio");
-                    ffi::rename_audio_endpoint(&pair.render_id, &render_desc, "BSS Virtual Audio");
+                    ffi::rename_audio_endpoint(&pair.render_id, &render_desc, "BSS Legacy Cable");
                 }
             }
         }
@@ -575,9 +674,9 @@ impl AudioController {
             if self.config.settings.auto_rename_virtual_mics {
                 for out_id in &mix.output_device_ids {
                     if let Some(pair) = self.virtual_pairs.iter().find(|p| p.render_id.eq_ignore_ascii_case(out_id)) {
-                        let rdesc = format!("{} Input", mix.name);
+                        let rdesc = format!("{} Cable Sink", mix.name);
                         ffi::rename_audio_endpoint(&pair.capture_id, &mix.name, "BSS Virtual Audio");
-                        ffi::rename_audio_endpoint(&pair.render_id, &rdesc, "BSS Virtual Audio");
+                        ffi::rename_audio_endpoint(&pair.render_id, &rdesc, "BSS Legacy Cable");
                     }
                 }
             }
@@ -605,11 +704,14 @@ impl AudioController {
             .find(|p| !used_renders.contains(&p.render_id.to_ascii_lowercase()))
             .map(|p| p.render_id.clone());
 
-        let (output_device_ids, use_usb_virtual_mic) = if let Some(rid) = free_cable {
+        // Always prefer Capture-Only Direct BSS Virtual USB Mics first (zero bogus playback endpoint
+        // in Discord's Output Device dropdown!). Fall back to a free legacy cable only if driver is missing.
+        let (output_device_ids, use_usb_virtual_mic) = if self.usb_mic_driver_available {
+            (vec![], true)
+        } else if let Some(rid) = free_cable {
             (vec![rid], false)
         } else {
-            // Beyond 3 legacy cables -> automatically spin up a brand-new Direct BSS Virtual USB Mic!
-            (vec![], self.usb_mic_driver_available)
+            (vec![], true)
         };
 
         self.config.mixes.push(MixModel {

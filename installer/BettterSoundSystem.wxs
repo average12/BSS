@@ -4,7 +4,7 @@
 
   <Package Name="Bettter Sound System"
            Manufacturer="Bettter Sound System"
-           Version="2.0.5.0"
+           Version="2.0.6.0"
            UpgradeCode="6F4E8C21-9A3B-4D12-B7E6-20A19F8E5C31"
            Scope="perMachine"
            InstallerVersion="500"
@@ -93,12 +93,15 @@
       </Component>
     </ComponentGroup>
 
-    <!-- WHQL-Signed Virtual USB Host Controller Driver Package -->
+    <!-- WHQL-Signed Virtual USB Host Controller + Companion Filter Driver Package -->
     <ComponentGroup Id="UsbDriverComponents" Directory="DRIVERFOLDER">
       <Component Id="UsbipUdeDriverCmp" Guid="A3C1E724-6B19-4F02-9E44-110C4D8B2A07">
         <File Id="UsbipUdeInf" Source="stage\driver\usbip2_ude.inf" KeyPath="yes" />
         <File Id="UsbipUdeCat" Source="stage\driver\usbip2_ude.cat" />
         <File Id="UsbipUdeSys" Source="stage\driver\usbip2_ude.sys" />
+        <File Id="UsbipFilterInf" Source="stage\driver\usbip2_filter.inf" />
+        <File Id="UsbipFilterCat" Source="stage\driver\usbip2_filter.cat" />
+        <File Id="UsbipFilterSys" Source="stage\driver\usbip2_filter.sys" />
         <File Id="InstallUsbDriverCmd" Source="stage\driver\install_usb_mic_driver.cmd" />
       </Component>
     </ComponentGroup>
@@ -128,9 +131,10 @@
       </Component>
     </ComponentGroup>
 
-    <!-- Silent Deferred Elevated CustomAction to install WHQL Virtual USB Mic Host Controller -->
+    <!-- Silent Deferred Elevated CustomAction to install WHQL Virtual USB Mic Host Controller + Filter -->
+    <!-- NOTE: /d /c call "..." prevents cmd.exe from stripping quotes around spaced "C:\Program Files\..." paths! -->
     <SetProperty Id="InstallUsbMicDriver"
-                 Value="&quot;[System64Folder]cmd.exe&quot; /c &quot;[#InstallUsbDriverCmd]&quot;"
+                 Value="&quot;[System64Folder]cmd.exe&quot; /d /c call &quot;[#InstallUsbDriverCmd]&quot;"
                  Before="InstallUsbMicDriver"
                  Sequence="execute" />
     <CustomAction Id="InstallUsbMicDriver"

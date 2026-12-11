@@ -226,10 +226,20 @@ std::wstring UsbMicServer::findUsbipExe() {
 }
 
 bool UsbMicServer::isDriverInstalled() {
-    return !findUsbipExe().empty();
+    const std::wstring exe = findUsbipExe();
+    if (exe.empty()) return false;
+    uint32_t ec = 1;
+    const std::string out = runHiddenProcess(L"\"" + exe + L"\" port", 2500, &ec);
+    if (ec != 0) return false;
+    // Guard against builds that print VHCI open errors while returning 0
+    if (out.find("error") != std::string::npos || out.find("failed") != std::string::npos) {
+        return false;
+    }
+    return true;
 }
 
-std::string UsbMicServer::runHiddenProcess(const std::wstring& cmdLine, uint32_t timeoutMs) {
+std::string UsbMicServer::runHiddenProcess(const std::wstring& cmdLine, uint32_t timeoutMs, uint32_t* outExitCode) {
+    if (outExitCode) *outExitCode = 1;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE hRead = nullptr, hWrite = nullptr;
     if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return {};
@@ -271,6 +281,10 @@ std::string UsbMicServer::runHiddenProcess(const std::wstring& cmdLine, uint32_t
                     break;
                 }
             }
+        }
+        if (outExitCode) {
+            DWORD ec = 1;
+            if (GetExitCodeProcess(pi.hProcess, &ec)) *outExitCode = static_cast<uint32_t>(ec);
         }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
@@ -601,14 +615,28 @@ void UsbMicServer::attachWorker(std::shared_ptr<MicSlot> slot) {
         }
 
         std::wstring bidW(slot->busId.begin(), slot->busId.end());
-        std::wstring cmd = L"\"" + usbipExe_ + L"\" -t " + std::to_wstring(port_) + L" attach -r 127.0.0.1 -b " + bidW;
-        runHiddenProcess(cmd, 5000);
+        std::wstring cmd = L"\"" + usbipExe_ + L"\" -t " + std::to_wstring(port_) + L" attach --once -r 127.0.0.1 -b " + bidW;
+        uint32_t attachEc = 1;
+        std::string attachOut = runHiddenProcess(cmd, 6000, &attachEc);
 
-        // Retry once after brief pause if first attach coincided with fresh driver startup
-        if (!slot->attached.load(std::memory_order_acquire) && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire)) {
-            Sleep(450);
+        // Retry up to 2 times if first attach coincided with fresh driver startup or Windows logon
+        for (int retry = 0; retry < 2 && !slot->attached.load(std::memory_order_acquire) && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire); ++retry) {
+            Sleep(500);
             if (!slot->attached.load(std::memory_order_acquire)) {
-                runHiddenProcess(cmd, 5000);
+                attachOut = runHiddenProcess(cmd, 6000, &attachEc);
+            }
+        }
+
+        if (!slot->attached.load(std::memory_order_acquire) && attachEc != 0) {
+            // Write diagnostic only on failure so troubleshooting fresh PCs is instant
+            wchar_t appData[MAX_PATH]{};
+            if (GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH) > 0) {
+                std::wstring logPath = std::wstring(appData) + L"\\BettterSoundSystem\\usb_mic.log";
+                FILE* fp = _wfopen(logPath.c_str(), L"a");
+                if (fp) {
+                    std::fprintf(fp, "attach bus=%s ec=%u out=%s\n", slot->busId.c_str(), attachEc, attachOut.c_str());
+                    std::fclose(fp);
+                }
             }
         }
     }
@@ -635,7 +663,8 @@ void UsbMicServer::resolveAndBrandEndpoint(std::shared_ptr<MicSlot> slot) {
     std::swprintf(pidNeedle, 32, L"VID_%04X&PID_%04X", slot->vid, slot->pid);
     const std::wstring needleUp = toUpperW(pidNeedle);
 
-    for (int attempt = 0; attempt < 24 && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire); ++attempt) {
+    // First-ever Windows PnP enumeration of usbaudio.sys can take 4-7 seconds; exits immediately once found!
+    for (int attempt = 0; attempt < 60 && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire); ++attempt) {
         auto devs = router_.enumerateDevices();
         for (const auto& d : devs) {
             if (d.isCapture != 1) continue;

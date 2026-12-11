@@ -42,7 +42,7 @@ private:
     struct MicSlot;
 
     static std::wstring findUsbipExe();
-    static std::string runHiddenProcess(const std::wstring& cmdLine, uint32_t timeoutMs = 4000);
+    static std::string runHiddenProcess(const std::wstring& cmdLine, uint32_t timeoutMs = 4000, uint32_t* outExitCode = nullptr);
     static void detachStaleBssPorts(const std::wstring& usbipExe);
     static int findAttachedPortForBusId(const std::wstring& usbipExe, const std::string& busId);
 

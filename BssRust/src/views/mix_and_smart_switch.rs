@@ -84,7 +84,7 @@ pub fn render_mix_editor_modal(
         .id(egui::Id::new("bss_mix_editor_modal"))
         .collapsible(false)
         .resizable(false)
-        .fixed_size(vec2(660.0, 620.0))
+        .fixed_size(vec2(660.0, 650.0))
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .open(open)
         .show(ctx, |ui| {
@@ -302,7 +302,9 @@ pub fn render_mix_editor_modal(
                                     });
                             });
                             if !ctrl.usb_mic_driver_available {
-                                ui.label(RichText::new("Install USB/IP UDE driver via Bettter Sound System installer to enable unlimited virtual mics.").size(11.0).color(ACCENT_AMBER));
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Bundled WHQL Virtual Audio Driver is required for Discord / OBS virtual microphones.").size(11.0).color(ACCENT_AMBER));
+                                });
                             } else if !use_usb {
                                 ui.label(
                                     RichText::new(if is_personal {
@@ -317,17 +319,39 @@ pub fn render_mix_editor_modal(
                         });
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let mut val = ctrl.config.mixes[idx].use_usb_virtual_mic;
-                            ui.add_enabled_ui(ctrl.usb_mic_driver_available, |ui| {
+                            if !ctrl.usb_mic_driver_available {
+                                let lbl = if ctrl.driver_installing { "Installing..." } else { "Install Driver" };
+                                if ui
+                                    .add_enabled(
+                                        !ctrl.driver_installing,
+                                        egui::Button::new(RichText::new(lbl).size(11.5).strong().color(Color32::from_rgb(0x12, 0x12, 0x12)))
+                                            .fill(ACCENT_AMBER)
+                                            .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .clicked()
+                                {
+                                    ctrl.start_driver_install();
+                                }
+                            } else {
+                                let mut val = ctrl.config.mixes[idx].use_usb_virtual_mic;
                                 if toggle_switch(ui, &mut val).changed() {
                                     ctrl.config.mixes[idx].use_usb_virtual_mic = val;
                                     if val {
                                         let cable_ids: Vec<String> = ctrl.virtual_pairs.iter().map(|p| p.render_id.to_ascii_lowercase()).collect();
+                                        let removed: Vec<String> = ctrl.config.mixes[idx]
+                                            .output_device_ids
+                                            .iter()
+                                            .filter(|id| cable_ids.contains(&id.to_ascii_lowercase()))
+                                            .cloned()
+                                            .collect();
                                         ctrl.config.mixes[idx].output_device_ids.retain(|id| !cable_ids.contains(&id.to_ascii_lowercase()));
+                                        for rid in removed {
+                                            ctrl.unbrand_legacy_cable(&rid);
+                                        }
                                     }
                                     sync_mix = true;
                                 }
-                            });
+                            }
                         });
                     });
 
@@ -343,7 +367,7 @@ pub fn render_mix_editor_modal(
                                 ui.horizontal(|ui| {
                                     let (br, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                                     draw_icon(ui.painter(), Icon::Broadcast, br.center(), 14.0, ACCENT_TEAL);
-                                    ui.label(RichText::new("Input in Discord / OBS:").size(11.5).color(TEXT_MUTED));
+                                    ui.label(RichText::new("Discord / OBS Input (Mic):").size(11.5).color(TEXT_MUTED));
                                     ui.label(
                                         RichText::new(format!("{} (BSS Virtual Audio)", mix_name_now))
                                             .size(12.0)
@@ -351,9 +375,15 @@ pub fn render_mix_editor_modal(
                                             .color(TEXT_PRIMARY),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(RichText::new("Auto-synced").size(10.5).color(ACCENT_TEAL));
+                                        ui.label(RichText::new("Capture-Only").size(10.5).color(ACCENT_TEAL));
                                     });
                                 });
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new("Keep Discord Output Device on your Headphones / Windows Default — BSS captures Discord automatically.")
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                );
                             });
                     }
                 });

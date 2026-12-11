@@ -142,6 +142,33 @@ pub fn render_settings_view(
                 .size(12.0)
                 .color(TEXT_MUTED),
             );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let drv_ok = ctrl.usb_mic_driver_available;
+                ui.label(RichText::new("Virtual Audio Driver:").size(12.5).strong());
+                ui.label(
+                    RichText::new(if drv_ok {
+                        "Active (WHQL Virtual USB Mics Ready)"
+                    } else {
+                        "Not Installed (Required for Discord / OBS Virtual Outputs)"
+                    })
+                    .size(12.0)
+                    .color(if drv_ok { ACCENT_TEAL } else { ACCENT_AMBER }),
+                );
+                let btn_lbl = if ctrl.driver_installing {
+                    "Installing..."
+                } else if drv_ok {
+                    "Repair Driver"
+                } else {
+                    "Install Driver (Admin)"
+                };
+                if ui.add_enabled(!ctrl.driver_installing, egui::Button::new(btn_lbl)).clicked() {
+                    ctrl.start_driver_install();
+                }
+            });
+            if !ctrl.driver_install_note.is_empty() {
+                ui.label(RichText::new(&ctrl.driver_install_note).size(11.5).color(ACCENT_TEAL));
+            }
         });
 
         ui.add_space(10.0);
