@@ -76,6 +76,8 @@ pub struct AudioController {
     // Background init & app scanner receivers
     init_rx: Option<Receiver<BgInitResult>>,
     apps_rx: Option<Receiver<Vec<InstalledApp>>>,
+    dev_refresh_rx: Option<Receiver<(Vec<AudioDeviceInfo>, Vec<AudioSessionInfo>)>>,
+    pending_dev_refresh_at: Option<Instant>,
     driver_install_rx: Option<Receiver<bool>>,
     pub driver_installing: bool,
     pub driver_install_note: String,
@@ -199,6 +201,8 @@ impl AudioController {
             hotkeys_dirty: true,
             init_rx: Some(init_rx),
             apps_rx: None,
+            dev_refresh_rx: None,
+            pending_dev_refresh_at: None,
             driver_install_rx: None,
             driver_installing: false,
             driver_install_note: String::new(),
@@ -283,9 +287,46 @@ impl AudioController {
                 }
 
                 self.migrate_legacy_cables_to_usb_mics();
-                self.rebrand_all_virtual_cables();
                 self.apply_smart_switch_if_needed();
                 self.refresh_usb_counts();
+                // Run virtual cable/endpoint branding on a background thread so UI never blocks!
+                if self.config.settings.auto_rename_virtual_mics {
+                    let usb_ok = self.usb_mic_driver_available;
+                    let mixes: Vec<(i32, String, bool, Vec<String>)> = self.config.mixes.iter()
+                        .map(|m| (m.id, m.name.clone(), m.use_usb_virtual_mic, m.output_device_ids.clone()))
+                        .collect();
+                    let chs: Vec<(i32, String, i32)> = self.config.channels.iter()
+                        .map(|c| (c.id, c.name.clone(), c.source_type))
+                        .collect();
+                    let vpairs = self.virtual_pairs.clone();
+                    std::thread::Builder::new()
+                        .name("bss-rebrand".into())
+                        .spawn(move || {
+                            std::thread::sleep(Duration::from_millis(1200));
+                            for (mid, mname, use_usb, outs) in &mixes {
+                                if *use_usb {
+                                    let wn = to_wide_null(mname);
+                                    unsafe { bss_usb_mic_rename_for_mix(*mid, wn.as_ptr()) };
+                                }
+                                for out_id in outs {
+                                    if let Some(pair) = vpairs.iter().find(|p| p.render_id.eq_ignore_ascii_case(out_id)) {
+                                        let rdesc = format!("{} Cable Sink", mname);
+                                        ffi::rename_audio_endpoint(&pair.capture_id, mname, "BSS Virtual Audio");
+                                        ffi::rename_audio_endpoint(&pair.render_id, &rdesc, "BSS Legacy Cable");
+                                    }
+                                }
+                            }
+                            if usb_ok {
+                                for (cid, cname, stype) in &chs {
+                                    if channel_uses_virtual_playback(*stype) {
+                                        let wn = to_wide_null(cname);
+                                        unsafe { bss_usb_ch_rename(*cid, wn.as_ptr()) };
+                                    }
+                                }
+                            }
+                        })
+                        .ok();
+                }
             }
         }
 
@@ -346,17 +387,32 @@ impl AudioController {
             return;
         }
 
-        // 4. Event-driven device hot-plug check (ZERO 1 Hz COM device polling!)
+        // 4. Event-driven device hot-plug check (debounced 350ms + async background COM scan -> ZERO UI freeze during USB PnP!)
+        let now = Instant::now();
         let seq = unsafe { bss_get_device_change_seq() };
         if seq != self.last_device_seq {
             self.last_device_seq = seq;
-            self.refresh_devices_now();
-            self.apply_smart_switch_if_needed();
+            self.pending_dev_refresh_at = Some(now);
             self.refresh_usb_counts();
+        }
+        if let Some(t) = self.pending_dev_refresh_at {
+            if self.dev_refresh_rx.is_none() && now.duration_since(t) >= Duration::from_millis(350) {
+                self.pending_dev_refresh_at = None;
+                self.start_async_device_refresh();
+            }
+        }
+        if let Some(rx) = &self.dev_refresh_rx {
+            if let Ok((devs, sessions)) = rx.try_recv() {
+                self.dev_refresh_rx = None;
+                self.devices = devs;
+                self.virtual_pairs = detect_virtual_mic_pairs(&self.devices);
+                self.sessions = sessions;
+                self.apply_smart_switch_if_needed();
+                self.refresh_usb_counts();
+            }
         }
 
         // 5. Periodic session/RAM telemetry (throttled aggressively when only Mixer is open!)
-        let now = Instant::now();
         let session_interval = if need_sessions {
             Duration::from_millis(1800)
         } else {
@@ -509,10 +565,24 @@ impl AudioController {
             .ok();
     }
 
+    pub fn start_async_device_refresh(&mut self) {
+        if self.dev_refresh_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.dev_refresh_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("bss-dev-refresh".into())
+            .spawn(move || {
+                let devs = ffi::enum_devices();
+                let sessions = ffi::enum_sessions();
+                let _ = tx.send((devs, sessions));
+            })
+            .ok();
+    }
+
     pub fn refresh_devices_now(&mut self) {
-        self.devices = ffi::enum_devices();
-        self.virtual_pairs = detect_virtual_mic_pairs(&self.devices);
-        self.sessions = ffi::enum_sessions();
+        self.start_async_device_refresh();
     }
 
     pub fn start_driver_install(&mut self) {

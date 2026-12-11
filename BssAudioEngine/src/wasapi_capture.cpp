@@ -69,8 +69,16 @@ public:
         return S_OK;
     }
 
-    bool wait(DWORD timeoutMs = 3000) {
-        return doneEvent_ && WaitForSingleObject(doneEvent_, timeoutMs) == WAIT_OBJECT_0;
+    bool wait(DWORD timeoutMs, const std::atomic<bool>& stopFlag) {
+        if (!doneEvent_) return false;
+        DWORD elapsed = 0;
+        while (elapsed < timeoutMs) {
+            if (stopFlag.load(std::memory_order_acquire)) return false;
+            const DWORD slice = std::min<DWORD>(25, timeoutMs - elapsed);
+            if (WaitForSingleObject(doneEvent_, slice) == WAIT_OBJECT_0) return true;
+            elapsed += slice;
+        }
+        return false;
     }
 
     HRESULT resultHr() const { return hrResult_; }
@@ -236,7 +244,7 @@ void WasapiCaptureStream::threadMain() {
             handler.Get(),
             &asyncOp);
 
-        if (SUCCEEDED(hr) && handler->wait(3000) && SUCCEEDED(handler->resultHr())) {
+        if (SUCCEEDED(hr) && handler->wait(3000, stopRequested_) && SUCCEEDED(handler->resultHr())) {
             audioClient = handler->client();
             customFmt.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
             customFmt.nChannels = 2;
@@ -361,7 +369,7 @@ void WasapiCaptureStream::threadMain() {
 
     while (!stopRequested_.load(std::memory_order_acquire)) {
         if (useEvent) {
-            WaitForSingleObject(sampleEvent, 50);
+            WaitForSingleObject(sampleEvent, 20);
         } else {
             Sleep(5);
         }

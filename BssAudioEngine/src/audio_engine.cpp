@@ -270,13 +270,12 @@ int32_t AudioEngine::enumDevices(BssAudioDeviceInfo* out, int32_t maxCount) {
 
 int32_t AudioEngine::enumSessions(BssAudioSessionInfo* out, int32_t maxCount) {
     if (!out || maxCount <= 0) return 0;
+    // Always return the snapshot populated by MTA discoveryThreadMain() — NEVER run live
+    // COM IAudioSessionManager2 calls from the caller's STA UI thread (prevents STA/MTA deadlocks & UI freezes!).
     std::vector<DiscoveredSession> snapshot;
     {
         std::lock_guard<std::mutex> lk(sessionsCacheMutex_);
         snapshot = cachedSessions_;
-    }
-    if (snapshot.empty()) {
-        snapshot = sessionRouter_.enumerateSessions();
     }
     const int32_t n = std::min<int32_t>(static_cast<int32_t>(snapshot.size()), maxCount);
     for (int32_t i = 0; i < n; ++i) {
@@ -397,6 +396,7 @@ int32_t AudioEngine::activeUsbChannelSinkCount() const {
 
 bool AudioEngine::upsertChannel(int32_t id, BssChannelSourceType srcType, const std::wstring& deviceId,
                                 const std::wstring& procNamesSemi, float volume, bool muted) {
+    std::vector<std::unique_ptr<WasapiCaptureStream>> staleCaps;
     {
         std::lock_guard<std::mutex> lk(stateMutex_);
         auto& chPtr = channels_[id];
@@ -423,11 +423,10 @@ bool AudioEngine::upsertChannel(int32_t id, BssChannelSourceType srcType, const 
 
         if (sourceChanged) {
             if (chPtr->deviceCapture) {
-                chPtr->deviceCapture->stop();
-                chPtr->deviceCapture.reset();
+                staleCaps.push_back(std::move(chPtr->deviceCapture));
             }
             for (auto& [_, pc] : chPtr->procCaptures) {
-                if (pc) pc->stop();
+                if (pc) staleCaps.push_back(std::move(pc));
             }
             chPtr->procCaptures.clear();
 
@@ -442,30 +441,37 @@ bool AudioEngine::upsertChannel(int32_t id, BssChannelSourceType srcType, const 
             }
         }
     }
+    for (auto& c : staleCaps) {
+        if (c) c->stop();
+    }
     wakeDiscovery();
     return true;
 }
 
 bool AudioEngine::removeChannel(int32_t id) {
     usbMicServer_.disableChannelSink(id);
-    std::lock_guard<std::mutex> lk(stateMutex_);
-    auto it = channels_.find(id);
-    if (it == channels_.end()) return false;
-    if (it->second) {
-        if (it->second->deviceCapture) it->second->deviceCapture->stop();
-        for (auto& [_, pc] : it->second->procCaptures) {
-            if (pc) pc->stop();
-        }
-        for (auto& vst : it->second->vstSlots) {
-            if (vst) vst->unload();
+    std::unique_ptr<ChannelNode> removed;
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = channels_.find(id);
+        if (it == channels_.end()) return false;
+        removed = std::move(it->second);
+        channels_.erase(it);
+
+        for (auto mit = matrix_.begin(); mit != matrix_.end();) {
+            const int32_t chId = static_cast<int32_t>(mit->first >> 32);
+            if (chId == id) mit = matrix_.erase(mit);
+            else ++mit;
         }
     }
-    channels_.erase(it);
-
-    for (auto mit = matrix_.begin(); mit != matrix_.end();) {
-        const int32_t chId = static_cast<int32_t>(mit->first >> 32);
-        if (chId == id) mit = matrix_.erase(mit);
-        else ++mit;
+    if (removed) {
+        if (removed->deviceCapture) removed->deviceCapture->stop();
+        for (auto& [_, pc] : removed->procCaptures) {
+            if (pc) pc->stop();
+        }
+        for (auto& vst : removed->vstSlots) {
+            if (vst) vst->unload();
+        }
     }
     return true;
 }
@@ -492,6 +498,7 @@ bool AudioEngine::setChannelDsp(int32_t id, const BssDspParams& params) {
 }
 
 bool AudioEngine::upsertMix(int32_t id, float volume, bool muted, const std::wstring& outputDeviceIdsSemi) {
+    std::vector<std::unique_ptr<WasapiRenderStream>> staleRenders;
     {
         std::lock_guard<std::mutex> lk(stateMutex_);
         auto& mixPtr = mixes_[id];
@@ -509,7 +516,10 @@ bool AudioEngine::upsertMix(int32_t id, float volume, bool muted, const std::wst
             mixPtr->currentGain = mixPtr->targetGain;
         }
         mixPtr->outputDeviceIds = splitSemi(outputDeviceIdsSemi, false);
-        syncRenderStreamsLocked();
+        syncRenderStreamsLocked(staleRenders);
+    }
+    for (auto& rs : staleRenders) {
+        if (rs) rs->stop();
     }
     wakeDiscovery();
     return true;
@@ -517,6 +527,7 @@ bool AudioEngine::upsertMix(int32_t id, float volume, bool muted, const std::wst
 
 bool AudioEngine::removeMix(int32_t id) {
     usbMicServer_.disableForMix(id);
+    std::vector<std::unique_ptr<WasapiRenderStream>> staleRenders;
     {
         std::lock_guard<std::mutex> lk(stateMutex_);
         auto it = mixes_.find(id);
@@ -529,13 +540,17 @@ bool AudioEngine::removeMix(int32_t id) {
             if (mId == id) mit = matrix_.erase(mit);
             else ++mit;
         }
-        syncRenderStreamsLocked();
+        syncRenderStreamsLocked(staleRenders);
+    }
+    for (auto& rs : staleRenders) {
+        if (rs) rs->stop();
     }
     wakeDiscovery();
     return true;
 }
 
 bool AudioEngine::setMonitorRouting(int32_t monitorMixId, const std::wstring& monitorDeviceId, float volume, bool muted) {
+    std::vector<std::unique_ptr<WasapiRenderStream>> staleRenders;
     {
         std::lock_guard<std::mutex> lk(stateMutex_);
         monitorMixId_ = monitorMixId;
@@ -543,7 +558,10 @@ bool AudioEngine::setMonitorRouting(int32_t monitorMixId, const std::wstring& mo
         monitorTargetVol_ = std::clamp(volume, 0.0f, 2.0f);
         monitorMuted_ = muted;
         monitorTargetGain_ = muted ? 0.0f : sliderToGain(monitorTargetVol_);
-        syncRenderStreamsLocked();
+        syncRenderStreamsLocked(staleRenders);
+    }
+    for (auto& rs : staleRenders) {
+        if (rs) rs->stop();
     }
     wakeDiscovery();
     return true;
@@ -566,7 +584,7 @@ bool AudioEngine::setMatrixCell(int32_t channelId, int32_t mixId, bool routed, f
     return true;
 }
 
-void AudioEngine::syncRenderStreamsLocked() {
+void AudioEngine::syncRenderStreamsLocked(std::vector<std::unique_ptr<WasapiRenderStream>>& outStale) {
     // Collect all unique output device IDs needed by mixes + monitor bus
     std::unordered_set<std::wstring> needed;
     for (const auto& [_, mix] : mixes_) {
@@ -579,10 +597,10 @@ void AudioEngine::syncRenderStreamsLocked() {
         needed.insert(monitorDeviceId_);
     }
 
-    // Stop and remove unneeded render streams
+    // Defer stopping unneeded render streams until AFTER stateMutex_ unlocks (never block audio/UI threads!)
     for (auto it = renderStreams_.begin(); it != renderStreams_.end();) {
         if (needed.find(it->first) == needed.end() || (it->second && it->second->hasFailed())) {
-            if (it->second) it->second->stop();
+            if (it->second) outStale.push_back(std::move(it->second));
             deviceAccumBuffers_.erase(it->first);
             it = renderStreams_.erase(it);
         } else {
@@ -644,6 +662,8 @@ void AudioEngine::discoveryThreadMain() {
         };
         std::vector<DirectVolCmd> volCmds;
         std::vector<std::pair<uint32_t, std::wstring>> routeCmds;
+        std::vector<std::unique_ptr<WasapiCaptureStream>> staleCaps;
+        std::vector<std::unique_ptr<WasapiRenderStream>> staleRenders;
 
         {
             std::lock_guard<std::mutex> lk(stateMutex_);
@@ -877,7 +897,7 @@ void AudioEngine::discoveryThreadMain() {
                     const bool keep = matchedPids.count(pid) > 0 && needsLoopbackForPid(pid) &&
                                       pit->second && !pit->second->hasFailed();
                     if (!keep) {
-                        if (pit->second) pit->second->stop();
+                        if (pit->second) staleCaps.push_back(std::move(pit->second));
                         pit = ch->procCaptures.erase(pit);
                     } else {
                         ++pit;
@@ -932,7 +952,16 @@ void AudioEngine::discoveryThreadMain() {
             for (const auto& [_, rs] : renderStreams_) {
                 if (rs && rs->hasFailed()) { anyRenderFailed = true; break; }
             }
-            if (anyRenderFailed) syncRenderStreamsLocked();
+            if (anyRenderFailed) syncRenderStreamsLocked(staleRenders);
+        }
+
+        // Stop stale capture/render streams strictly OUTSIDE stateMutex_ so mixerThreadMain()
+        // and UI meter reads NEVER stall during WASAPI/USB PnP transitions!
+        for (auto& c : staleCaps) {
+            if (c) c->stop();
+        }
+        for (auto& r : staleRenders) {
+            if (r) r->stop();
         }
 
         // Execute COM session volume & routing commands outside stateMutex_

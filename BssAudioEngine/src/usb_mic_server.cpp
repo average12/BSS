@@ -169,11 +169,12 @@ struct UsbMicServer::MicSlot {
         cfgDesc[2] = static_cast<uint8_t>(tot & 0xFF);
         cfgDesc[3] = static_cast<uint8_t>(tot >> 8);
 
+        // Windows usbaudio.sys uses USB iProduct (str2) as PKEY_DeviceInterface_FriendlyName —
+        // the parenthesized brand suffix in "<DeviceDesc> (<InterfaceFriendlyName>)".
+        // Setting iProduct = "BSS Virtual Audio" guarantees every virtual output & mic displays
+        // cleanly as "<Channel/Mix Name> (BSS Virtual Audio)" even without Administrator rights!
         str1 = makeUsbStringDesc(L"BSS Virtual Audio");
-        const std::wstring fallback = isPlaybackSink
-            ? (L"BSS Channel " + std::to_wstring(mixId))
-            : (L"BSS Mix " + std::to_wstring(mixId));
-        str2 = makeUsbStringDesc(mixName.empty() ? fallback : mixName);
+        str2 = makeUsbStringDesc(L"BSS Virtual Audio");
         wchar_t ser[32]{};
         std::swprintf(ser, 32, isPlaybackSink ? L"BSS-CH-%04d" : L"BSS-MIC-%04d", mixId);
         str3 = makeUsbStringDesc(ser);
@@ -1082,6 +1083,13 @@ void UsbMicServer::resolveAndBrandEndpoint(std::shared_ptr<MicSlot> slot) {
                 }
                 if (!desiredName.empty()) {
                     router_.renameAudioEndpoint(d.id, desiredName, L"BSS Virtual Audio");
+                    // Windows usbaudio.sys PnP occasionally writes the raw USB product string into
+                    // PKEY_DeviceInterface_FriendlyName ~200-400ms after first endpoint appearance;
+                    // re-stamp once after PnP settles (on this background attachWorker thread!).
+                    Sleep(450);
+                    if (slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire)) {
+                        router_.renameAudioEndpoint(d.id, desiredName, L"BSS Virtual Audio");
+                    }
                 }
                 return;
             }

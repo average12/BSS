@@ -167,7 +167,7 @@ private:
 
     void mixerThreadMain();
     void discoveryThreadMain();
-    void syncRenderStreamsLocked();
+    void syncRenderStreamsLocked(std::vector<std::unique_ptr<WasapiRenderStream>>& outStale);
     void processAudioBlock(size_t frames);
 
     int32_t sampleRate_ = 48000;
