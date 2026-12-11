@@ -1,0 +1,20 @@
+# Native C++ & Rust build artifacts
+BssAudioEngine/build/
+BssDeepFilter/target/
+BssRust/target/
+installer/stage/
+dist/
+
+# Legacy WPF prototype (superseded by BssRust)
+BssApp/
+
+# Compiler / IDE outputs
+.vs/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.user
+*.suo
+*.log

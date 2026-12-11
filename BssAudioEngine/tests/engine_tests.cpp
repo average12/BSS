@@ -1,0 +1,341 @@
+#include "dsp_chain.h"
+#include "resampler.h"
+#include "ring_buffer.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace {
+constexpr float kPi = 3.14159265358979323846f;
+
+float rmsOf(const std::vector<float>& stereo, size_t skipFrames = 0) {
+    double sum = 0.0;
+    size_t count = 0;
+    for (size_t i = skipFrames * 2; i < stereo.size(); ++i) {
+        sum += static_cast<double>(stereo[i]) * stereo[i];
+        ++count;
+    }
+    return count > 0 ? static_cast<float>(std::sqrt(sum / static_cast<double>(count))) : 0.0f;
+}
+
+float peakOf(const std::vector<float>& stereo) {
+    float p = 0.0f;
+    for (float v : stereo) p = std::max(p, std::fabs(v));
+    return p;
+}
+
+#define CHECK(cond, msg) do { if (!(cond)) { std::fprintf(stderr, "FAIL: %s\n", msg); return 1; } } while (0)
+} // namespace
+
+int main() {
+    // 1. RingBuffer wrap-around integrity test
+    {
+        bss::StereoRingBuffer rb(1024);
+        std::vector<float> in(600 * 2);
+        std::vector<float> out(600 * 2);
+        for (int iter = 0; iter < 10; ++iter) {
+            for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<float>(iter * 1000 + i);
+            CHECK(rb.write(in.data(), 600) == 600, "ring write");
+            CHECK(rb.read(out.data(), 600) == 600, "ring read");
+            for (size_t i = 0; i < in.size(); ++i) {
+                CHECK(std::fabs(in[i] - out[i]) < 1e-6f, "ring content match");
+            }
+        }
+        std::printf("PASS: StereoRingBuffer wrap-around\n");
+    }
+
+    // 2. Hermite Resampler 44.1kHz -> 48kHz ratio & fidelity
+    {
+        bss::StereoResampler rs;
+        rs.reset(44100.0, 48000.0);
+        const size_t inFrames = 4410; // 100ms
+        std::vector<float> in(inFrames * 2);
+        for (size_t i = 0; i < inFrames; ++i) {
+            float s = 0.5f * std::sin(2.0f * kPi * 1000.0f * static_cast<float>(i) / 44100.0f);
+            in[i * 2] = s;
+            in[i * 2 + 1] = -s;
+        }
+        std::vector<float> out;
+        const size_t outFrames = rs.process(in.data(), inFrames, out);
+        CHECK(outFrames >= 4795 && outFrames <= 4805, "resampler frame count ~4800");
+        CHECK(std::fabs(peakOf(out) - 0.5f) < 0.02f, "resampler amplitude preservation");
+        std::printf("PASS: StereoResampler 44.1k->48k (%zu frames)\n", outFrames);
+    }
+
+    // 3. Noise Gate attenuates quiet floor and passes loud speech
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.gateEnabled = 1;
+        p.gateThresholdDb = -20.0f;
+        p.gateRangeDb = -40.0f;
+        p.gateHoldMs = 10.0f;
+        p.gateReleaseMs = 20.0f;
+        dsp.setParams(p);
+
+        std::vector<float> quiet(4800 * 2);
+        for (size_t i = 0; i < 4800; ++i) {
+            float s = 0.01f * std::sin(2.0f * kPi * 440.0f * i / 48000.0f); // -40dB
+            quiet[i * 2] = quiet[i * 2 + 1] = s;
+        }
+        dsp.process(quiet.data(), 4800);
+        float quietRms = rmsOf(quiet, 2400);
+        CHECK(quietRms < 0.002f, "noise gate attenuates quiet signal");
+
+        std::vector<float> loud(4800 * 2);
+        for (size_t i = 0; i < 4800; ++i) {
+            float s = 0.5f * std::sin(2.0f * kPi * 440.0f * i / 48000.0f); // -6dB
+            loud[i * 2] = loud[i * 2 + 1] = s;
+        }
+        dsp.process(loud.data(), 4800);
+        float loudRms = rmsOf(loud, 1000);
+        CHECK(loudRms > 0.30f, "noise gate opens for loud signal");
+        std::printf("PASS: Noise Gate (quietRms=%.5f, loudRms=%.4f)\n", quietRms, loudRms);
+    }
+
+    // 4. 5-Band Parametric EQ boosts target band cleanly
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.eqEnabled = 1;
+        p.eqBands[2] = {1, 1, 1000.0f, 6.0f, 1.4f}; // +6 dB @ 1kHz
+        dsp.setParams(p);
+
+        std::vector<float> tone(4800 * 2);
+        for (size_t i = 0; i < 4800; ++i) {
+            float s = 0.25f * std::sin(2.0f * kPi * 1000.0f * i / 48000.0f);
+            tone[i * 2] = tone[i * 2 + 1] = s;
+        }
+        float before = rmsOf(tone, 480);
+        dsp.process(tone.data(), 4800);
+        float after = rmsOf(tone, 480);
+        float gainDb = 20.0f * std::log10(after / before);
+        CHECK(gainDb > 5.2f && gainDb < 6.8f, "EQ +6dB peak accuracy");
+        std::printf("PASS: 5-Band Parametric EQ (+%.2f dB @ 1kHz)\n", gainDb);
+    }
+
+    // 5. Compressor + Brickwall Limiter (Clipguard) prevents clipping and reports GR
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.compEnabled = 1;
+        p.compThresholdDb = -18.0f;
+        p.compRatio = 4.0f;
+        p.compMakeupDb = 6.0f;
+        p.limiterEnabled = 1;
+        p.limiterCeilingDb = -1.0f; // ~0.891 linear
+        dsp.setParams(p);
+
+        std::vector<float> hot(4800 * 2);
+        for (size_t i = 0; i < 4800; ++i) {
+            float s = 1.5f * std::sin(2.0f * kPi * 500.0f * i / 48000.0f);
+            hot[i * 2] = hot[i * 2 + 1] = s;
+        }
+        dsp.process(hot.data(), 4800);
+        float pk = peakOf(hot);
+        auto tel = dsp.getTelemetry();
+        CHECK(pk <= 0.895f, "limiter ceiling strictly respected");
+        CHECK(tel.compGainRedDb < -2.0f, "compressor telemetry reports gain reduction");
+        std::printf("PASS: Compressor + Clipguard Limiter (peak=%.4f, compGR=%.2f dB)\n", pk, tel.compGainRedDb);
+    }
+
+    // 6. Adaptive Noise Suppressor + HPF removes 40Hz rumble while preserving 1kHz voice
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.noiseSuppEnabled = 1;
+        p.highPassHz = 120.0f;
+        p.noiseStrength = 0.3f;
+        dsp.setParams(p);
+
+        std::vector<float> rumble(4800 * 2);
+        for (size_t i = 0; i < 4800; ++i) {
+            float s = 0.5f * std::sin(2.0f * kPi * 35.0f * i / 48000.0f);
+            rumble[i * 2] = rumble[i * 2 + 1] = s;
+        }
+        dsp.process(rumble.data(), 4800);
+        float rumbleRms = rmsOf(rumble, 1000);
+        CHECK(rumbleRms < 0.05f, "HPF eliminates sub-bass rumble");
+        std::printf("PASS: HPF + Adaptive Noise Suppressor (35Hz residual rms=%.4f)\n", rumbleRms);
+    }
+
+    // 7. Pro 8-Band 64-bit EQ: 24dB/oct Low Cut + Surgical 60Hz Notch + 1kHz Voice Transparency
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.eqEnabled = 1;
+        p.eqBands[0] = {1, 5, 90.0f, 0.0f, 0.71f};  // 24 dB/oct Low Cut @ 90 Hz
+        p.eqBands[7] = {1, 6, 60.0f, 0.0f, 8.0f};   // Surgical Notch @ 60 Hz
+        dsp.setParams(p);
+
+        std::vector<float> hum(9600 * 2);
+        for (size_t i = 0; i < 9600; ++i) {
+            float s = 0.5f * std::sin(2.0f * kPi * 60.0f * i / 48000.0f);
+            hum[i * 2] = hum[i * 2 + 1] = s;
+        }
+        float humBefore = rmsOf(hum, 2400);
+        dsp.process(hum.data(), 9600);
+        float humAfter = rmsOf(hum, 2400);
+        float humDropDb = 20.0f * std::log10(humBefore / std::max(humAfter, 1e-7f));
+        CHECK(humDropDb > 24.0f, "24dB/oct Low Cut + 60Hz Notch eliminates 60Hz hum");
+
+        std::vector<float> voice(4800 * 2);
+        for (size_t i = 0; i < 4800; ++i) {
+            float s = 0.3f * std::sin(2.0f * kPi * 1000.0f * i / 48000.0f);
+            voice[i * 2] = voice[i * 2 + 1] = s;
+        }
+        float vBefore = rmsOf(voice, 1000);
+        dsp.process(voice.data(), 4800);
+        float vAfter = rmsOf(voice, 1000);
+        float vDelta = std::fabs(20.0f * std::log10(vAfter / vBefore));
+        CHECK(vDelta < 0.3f, "1kHz voice unaffected by 90Hz HPF24 + 60Hz Notch");
+        std::printf("PASS: Pro 8-Band 64-bit EQ (60Hz drop=%.1f dB, 1kHz delta=%.2f dB)\n", humDropDb, vDelta);
+    }
+
+    // 8. Pro Compressor: Sidechain HPF rejects 45Hz plosive while compressing 1kHz vocal cleanly
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.compEnabled = 1;
+        p.compThresholdDb = -18.0f;
+        p.compRatio = 6.0f;
+        p.compAttackMs = 2.0f;
+        p.compReleaseMs = 60.0f;
+        p.compMakeupDb = 0.0f;
+        p.compScHpfHz = 150.0f;
+        p.compMix = 1.0f;
+        p.compLookaheadMs = 2.0f;
+        dsp.setParams(p);
+
+        // 45 Hz plosive thump at -12 dBFS -> SC HPF @ 150 Hz attenuates sidechain by >10 dB so minimal GR!
+        std::vector<float> plosive(4800 * 2);
+        for (size_t i = 0; i < 4800; ++i) {
+            float s = 0.25f * std::sin(2.0f * kPi * 45.0f * i / 48000.0f);
+            plosive[i * 2] = plosive[i * 2 + 1] = s;
+        }
+        dsp.process(plosive.data(), 4800);
+        float plosiveGr = dsp.getTelemetry().compGainRedDb;
+
+        // 1 kHz shout at -6 dBFS -> strong clean GR!
+        std::vector<float> shout(4800 * 2);
+        for (size_t i = 0; i < 4800; ++i) {
+            float s = 0.50f * std::sin(2.0f * kPi * 1000.0f * i / 48000.0f);
+            shout[i * 2] = shout[i * 2 + 1] = s;
+        }
+        dsp.process(shout.data(), 4800);
+        auto tel = dsp.getTelemetry();
+        CHECK(plosiveGr > -2.0f, "Compressor SC HPF prevents 45Hz plosive false pumping");
+        CHECK(tel.compGainRedDb < -6.0f, "Compressor compresses 1kHz vocal cleanly");
+        CHECK(tel.compInputDb > -15.0f, "Compressor reports live input dB telemetry");
+        std::printf("PASS: Pro Broadcast Compressor (45Hz plosive GR=%.2f dB, 1kHz GR=%.2f dB, in=%.1f dB)\n",
+                    plosiveGr, tel.compGainRedDb, tel.compInputDb);
+    }
+
+    // 9. Pro Split-Band Relative De-Esser: preserves loud 350Hz vowel, cuts harsh 6.5kHz sibilance
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.deEsserEnabled = 1;
+        p.deEsserFreqHz = 6500.0f;
+        p.deEsserThreshDb = -28.0f;
+        p.deEsserRangeDb = 14.0f;
+        p.deEsserBandwidthQ = 2.0f;
+        p.deEsserSplitBand = 1;
+        p.deEsserListen = 0;
+        dsp.setParams(p);
+
+        // Loud 350 Hz vowel ("AH!") should NOT be attenuated!
+        std::vector<float> vowel(4800 * 2);
+        for (size_t i = 0; i < 4800; ++i) {
+            float s = 0.45f * std::sin(2.0f * kPi * 350.0f * i / 48000.0f);
+            vowel[i * 2] = vowel[i * 2 + 1] = s;
+        }
+        float vBefore = rmsOf(vowel, 1000);
+        dsp.process(vowel.data(), 4800);
+        float vAfter = rmsOf(vowel, 1000);
+        float vDropDb = 20.0f * std::log10(vBefore / vAfter);
+        CHECK(std::fabs(vDropDb) < 0.25f, "De-Esser leaves loud 350Hz vowel untouched");
+
+        // Harsh 6.5 kHz sibilant ("SSS") should be surgically cut by >6 dB!
+        std::vector<float> sib(4800 * 2);
+        for (size_t i = 0; i < 4800; ++i) {
+            float s = 0.30f * std::sin(2.0f * kPi * 6500.0f * i / 48000.0f);
+            sib[i * 2] = sib[i * 2 + 1] = s;
+        }
+        float sBefore = rmsOf(sib, 1200);
+        dsp.process(sib.data(), 4800);
+        float sAfter = rmsOf(sib, 1200);
+        float sDropDb = 20.0f * std::log10(sBefore / sAfter);
+        float telDeGr = dsp.getTelemetry().deEsserGainRedDb;
+        CHECK(sDropDb > 6.0f, "Split-band De-Esser cuts harsh 6.5kHz sibilance");
+        CHECK(telDeGr < -5.0f, "De-Esser telemetry reports live GR");
+        std::printf("PASS: Pro Split-Band De-Esser (350Hz vowel delta=%.2f dB, 6.5kHz S-cut=%.1f dB, telGR=%.1f dB)\n",
+                    vDropDb, sDropDb, telDeGr);
+    }
+
+    // 10. Demand-Driven 1024-pt Real-Time Spectrum Analyzer (RTA)
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        float bins[BSS_SPECTRUM_BINS]{};
+        dsp.copySpectrumDb(bins, BSS_SPECTRUM_BINS); // Activate demand-driven RTA
+
+        std::vector<float> tone(480 * 2);
+        for (int blk = 0; blk < 6; ++blk) {
+            for (size_t i = 0; i < 480; ++i) {
+                float s = 0.5f * std::sin(2.0f * kPi * 1000.0f * static_cast<float>(blk * 480 + i) / 48000.0f);
+                tone[i * 2] = tone[i * 2 + 1] = s;
+            }
+            dsp.process(tone.data(), 480);
+        }
+        dsp.copySpectrumDb(bins, BSS_SPECTRUM_BINS);
+        int peakBin = 0;
+        for (int b = 1; b < BSS_SPECTRUM_BINS; ++b) {
+            if (bins[b] > bins[peakBin]) peakBin = b;
+        }
+        // 1 kHz on 20..20000 log scale = log10(50)/log10(1000) * 64 = 0.566 * 64 ≈ bin 36
+        CHECK(peakBin >= 33 && peakBin <= 39 && bins[peakBin] > -15.0f, "RTA accurately detects 1kHz peak");
+        std::printf("PASS: 64-Band Live RTA Spectrum Analyzer (1kHz peak at bin %d = %.1f dBFS)\n", peakBin, bins[peakBin]);
+    }
+
+    // 11. Mono-Smart Microphone Noise Suppression (1-sided XLR & slight L/R ADC offset stay mono without -6 dB loss)
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        dsp.setPreferMonoVoice(true);
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.noiseSuppEnabled = 1;
+        p.highPassHz = 80.0f;
+        p.noiseStrength = 0.75f;
+        dsp.setParams(p);
+
+        // 1-sided XLR input (Left has 440 Hz vocal tone, Right is silent 0.0)
+        std::vector<float> buf(480 * 2, 0.0f);
+        for (int blk = 0; blk < 12; ++blk) {
+            for (size_t i = 0; i < 480; ++i) {
+                buf[i * 2] = 0.35f * std::sin(2.0f * kPi * 440.0f * static_cast<float>(blk * 480 + i) / 48000.0f);
+                buf[i * 2 + 1] = 0.0f;
+            }
+            dsp.process(buf.data(), 480);
+        }
+        float maxDiff = 0.0f, lPeak = 0.0f;
+        for (size_t i = 0; i < 480; ++i) {
+            maxDiff = std::max(maxDiff, std::fabs(buf[i * 2] - buf[i * 2 + 1]));
+            lPeak = std::max(lPeak, std::fabs(buf[i * 2]));
+        }
+        CHECK(maxDiff < 1e-6f && lPeak > 0.15f, "1-sided XLR mic stays centered mono with full gain");
+        std::printf("PASS: Mono-Smart Microphone Denoiser (L==R diff=%.2e, peak=%.3f)\n", maxDiff, lPeak);
+    }
+
+    std::printf("ALL C++ ENGINE UNIT TESTS PASSED!\n");
+    return 0;
+}

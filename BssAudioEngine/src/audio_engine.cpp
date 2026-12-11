@@ -1,0 +1,1263 @@
+#include "audio_engine.h"
+
+#include <windows.h>
+#include <objbase.h>
+#include <avrt.h>
+#include <mmsystem.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <cwctype>
+#include <immintrin.h>
+#include <xmmintrin.h>
+#include <pmmintrin.h>
+
+namespace bss {
+
+namespace {
+
+std::wstring toLowerW(const std::wstring& s) {
+    std::wstring r = s;
+    std::transform(r.begin(), r.end(), r.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    return r;
+}
+
+std::wstring trimW(const std::wstring& s) {
+    size_t a = 0;
+    while (a < s.size() && std::iswspace(s[a])) ++a;
+    size_t b = s.size();
+    while (b > a && std::iswspace(s[b - 1])) --b;
+    return s.substr(a, b - a);
+}
+
+std::vector<std::wstring> splitSemi(const std::wstring& s, bool lower) {
+    std::vector<std::wstring> out;
+    size_t start = 0;
+    while (start < s.size()) {
+        size_t pos = s.find(L';', start);
+        std::wstring item = trimW(pos == std::wstring::npos ? s.substr(start) : s.substr(start, pos - start));
+        if (!item.empty()) {
+            out.push_back(lower ? toLowerW(item) : item);
+        }
+        if (pos == std::wstring::npos) break;
+        start = pos + 1;
+    }
+    return out;
+}
+
+void copyWStr(wchar_t* dst, size_t maxLen, const std::wstring& src) {
+    if (!dst || maxLen == 0) return;
+    const size_t n = std::min(src.size(), maxLen - 1);
+    std::memcpy(dst, src.c_str(), n * sizeof(wchar_t));
+    dst[n] = L'\0';
+}
+
+// Perceptual volume taper: maps 0..1 slider (or >1 boost) smoothly to audio gain
+inline float sliderToGain(float v) {
+    if (v <= 0.0001f) return 0.0f;
+    if (v <= 1.0f) {
+        // Slight exponential curve (x^1.6) feels natural like Wave Link / DAW faders
+        return std::pow(v, 1.6f);
+    }
+    // Boost above 100% up to 200% (+12 dB max)
+    return std::min(v, 2.0f) * std::min(v, 2.0f);
+}
+
+// AVX2 SIMD stereo peak + RMS measurement (~4x faster than scalar)
+inline void measureStereo(const float* buf, size_t frames, float& peakL, float& peakR, float& rms) {
+    if (frames == 0) {
+        peakL = peakR = rms = 0.0f;
+        return;
+    }
+    const size_t total = frames * 2;
+    const __m256 signMask = _mm256_set1_ps(-0.0f);
+    __m256 vMax = _mm256_setzero_ps();
+    __m256 vSumSq = _mm256_setzero_ps();
+
+    size_t i = 0;
+    for (; i + 8 <= total; i += 8) {
+        __m256 v = _mm256_loadu_ps(buf + i);
+        __m256 av = _mm256_andnot_ps(signMask, v);
+        vMax = _mm256_max_ps(vMax, av);
+        vSumSq = _mm256_fmadd_ps(v, v, vSumSq);
+    }
+
+    alignas(32) float maxArr[8];
+    alignas(32) float sumArr[8];
+    _mm256_store_ps(maxArr, vMax);
+    _mm256_store_ps(sumArr, vSumSq);
+
+    float pL = std::max(std::max(maxArr[0], maxArr[2]), std::max(maxArr[4], maxArr[6]));
+    float pR = std::max(std::max(maxArr[1], maxArr[3]), std::max(maxArr[5], maxArr[7]));
+    float sq = (sumArr[0] + sumArr[1]) + (sumArr[2] + sumArr[3]) + (sumArr[4] + sumArr[5]) + (sumArr[6] + sumArr[7]);
+
+    for (; i + 1 < total; i += 2) {
+        const float l = buf[i];
+        const float r = buf[i + 1];
+        pL = std::max(pL, std::fabs(l));
+        pR = std::max(pR, std::fabs(r));
+        sq += l * l + r * r;
+    }
+
+    peakL = std::min(pL, 1.5f);
+    peakR = std::min(pR, 1.5f);
+    rms = std::sqrt(sq / static_cast<float>(total));
+}
+
+// AVX2 SIMD scale in-place: dst[i] *= g
+inline void avxScaleInPlace(float* dst, size_t count, float g) {
+    const __m256 vg = _mm256_set1_ps(g);
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(dst + i), vg));
+    }
+    for (; i < count; ++i) dst[i] *= g;
+}
+
+// AVX2 SIMD accumulate: dst[i] += src[i]
+inline void avxAddInPlace(float* dst, const float* src, size_t count) {
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i)));
+    }
+    for (; i < count; ++i) dst[i] += src[i];
+}
+
+// AVX2 SIMD FMA accumulate: dst[i] += src[i] * g
+inline void avxMixAddScaled(float* dst, const float* src, size_t count, float g) {
+    const __m256 vg = _mm256_set1_ps(g);
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        __m256 vd = _mm256_loadu_ps(dst + i);
+        __m256 vs = _mm256_loadu_ps(src + i);
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(vs, vg, vd));
+    }
+    for (; i < count; ++i) dst[i] += src[i] * g;
+}
+
+// Smooth broadcast PPM ballistics (10ms block rate):
+// Fast ~30ms attack eliminates single-sample spike flicker while staying snappy;
+// Smooth ~28 dB/s release prevents jagged jittery jumping on speech and music.
+inline void decayMeter(std::atomic<float>& atom, float instant, float attack = 0.45f, float decay = 0.968f) {
+    const float prev = atom.load(std::memory_order_relaxed);
+    const float next = (instant >= prev)
+        ? (prev + (instant - prev) * attack)
+        : (prev * decay);
+    atom.store(next < 1e-4f ? 0.0f : next, std::memory_order_relaxed);
+}
+
+} // namespace
+
+AudioEngine::AudioEngine() : usbMicServer_(sessionRouter_), soundboard_(48000) {}
+
+AudioEngine::~AudioEngine() {
+    shutdown();
+}
+
+void AudioEngine::wakeDiscovery() {
+    {
+        std::lock_guard<std::mutex> lk(discoveryWakeMutex_);
+        discoveryWakeFlag_ = true;
+    }
+    discoveryWakeCv_.notify_one();
+}
+
+bool AudioEngine::init(int32_t sampleRate, int32_t bufferFrames) {
+    if (running_.load(std::memory_order_acquire)) return true;
+
+    sampleRate_ = (sampleRate == 44100 || sampleRate == 48000 || sampleRate == 96000) ? sampleRate : 48000;
+    bufferFrames_ = std::clamp(bufferFrames, 128, 2048);
+    soundboard_.setSampleRate(sampleRate_);
+
+    timeBeginPeriod(1);
+    stopRequested_.store(false, std::memory_order_release);
+    running_.store(true, std::memory_order_release);
+
+    sessionRouter_.startDeviceWatcher();
+    mixerThread_ = std::thread(&AudioEngine::mixerThreadMain, this);
+    discoveryThread_ = std::thread(&AudioEngine::discoveryThreadMain, this);
+    return true;
+}
+
+void AudioEngine::shutdown() {
+    if (!running_.load(std::memory_order_acquire) && !mixerThread_.joinable() && !discoveryThread_.joinable()) {
+        return;
+    }
+
+    stopRequested_.store(true, std::memory_order_release);
+    wakeDiscovery();
+    if (discoveryThread_.joinable()) discoveryThread_.join();
+    if (mixerThread_.joinable()) mixerThread_.join();
+
+    usbMicServer_.stop();
+    sessionRouter_.stopDeviceWatcher();
+    soundboard_.stopAll();
+    sessionRouter_.restoreAllRoutedProcesses();
+
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        for (auto& [_, rs] : renderStreams_) {
+            if (rs) rs->stop();
+        }
+        renderStreams_.clear();
+        deviceAccumBuffers_.clear();
+
+        for (auto& [_, ch] : channels_) {
+            if (!ch) continue;
+            if (ch->deviceCapture) ch->deviceCapture->stop();
+            for (auto& [_, pc] : ch->procCaptures) {
+                if (pc) pc->stop();
+            }
+            ch->procCaptures.clear();
+            for (auto& vst : ch->vstSlots) {
+                if (vst) vst->unload();
+            }
+        }
+        channels_.clear();
+        mixes_.clear();
+        matrix_.clear();
+    }
+
+    running_.store(false, std::memory_order_release);
+    timeEndPeriod(1);
+}
+
+bool AudioEngine::getTelemetry(BssEngineTelemetry& out) {
+    out = {};
+    out.sampleRate = sampleRate_;
+    out.bufferFrames = bufferFrames_;
+    out.audioLatencyMs = sampleRate_ > 0 ? (static_cast<float>(bufferFrames_) * 1000.0f / static_cast<float>(sampleRate_)) : 10.0f;
+    out.cpuLoadPercent = cpuLoadPercent_.load(std::memory_order_relaxed);
+    out.totalBlocks = totalBlocks_.load(std::memory_order_relaxed);
+    out.isRunning = running_.load(std::memory_order_acquire) ? 1 : 0;
+    out.activeSoundboardVoices = soundboard_.activeVoiceCount();
+
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    int32_t capCount = 0;
+    for (const auto& [_, ch] : channels_) {
+        if (ch->deviceCapture && ch->deviceCapture->isRunning()) ++capCount;
+        for (const auto& [_, pc] : ch->procCaptures) {
+            if (pc && pc->isRunning()) ++capCount;
+        }
+    }
+    int32_t renCount = 0;
+    uint32_t xruns = 0;
+    for (const auto& [_, rs] : renderStreams_) {
+        if (rs && rs->isRunning()) ++renCount;
+        if (rs) xruns += rs->xrunCount();
+    }
+    out.activeCaptureStreams = capCount;
+    out.activeRenderStreams = renCount;
+    out.xrunCount = xruns;
+    return true;
+}
+
+int32_t AudioEngine::enumDevices(BssAudioDeviceInfo* out, int32_t maxCount) {
+    if (!out || maxCount <= 0) return 0;
+    auto devs = sessionRouter_.enumerateDevices();
+    const int32_t n = std::min<int32_t>(static_cast<int32_t>(devs.size()), maxCount);
+    for (int32_t i = 0; i < n; ++i) out[i] = devs[i];
+    return n;
+}
+
+int32_t AudioEngine::enumSessions(BssAudioSessionInfo* out, int32_t maxCount) {
+    if (!out || maxCount <= 0) return 0;
+    std::vector<DiscoveredSession> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(sessionsCacheMutex_);
+        snapshot = cachedSessions_;
+    }
+    if (snapshot.empty()) {
+        snapshot = sessionRouter_.enumerateSessions();
+    }
+    const int32_t n = std::min<int32_t>(static_cast<int32_t>(snapshot.size()), maxCount);
+    for (int32_t i = 0; i < n; ++i) {
+        const auto& s = snapshot[i];
+        BssAudioSessionInfo info{};
+        info.processId = s.pid;
+        copyWStr(info.processName, BSS_MAX_STR, s.processNameRaw);
+        copyWStr(info.displayName, BSS_MAX_STR, s.displayName);
+        copyWStr(info.exePath, BSS_MAX_STR, s.exePath);
+        copyWStr(info.endpointId, BSS_MAX_ID_STR, s.endpointId);
+        info.peakLevel = s.peakLevel;
+        info.sessionVolume = s.volume;
+        info.isMuted = s.muted ? 1 : 0;
+        info.isActive = s.active ? 1 : 0;
+        out[i] = info;
+    }
+    return n;
+}
+
+bool AudioEngine::setSilentSinkDevice(const std::wstring& deviceId) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    if (silentSinkDeviceId_ != deviceId) {
+        if (deviceId.empty()) {
+            sessionRouter_.restoreAllRoutedProcesses();
+        }
+        silentSinkDeviceId_ = deviceId;
+    }
+    return true;
+}
+
+bool AudioEngine::routeAppToDevice(uint32_t pid, const std::wstring& deviceId) {
+    return sessionRouter_.routeProcessToEndpoint(pid, deviceId);
+}
+
+void AudioEngine::restoreAllAppRoutes() {
+    sessionRouter_.restoreAllRoutedProcesses();
+}
+
+bool AudioEngine::testPolicyConfig() {
+    return sessionRouter_.testPolicyConfigAvailable();
+}
+
+bool AudioEngine::renameAudioEndpoint(const std::wstring& deviceId, const std::wstring& newDesc, const std::wstring& newInterfaceName) {
+    return sessionRouter_.renameAudioEndpoint(deviceId, newDesc, newInterfaceName);
+}
+
+bool AudioEngine::enableUsbMicForMix(int32_t mixId, const std::wstring& mixName) {
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = mixes_.find(mixId);
+        if (it != mixes_.end() && it->second) {
+            it->second->usbMicEnabled = true;
+        }
+    }
+    return usbMicServer_.enableForMix(mixId, mixName);
+}
+
+bool AudioEngine::disableUsbMicForMix(int32_t mixId) {
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = mixes_.find(mixId);
+        if (it != mixes_.end() && it->second) {
+            it->second->usbMicEnabled = false;
+        }
+    }
+    return usbMicServer_.disableForMix(mixId);
+}
+
+bool AudioEngine::renameUsbMicForMix(int32_t mixId, const std::wstring& mixName) {
+    return usbMicServer_.renameForMix(mixId, mixName);
+}
+
+std::wstring AudioEngine::getUsbMicEndpointId(int32_t mixId) const {
+    return usbMicServer_.getEndpointId(mixId);
+}
+
+int32_t AudioEngine::activeUsbMicCount() const {
+    return usbMicServer_.activeCount();
+}
+
+bool AudioEngine::upsertChannel(int32_t id, BssChannelSourceType srcType, const std::wstring& deviceId,
+                                const std::wstring& procNamesSemi, float volume, bool muted) {
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto& chPtr = channels_[id];
+        const bool isNew = !chPtr;
+        if (isNew) {
+            chPtr = std::make_unique<ChannelNode>();
+            chPtr->id = id;
+            chPtr->dsp.prepare(static_cast<float>(sampleRate_));
+            chPtr->audioBuf.assign(static_cast<size_t>(bufferFrames_) * 2, 0.0f);
+        }
+
+        const bool sourceChanged = isNew || chPtr->sourceType != srcType || chPtr->deviceId != deviceId;
+        chPtr->sourceType = srcType;
+        chPtr->deviceId = deviceId;
+        chPtr->dsp.setPreferMonoVoice(srcType == BSS_SRC_CAPTURE_DEVICE);
+        chPtr->processNamesLower = splitSemi(procNamesSemi, true);
+        chPtr->targetVolume = std::clamp(volume, 0.0f, 2.0f);
+        chPtr->muted = muted;
+        chPtr->targetGain = muted ? 0.0f : sliderToGain(chPtr->targetVolume);
+        if (isNew) {
+            chPtr->currentGain = chPtr->targetGain;
+        }
+
+        if (sourceChanged) {
+            if (chPtr->deviceCapture) {
+                chPtr->deviceCapture->stop();
+                chPtr->deviceCapture.reset();
+            }
+            for (auto& [_, pc] : chPtr->procCaptures) {
+                if (pc) pc->stop();
+            }
+            chPtr->procCaptures.clear();
+
+            if (srcType == BSS_SRC_CAPTURE_DEVICE && !deviceId.empty()) {
+                chPtr->deviceCapture = std::make_unique<WasapiCaptureStream>(
+                    CaptureKind::PhysicalCapture, deviceId, 0, sampleRate_);
+                chPtr->deviceCapture->start();
+            } else if (srcType == BSS_SRC_RENDER_LOOPBACK && !deviceId.empty()) {
+                chPtr->deviceCapture = std::make_unique<WasapiCaptureStream>(
+                    CaptureKind::EndpointLoopback, deviceId, 0, sampleRate_);
+                chPtr->deviceCapture->start();
+            }
+        }
+    }
+    wakeDiscovery();
+    return true;
+}
+
+bool AudioEngine::removeChannel(int32_t id) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    auto it = channels_.find(id);
+    if (it == channels_.end()) return false;
+    if (it->second) {
+        if (it->second->deviceCapture) it->second->deviceCapture->stop();
+        for (auto& [_, pc] : it->second->procCaptures) {
+            if (pc) pc->stop();
+        }
+        for (auto& vst : it->second->vstSlots) {
+            if (vst) vst->unload();
+        }
+    }
+    channels_.erase(it);
+
+    for (auto mit = matrix_.begin(); mit != matrix_.end();) {
+        const int32_t chId = static_cast<int32_t>(mit->first >> 32);
+        if (chId == id) mit = matrix_.erase(mit);
+        else ++mit;
+    }
+    return true;
+}
+
+bool AudioEngine::setChannelVolume(int32_t id, float volume, bool muted) {
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = channels_.find(id);
+        if (it == channels_.end() || !it->second) return false;
+        it->second->targetVolume = std::clamp(volume, 0.0f, 2.0f);
+        it->second->muted = muted;
+        it->second->targetGain = muted ? 0.0f : sliderToGain(it->second->targetVolume);
+    }
+    wakeDiscovery();
+    return true;
+}
+
+bool AudioEngine::setChannelDsp(int32_t id, const BssDspParams& params) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    auto it = channels_.find(id);
+    if (it == channels_.end() || !it->second) return false;
+    it->second->dsp.setParams(params);
+    return true;
+}
+
+bool AudioEngine::upsertMix(int32_t id, float volume, bool muted, const std::wstring& outputDeviceIdsSemi) {
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto& mixPtr = mixes_[id];
+        const bool isNew = !mixPtr;
+        if (isNew) {
+            mixPtr = std::make_unique<MixNode>();
+            mixPtr->id = id;
+            mixPtr->mixBuf.assign(static_cast<size_t>(bufferFrames_) * 2, 0.0f);
+            mixPtr->usbMicEnabled = usbMicServer_.hasSlotForMix(id);
+        }
+        mixPtr->targetVolume = std::clamp(volume, 0.0f, 2.0f);
+        mixPtr->muted = muted;
+        mixPtr->targetGain = muted ? 0.0f : sliderToGain(mixPtr->targetVolume);
+        if (isNew) {
+            mixPtr->currentGain = mixPtr->targetGain;
+        }
+        mixPtr->outputDeviceIds = splitSemi(outputDeviceIdsSemi, false);
+        syncRenderStreamsLocked();
+    }
+    wakeDiscovery();
+    return true;
+}
+
+bool AudioEngine::removeMix(int32_t id) {
+    usbMicServer_.disableForMix(id);
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = mixes_.find(id);
+        if (it == mixes_.end()) return false;
+        mixes_.erase(it);
+        if (monitorMixId_ == id) monitorMixId_ = -1;
+
+        for (auto mit = matrix_.begin(); mit != matrix_.end();) {
+            const int32_t mId = static_cast<int32_t>(mit->first & 0xFFFFFFFFu);
+            if (mId == id) mit = matrix_.erase(mit);
+            else ++mit;
+        }
+        syncRenderStreamsLocked();
+    }
+    wakeDiscovery();
+    return true;
+}
+
+bool AudioEngine::setMonitorRouting(int32_t monitorMixId, const std::wstring& monitorDeviceId, float volume, bool muted) {
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        monitorMixId_ = monitorMixId;
+        monitorDeviceId_ = monitorDeviceId;
+        monitorTargetVol_ = std::clamp(volume, 0.0f, 2.0f);
+        monitorMuted_ = muted;
+        monitorTargetGain_ = muted ? 0.0f : sliderToGain(monitorTargetVol_);
+        syncRenderStreamsLocked();
+    }
+    wakeDiscovery();
+    return true;
+}
+
+bool AudioEngine::setMatrixCell(int32_t channelId, int32_t mixId, bool routed, float volume, bool muted) {
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto& cell = matrix_[cellKey(channelId, mixId)];
+        const bool wasRouted = cell.routed;
+        cell.routed = routed;
+        cell.targetVolume = std::clamp(volume, 0.0f, 2.0f);
+        cell.muted = muted;
+        cell.targetGain = muted ? 0.0f : sliderToGain(cell.targetVolume);
+        if (!wasRouted && routed) {
+            cell.currentGain = cell.targetGain;
+        }
+    }
+    wakeDiscovery();
+    return true;
+}
+
+void AudioEngine::syncRenderStreamsLocked() {
+    // Collect all unique output device IDs needed by mixes + monitor bus
+    std::unordered_set<std::wstring> needed;
+    for (const auto& [_, mix] : mixes_) {
+        if (!mix) continue;
+        for (const auto& devId : mix->outputDeviceIds) {
+            if (!devId.empty()) needed.insert(devId);
+        }
+    }
+    if (monitorMixId_ >= 0 && !monitorDeviceId_.empty()) {
+        needed.insert(monitorDeviceId_);
+    }
+
+    // Stop and remove unneeded render streams
+    for (auto it = renderStreams_.begin(); it != renderStreams_.end();) {
+        if (needed.find(it->first) == needed.end() || (it->second && it->second->hasFailed())) {
+            if (it->second) it->second->stop();
+            deviceAccumBuffers_.erase(it->first);
+            it = renderStreams_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Start new render streams
+    for (const auto& devId : needed) {
+        if (renderStreams_.find(devId) == renderStreams_.end()) {
+            auto rs = std::make_unique<WasapiRenderStream>(devId, sampleRate_);
+            rs->start();
+            renderStreams_[devId] = std::move(rs);
+            deviceAccumBuffers_[devId].assign(static_cast<size_t>(bufferFrames_) * 2, 0.0f);
+        }
+    }
+}
+
+void AudioEngine::discoveryThreadMain() {
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(hrCom);
+
+    // Wait briefly on fresh startup until channels/mixes are registered so the
+    // very first session scan maps live apps immediately instead of wasting a pass on an empty graph!
+    {
+        bool empty = false;
+        {
+            std::lock_guard<std::mutex> lk(stateMutex_);
+            empty = channels_.empty() && mixes_.empty();
+        }
+        if (empty && !stopRequested_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> wlk(discoveryWakeMutex_);
+            discoveryWakeCv_.wait_for(wlk, std::chrono::milliseconds(60), [&]() {
+                return discoveryWakeFlag_ || stopRequested_.load(std::memory_order_acquire);
+            });
+            discoveryWakeFlag_ = false;
+        }
+    }
+
+    while (!stopRequested_.load(std::memory_order_acquire)) {
+        std::wstring silentSinkCopy;
+        {
+            std::lock_guard<std::mutex> lk(stateMutex_);
+            silentSinkCopy = silentSinkDeviceId_;
+        }
+        auto sessions = sessionRouter_.enumerateSessions(silentSinkCopy);
+
+        {
+            std::lock_guard<std::mutex> lk(sessionsCacheMutex_);
+            cachedSessions_ = sessions;
+        }
+
+        // Map sessions to channels & manage Process Loopback / Direct Session Volume
+        struct DirectVolCmd {
+            uint32_t pid;
+            std::wstring endpointId;
+            float volume;
+            bool muted;
+        };
+        std::vector<DirectVolCmd> volCmds;
+        std::vector<std::pair<uint32_t, std::wstring>> routeCmds;
+
+        {
+            std::lock_guard<std::mutex> lk(stateMutex_);
+
+            // Collect all process names explicitly claimed by BSS_SRC_APPS channels
+            std::unordered_set<std::wstring> claimedProcs;
+            for (const auto& [_, ch] : channels_) {
+                if (ch && ch->sourceType == BSS_SRC_APPS) {
+                    for (const auto& pn : ch->processNamesLower) {
+                        claimedProcs.insert(pn);
+                    }
+                }
+            }
+
+            // Determine the primary monitored output device ID (for Direct Mode zero-echo volume control)
+            std::wstring primaryMonDev = monitorDeviceId_;
+            int32_t primaryMixId = monitorMixId_;
+            if (primaryMixId < 0 && !mixes_.empty()) {
+                primaryMixId = mixes_.begin()->first;
+            }
+
+            for (auto& [chId, ch] : channels_) {
+                if (!ch) continue;
+
+                // Restart failed hardware/loopback capture streams automatically (device hot-plug resilience)
+                if ((ch->sourceType == BSS_SRC_CAPTURE_DEVICE || ch->sourceType == BSS_SRC_RENDER_LOOPBACK) &&
+                    !ch->deviceId.empty() && (!ch->deviceCapture || ch->deviceCapture->hasFailed())) {
+                    if (ch->deviceCapture) ch->deviceCapture->stop();
+                    ch->deviceCapture = std::make_unique<WasapiCaptureStream>(
+                        ch->sourceType == BSS_SRC_CAPTURE_DEVICE ? CaptureKind::PhysicalCapture : CaptureKind::EndpointLoopback,
+                        ch->deviceId, 0, sampleRate_);
+                    ch->deviceCapture->start();
+                }
+
+                if (ch->sourceType != BSS_SRC_APPS && ch->sourceType != BSS_SRC_SYSTEM_OTHER) {
+                    continue;
+                }
+
+                // Find matching active sessions for this channel
+                std::unordered_set<uint32_t> matchedPids;
+                std::unordered_set<uint32_t> activePids;
+                std::unordered_map<uint32_t, std::wstring> pidEp;
+                float bestPeak = 0.0f;
+                int32_t matchedCount = 0;
+
+                for (const auto& s : sessions) {
+                    bool match = false;
+                    if (ch->sourceType == BSS_SRC_APPS) {
+                        for (const auto& targetName : ch->processNamesLower) {
+                            if (s.processName == targetName) {
+                                match = true;
+                                break;
+                            }
+                        }
+                    } else if (ch->sourceType == BSS_SRC_SYSTEM_OTHER) {
+                        if (claimedProcs.find(s.processName) == claimedProcs.end()) {
+                            match = true;
+                        }
+                    }
+
+                    if (!match) continue;
+                    ++matchedCount;
+                    bestPeak = std::max(bestPeak, s.peakLevel);
+                    if (s.pid != 0) {
+                        matchedPids.insert(s.pid);
+                        if (s.active) activePids.insert(s.pid);
+                        pidEp[s.pid] = s.endpointId;
+                    }
+                }
+
+                ch->activeAppCount = matchedCount;
+                ch->sessionPeakFallback = bestPeak;
+                ch->pidEndpoints = pidEp;
+
+                // If a Silent Virtual Sink is configured, route matched app PIDs to the Silent Sink
+                if (!silentSinkDeviceId_.empty()) {
+                    for (const auto& [pid, ep] : pidEp) {
+                        if (ep != silentSinkDeviceId_) {
+                            routeCmds.emplace_back(pid, silentSinkDeviceId_);
+                        }
+                    }
+                }
+
+                // Determine if we need Process Loopback for this channel:
+                // Needed whenever:
+                //   (a) Silent Virtual Sink is active (full isolated DSP + independent mixes), OR
+                //   (b) Channel is routed to at least one mix whose output device differs from the app's current endpoint!
+                auto needsLoopbackForPid = [&](uint32_t pid) -> bool {
+                    if (!silentSinkDeviceId_.empty()) return true;
+                    const auto epIt = pidEp.find(pid);
+                    const std::wstring appEp = (epIt != pidEp.end()) ? epIt->second : L"";
+                    for (const auto& [mixId, mix] : mixes_) {
+                        auto cit = matrix_.find(cellKey(chId, mixId));
+                        if (cit == matrix_.end() || !cit->second.routed) continue;
+                        for (const auto& outDev : mix->outputDeviceIds) {
+                            if (!outDev.empty() && outDev != appEp) return true;
+                        }
+                        if (mixId == monitorMixId_ && !monitorDeviceId_.empty() && monitorDeviceId_ != appEp) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
+                // Direct Mode session volume control: if app is rendering directly to a physical device
+                // that is ALSO the primary mix's output (no silent sink), drive ISimpleAudioVolume so
+                // the user gets instant zero-echo per-app volume & mute control!
+                if (silentSinkDeviceId_.empty() && primaryMixId >= 0) {
+                    auto cit = matrix_.find(cellKey(chId, primaryMixId));
+                    float effVol = ch->targetVolume;
+                    bool effMute = ch->muted;
+                    if (cit != matrix_.end() && cit->second.routed) {
+                        effVol = std::clamp(ch->targetVolume * cit->second.targetVolume, 0.0f, 1.0f);
+                        effMute = effMute || cit->second.muted;
+                    } else if (cit != matrix_.end() && !cit->second.routed) {
+                        // If explicitly unrouted from Personal Mix, mute in Direct Mode
+                        effMute = true;
+                    }
+                    if (monitorMuted_ && primaryMixId == monitorMixId_) {
+                        effMute = true;
+                    }
+
+                    for (const auto& [pid, ep] : pidEp) {
+                        if (!primaryMonDev.empty() && ep == primaryMonDev) {
+                            volCmds.push_back({pid, ep, effVol, effMute});
+                        }
+                    }
+                }
+
+                // Prune dead or inactive Process Loopback streams to keep RAM & CPU ultra-low
+                for (auto pit = ch->procCaptures.begin(); pit != ch->procCaptures.end();) {
+                    const uint32_t pid = pit->first;
+                    const bool keep = activePids.count(pid) > 0 && needsLoopbackForPid(pid) &&
+                                      pit->second && !pit->second->hasFailed();
+                    if (!keep) {
+                        if (pit->second) pit->second->stop();
+                        pit = ch->procCaptures.erase(pit);
+                    } else {
+                        ++pit;
+                    }
+                }
+
+                // Spawn Process Loopback streams only for actively playing PIDs that need it (cap at 4 PIDs per channel)
+                for (uint32_t pid : activePids) {
+                    if (ch->procCaptures.size() >= 4) break;
+                    if (ch->procCaptures.find(pid) == ch->procCaptures.end() && needsLoopbackForPid(pid)) {
+                        auto cap = std::make_unique<WasapiCaptureStream>(
+                            CaptureKind::ProcessLoopback, L"", pid, sampleRate_);
+                        cap->start();
+                        ch->procCaptures[pid] = std::move(cap);
+                    }
+                }
+            }
+
+            // Precompute Direct Mode skipEcho flags for every matrix cell right here (eliminates 400/s heap allocations in audio thread!)
+            const bool isolatedSink = !silentSinkDeviceId_.empty();
+            for (const auto& [mixId, mix] : mixes_) {
+                if (!mix) continue;
+                std::unordered_set<std::wstring> mixOutEps(mix->outputDeviceIds.begin(), mix->outputDeviceIds.end());
+                if (mixId == monitorMixId_ && !monitorDeviceId_.empty()) {
+                    mixOutEps.insert(monitorDeviceId_);
+                }
+                for (const auto& [chId, ch] : channels_) {
+                    if (!ch) continue;
+                    auto cit = matrix_.find(cellKey(chId, mixId));
+                    if (cit == matrix_.end()) continue;
+                    bool skip = false;
+                    if (!isolatedSink && (ch->sourceType == BSS_SRC_APPS || ch->sourceType == BSS_SRC_SYSTEM_OTHER)) {
+                        for (const auto& [pid, ep] : ch->pidEndpoints) {
+                            if (mixOutEps.count(ep) > 0) { skip = true; break; }
+                        }
+                    }
+                    cit->second.skipEcho = skip;
+                }
+            }
+
+            // Re-check any failed render streams (device hot-plug recovery)
+            bool anyRenderFailed = false;
+            for (const auto& [_, rs] : renderStreams_) {
+                if (rs && rs->hasFailed()) { anyRenderFailed = true; break; }
+            }
+            if (anyRenderFailed) syncRenderStreamsLocked();
+        }
+
+        // Execute COM session volume & routing commands outside stateMutex_
+        for (const auto& r : routeCmds) {
+            sessionRouter_.routeProcessToEndpoint(r.first, r.second);
+        }
+        for (const auto& cmd : volCmds) {
+            sessionRouter_.applySessionVolume(cmd.pid, cmd.endpointId, cmd.volume, cmd.muted);
+        }
+
+        // Sleep up to 1000ms (85% less idle COM polling!) or wake instantly on slider/topology change
+        {
+            std::unique_lock<std::mutex> wlk(discoveryWakeMutex_);
+            discoveryWakeCv_.wait_for(wlk, std::chrono::milliseconds(1000), [&]() {
+                return discoveryWakeFlag_ || stopRequested_.load(std::memory_order_acquire);
+            });
+            discoveryWakeFlag_ = false;
+        }
+    }
+
+    if (comInit) CoUninitialize();
+}
+
+void AudioEngine::mixerThreadMain() {
+    // Enable hardware FTZ/DAZ on the real-time audio thread (eliminates denormal float stalls!)
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(hrCom);
+
+    DWORD taskIdx = 0;
+    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
+
+    // High-resolution waitable timer (Windows 10 1803+ / Windows 11)
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer) {
+        timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
+
+    const double blockDurationUs = (static_cast<double>(bufferFrames_) * 1e6) / static_cast<double>(sampleRate_);
+    const int64_t period100ns = static_cast<int64_t>(std::llround(blockDurationUs * 10.0));
+
+    LARGE_INTEGER nextDue{};
+    QueryPerformanceCounter(&nextDue);
+    LARGE_INTEGER qpf{};
+    QueryPerformanceFrequency(&qpf);
+    const double ticksPerSec = static_cast<double>(qpf.QuadPart);
+    const int64_t blockTicks = static_cast<int64_t>(std::llround((static_cast<double>(bufferFrames_) / static_cast<double>(sampleRate_)) * ticksPerSec));
+
+    float smoothedCpu = 0.0f;
+
+    while (!stopRequested_.load(std::memory_order_acquire)) {
+        LARGE_INTEGER tStart{};
+        QueryPerformanceCounter(&tStart);
+
+        processAudioBlock(static_cast<size_t>(bufferFrames_));
+        totalBlocks_.fetch_add(1, std::memory_order_relaxed);
+
+        LARGE_INTEGER tEnd{};
+        QueryPerformanceCounter(&tEnd);
+        const double procUs = (static_cast<double>(tEnd.QuadPart - tStart.QuadPart) * 1e6) / ticksPerSec;
+        const float instCpu = static_cast<float>((procUs / std::max(blockDurationUs, 100.0)) * 100.0);
+        smoothedCpu = smoothedCpu * 0.90f + instCpu * 0.10f;
+        cpuLoadPercent_.store(std::clamp(smoothedCpu, 0.0f, 100.0f), std::memory_order_relaxed);
+
+        nextDue.QuadPart += blockTicks;
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        int64_t waitTicks = nextDue.QuadPart - now.QuadPart;
+        if (waitTicks < -blockTicks * 4) {
+            // Resync clock if thread was stalled (e.g., PC woke from sleep)
+            nextDue.QuadPart = now.QuadPart;
+            waitTicks = 0;
+        }
+        if (waitTicks > 0 && timer) {
+            const int64_t wait100ns = static_cast<int64_t>((static_cast<double>(waitTicks) / ticksPerSec) * 1e7);
+            if (wait100ns > 1000) {
+                LARGE_INTEGER relDue{};
+                relDue.QuadPart = -std::min(wait100ns, period100ns * 2);
+                SetWaitableTimer(timer, &relDue, 0, nullptr, nullptr, FALSE);
+                WaitForSingleObject(timer, 25);
+            }
+        }
+    }
+
+    if (timer) CloseHandle(timer);
+    if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+    if (comInit) CoUninitialize();
+}
+
+void AudioEngine::processAudioBlock(size_t frames) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+
+    constexpr float kSmoothCoeff = 0.008f; // smooth ~2.5ms parameter ramp (zero zipper noise)
+    const size_t totalFloats = frames * 2;
+    if (tmpCapBuf_.size() < totalFloats) tmpCapBuf_.assign(totalFloats, 0.0f);
+
+    // 1. Capture + Process each Input Channel (Zero allocations, AVX2 SIMD!)
+    for (auto& [chId, ch] : channels_) {
+        if (!ch) continue;
+        if (ch->audioBuf.size() != totalFloats) ch->audioBuf.assign(totalFloats, 0.0f);
+        else std::memset(ch->audioBuf.data(), 0, totalFloats * sizeof(float));
+
+        bool hasPcmSource = false;
+
+        if (ch->sourceType == BSS_SRC_SOUNDBOARD) {
+            if (soundboard_.activeVoiceCount() > 0) {
+                soundboard_.renderAdd(ch->audioBuf.data(), frames);
+                hasPcmSource = true;
+            }
+        } else if (ch->sourceType == BSS_SRC_CAPTURE_DEVICE || ch->sourceType == BSS_SRC_RENDER_LOOPBACK) {
+            if (ch->deviceCapture && ch->deviceCapture->isRunning()) {
+                ch->deviceCapture->readFrames(ch->audioBuf.data(), frames);
+                hasPcmSource = true;
+            }
+        } else if (ch->sourceType == BSS_SRC_APPS || ch->sourceType == BSS_SRC_SYSTEM_OTHER) {
+            for (auto& [pid, pc] : ch->procCaptures) {
+                if (pc && pc->isRunning()) {
+                    pc->readFrames(tmpCapBuf_.data(), frames);
+                    avxAddInPlace(ch->audioBuf.data(), tmpCapBuf_.data(), totalFloats);
+                    hasPcmSource = true;
+                }
+            }
+        }
+
+        // Pre-fader metering
+        float preL = 0.0f, preR = 0.0f, preRms = 0.0f;
+        if (hasPcmSource) {
+            measureStereo(ch->audioBuf.data(), frames, preL, preR, preRms);
+        }
+        if (!hasPcmSource && ch->sessionPeakFallback > 0.0f) {
+            preL = preR = ch->sessionPeakFallback;
+        }
+        decayMeter(ch->prePeakL, preL);
+        decayMeter(ch->prePeakR, preR);
+
+        // Run Built-in Real-Time DSP Chain + VST3 Plugin Slots
+        if (hasPcmSource) {
+            ch->dsp.process(ch->audioBuf.data(), frames);
+            for (auto& vst : ch->vstSlots) {
+                if (vst && vst->isLoaded() && !vst->isBypassed()) {
+                    vst->processInterleavedStereo(ch->audioBuf.data(), static_cast<int32_t>(frames));
+                }
+            }
+        }
+
+        // Apply Channel Master Volume & Mute smoothly (fast AVX2 path when slider is steady!)
+        const float tgtGain = ch->targetGain;
+        float g = ch->currentGain;
+        if (hasPcmSource) {
+            if (std::fabs(tgtGain - g) < 1e-5f) {
+                g = tgtGain;
+                if (g == 0.0f) {
+                    std::memset(ch->audioBuf.data(), 0, totalFloats * sizeof(float));
+                    hasPcmSource = false;
+                } else if (std::fabs(g - 1.0f) > 1e-5f) {
+                    avxScaleInPlace(ch->audioBuf.data(), totalFloats, g);
+                }
+            } else {
+                float* ab = ch->audioBuf.data();
+                for (size_t i = 0; i < frames; ++i) {
+                    g += (tgtGain - g) * kSmoothCoeff;
+                    ab[i * 2] *= g;
+                    ab[i * 2 + 1] *= g;
+                }
+            }
+        } else {
+            g = tgtGain;
+        }
+        ch->currentGain = g;
+        ch->hasSignal = hasPcmSource;
+
+        // Post-fader metering
+        float postL = 0.0f, postR = 0.0f, postRms = 0.0f;
+        if (hasPcmSource) {
+            measureStereo(ch->audioBuf.data(), frames, postL, postR, postRms);
+            if (postL < 1e-7f && postR < 1e-7f) ch->hasSignal = false;
+        } else if (ch->sessionPeakFallback > 0.0f) {
+            postL = postR = ch->sessionPeakFallback * (ch->muted ? 0.0f : std::min(ch->targetVolume, 1.0f));
+            postRms = postL * 0.707f;
+        }
+        decayMeter(ch->postPeakL, postL);
+        decayMeter(ch->postPeakR, postR);
+        decayMeter(ch->rms, postRms);
+    }
+
+    // 2. Zero Mix & Device accumulation buffers
+    for (auto& [_, mix] : mixes_) {
+        if (!mix) continue;
+        if (mix->mixBuf.size() != totalFloats) mix->mixBuf.assign(totalFloats, 0.0f);
+        else std::memset(mix->mixBuf.data(), 0, totalFloats * sizeof(float));
+    }
+    for (auto& [_, acc] : deviceAccumBuffers_) {
+        if (acc.size() != totalFloats) acc.assign(totalFloats, 0.0f);
+        else std::memset(acc.data(), 0, totalFloats * sizeof(float));
+    }
+
+    // 3. Matrix Mixing (Channels -> Mixes) — ZERO heap allocations, AVX2 FMA!
+    for (auto& [mixId, mix] : mixes_) {
+        if (!mix) continue;
+        bool mixHasAudio = false;
+
+        for (auto& [chId, ch] : channels_) {
+            if (!ch) continue;
+            auto cit = matrix_.find(cellKey(chId, mixId));
+            if (cit == matrix_.end() || !cit->second.routed) continue;
+
+            auto& cell = cit->second;
+            const float tgtCellGain = cell.targetGain;
+            float cg = cell.currentGain;
+
+            if (cell.skipEcho || !ch->hasSignal) {
+                cell.currentGain = tgtCellGain;
+                continue;
+            }
+
+            if (std::fabs(tgtCellGain - cg) < 1e-5f) {
+                cg = tgtCellGain;
+                if (cg > 1e-5f) {
+                    if (std::fabs(cg - 1.0f) < 1e-5f) {
+                        avxAddInPlace(mix->mixBuf.data(), ch->audioBuf.data(), totalFloats);
+                    } else {
+                        avxMixAddScaled(mix->mixBuf.data(), ch->audioBuf.data(), totalFloats, cg);
+                    }
+                    mixHasAudio = true;
+                }
+            } else {
+                float* mb = mix->mixBuf.data();
+                const float* cb = ch->audioBuf.data();
+                for (size_t i = 0; i < frames; ++i) {
+                    cg += (tgtCellGain - cg) * kSmoothCoeff;
+                    mb[i * 2] += cb[i * 2] * cg;
+                    mb[i * 2 + 1] += cb[i * 2 + 1] * cg;
+                }
+                mixHasAudio = true;
+            }
+            cell.currentGain = cg;
+        }
+
+        // Apply Mix Master Volume & Soft Safety Clipping (only if non-silent!)
+        const float tgtMixGain = mix->targetGain;
+        float mg = mix->currentGain;
+        float mPeakL = 0.0f, mPeakR = 0.0f, mRms = 0.0f;
+
+        if (mixHasAudio) {
+            if (std::fabs(tgtMixGain - mg) < 1e-5f) {
+                mg = tgtMixGain;
+                if (mg == 0.0f) {
+                    std::memset(mix->mixBuf.data(), 0, totalFloats * sizeof(float));
+                    mixHasAudio = false;
+                } else if (std::fabs(mg - 1.0f) > 1e-5f) {
+                    avxScaleInPlace(mix->mixBuf.data(), totalFloats, mg);
+                }
+            } else {
+                float* mb = mix->mixBuf.data();
+                for (size_t i = 0; i < frames; ++i) {
+                    mg += (tgtMixGain - mg) * kSmoothCoeff;
+                    mb[i * 2] *= mg;
+                    mb[i * 2 + 1] *= mg;
+                }
+            }
+            if (mixHasAudio) {
+                measureStereo(mix->mixBuf.data(), frames, mPeakL, mPeakR, mRms);
+                // Only run soft-clipping pass if peak actually exceeds 0.98!
+                if (mPeakL > 0.98f || mPeakR > 0.98f) {
+                    float* mb = mix->mixBuf.data();
+                    for (size_t i = 0; i < totalFloats; ++i) {
+                        if (std::fabs(mb[i]) > 0.98f) mb[i] = std::tanh(mb[i]);
+                    }
+                    mPeakL = std::min(mPeakL, 1.0f);
+                    mPeakR = std::min(mPeakR, 1.0f);
+                }
+            }
+        } else {
+            mg = tgtMixGain;
+        }
+        mix->currentGain = mg;
+
+        decayMeter(mix->peakL, mPeakL);
+        decayMeter(mix->peakR, mPeakR);
+        decayMeter(mix->rms, mRms);
+
+        // Direct Zero-Hop PCM Feed to Virtual USB Microphone (if enabled for this mix!)
+        if (mix->usbMicEnabled) {
+            usbMicServer_.pushMixAudio(mixId, mix->mixBuf.data(), frames, sampleRate_);
+        }
+
+        // Accumulate into every physical/cable output endpoint bound to this mix
+        if (mixHasAudio) {
+            for (const auto& devId : mix->outputDeviceIds) {
+                if (mixId == monitorMixId_ && !monitorDeviceId_.empty() && devId == monitorDeviceId_) {
+                    continue;
+                }
+                auto it = deviceAccumBuffers_.find(devId);
+                if (it != deviceAccumBuffers_.end()) {
+                    avxAddInPlace(it->second.data(), mix->mixBuf.data(), totalFloats);
+                }
+            }
+        }
+    }
+
+    // 4. Route the Monitored Mix ("Listening to [Mix] on [Device]")
+    if (monitorMixId_ >= 0 && !monitorDeviceId_.empty()) {
+        auto mixIt = mixes_.find(monitorMixId_);
+        auto accIt = deviceAccumBuffers_.find(monitorDeviceId_);
+        if (mixIt != mixes_.end() && mixIt->second && accIt != deviceAccumBuffers_.end()) {
+            const float tgtMonGain = monitorTargetGain_;
+            float mg = monitorCurrentGain_;
+            const float* src = mixIt->second->mixBuf.data();
+            float* dst = accIt->second.data();
+            if (std::fabs(tgtMonGain - mg) < 1e-5f) {
+                mg = tgtMonGain;
+                if (mg > 1e-5f) {
+                    if (std::fabs(mg - 1.0f) < 1e-5f) avxAddInPlace(dst, src, totalFloats);
+                    else avxMixAddScaled(dst, src, totalFloats, mg);
+                }
+            } else {
+                for (size_t i = 0; i < frames; ++i) {
+                    mg += (tgtMonGain - mg) * kSmoothCoeff;
+                    dst[i * 2] += src[i * 2] * mg;
+                    dst[i * 2 + 1] += src[i * 2 + 1] * mg;
+                }
+            }
+            monitorCurrentGain_ = mg;
+        }
+    }
+
+    // 5. Push accumulated audio to each active WASAPI Render Stream
+    for (auto& [devId, rs] : renderStreams_) {
+        if (!rs || !rs->isRunning()) continue;
+        auto accIt = deviceAccumBuffers_.find(devId);
+        if (accIt != deviceAccumBuffers_.end()) {
+            rs->pushFrames(accIt->second.data(), frames);
+        }
+    }
+}
+
+int32_t AudioEngine::getChannelMeters(BssChannelMeters* out, int32_t maxCount) {
+    if (!out || maxCount <= 0) return 0;
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    int32_t n = 0;
+    for (const auto& [chId, ch] : channels_) {
+        if (n >= maxCount) break;
+        if (!ch) continue;
+        BssChannelMeters m{};
+        m.channelId = chId;
+        m.prePeakL = ch->prePeakL.load(std::memory_order_relaxed);
+        m.prePeakR = ch->prePeakR.load(std::memory_order_relaxed);
+        m.postPeakL = ch->postPeakL.load(std::memory_order_relaxed);
+        m.postPeakR = ch->postPeakR.load(std::memory_order_relaxed);
+        m.rms = ch->rms.load(std::memory_order_relaxed);
+        const auto dt = ch->dsp.getTelemetry();
+        m.gateGainDb = dt.gateGainDb;
+        m.compGainRedDb = dt.compGainRedDb;
+        m.compInputDb = dt.compInputDb;
+        m.deEsserGainRedDb = dt.deEsserGainRedDb;
+        m.limiterGainRedDb = dt.limiterGainRedDb;
+        m.gateOpen = dt.gateOpen ? 1 : 0;
+        m.isClipping = dt.isClipping ? 1 : 0;
+        m.activeAppCount = ch->activeAppCount;
+        out[n++] = m;
+    }
+    return n;
+}
+
+int32_t AudioEngine::getChannelSpectrum(int32_t channelId, float* outBinsDb, int32_t binCount) {
+    if (!outBinsDb || binCount <= 0) return 0;
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    auto it = channels_.find(channelId);
+    if (it == channels_.end() || !it->second) return 0;
+    return it->second->dsp.copySpectrumDb(outBinsDb, binCount);
+}
+
+int32_t AudioEngine::getMixMeters(BssMixMeters* out, int32_t maxCount) {
+    if (!out || maxCount <= 0) return 0;
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    int32_t n = 0;
+    for (const auto& [mixId, mix] : mixes_) {
+        if (n >= maxCount) break;
+        if (!mix) continue;
+        BssMixMeters m{};
+        m.mixId = mixId;
+        m.peakL = mix->peakL.load(std::memory_order_relaxed);
+        m.peakR = mix->peakR.load(std::memory_order_relaxed);
+        m.rms = mix->rms.load(std::memory_order_relaxed);
+        out[n++] = m;
+    }
+    return n;
+}
+
+bool AudioEngine::loadSoundPad(int32_t padId, const std::wstring& path, float volume, int32_t playMode,
+                               float trimStartSec, float trimEndSec, float fadeInSec, float fadeOutSec) {
+    return soundboard_.loadPad(padId, path, volume, playMode, trimStartSec, trimEndSec, fadeInSec, fadeOutSec);
+}
+
+int32_t AudioEngine::getSoundPadWaveform(int32_t padId, float* outPeaks, int32_t peakCount, float* outDurationSec) {
+    return soundboard_.getWaveform(padId, outPeaks, peakCount, outDurationSec);
+}
+
+void AudioEngine::unloadSoundPad(int32_t padId) {
+    soundboard_.unloadPad(padId);
+}
+
+bool AudioEngine::triggerSoundPad(int32_t padId) {
+    return soundboard_.triggerPad(padId);
+}
+
+void AudioEngine::stopSoundPad(int32_t padId) {
+    soundboard_.stopPad(padId);
+}
+
+void AudioEngine::stopAllSoundPads() {
+    soundboard_.stopAll();
+}
+
+int32_t AudioEngine::getSoundPadStates(BssSoundPadState* out, int32_t maxCount) {
+    return soundboard_.getStates(out, maxCount);
+}
+
+int32_t AudioEngine::scanVst3(const std::wstring& extraDirs, BssVstPluginInfo* out, int32_t maxPlugins) {
+    if (!out || maxPlugins <= 0) return 0;
+    auto list = scanVst3Plugins(extraDirs);
+    const int32_t n = std::min<int32_t>(static_cast<int32_t>(list.size()), maxPlugins);
+    for (int32_t i = 0; i < n; ++i) out[i] = list[i];
+    return n;
+}
+
+bool AudioEngine::addVst3ToChannel(int32_t channelId, int32_t slotIndex, const std::wstring& pluginPath, const std::string& classIdHex) {
+    if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS) return false;
+    auto inst = std::make_unique<Vst3PluginInstance>();
+    if (!inst->load(pluginPath, classIdHex, static_cast<double>(sampleRate_), bufferFrames_)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    auto it = channels_.find(channelId);
+    if (it == channels_.end() || !it->second) return false;
+    it->second->vstSlots[slotIndex] = std::move(inst);
+    return true;
+}
+
+bool AudioEngine::removeVst3FromChannel(int32_t channelId, int32_t slotIndex) {
+    if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS) return false;
+    std::unique_ptr<Vst3PluginInstance> old;
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = channels_.find(channelId);
+        if (it == channels_.end() || !it->second) return false;
+        old = std::move(it->second->vstSlots[slotIndex]);
+    }
+    if (old) old->unload();
+    return true;
+}
+
+bool AudioEngine::setVst3Bypass(int32_t channelId, int32_t slotIndex, bool bypassed) {
+    if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS) return false;
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    auto it = channels_.find(channelId);
+    if (it == channels_.end() || !it->second || !it->second->vstSlots[slotIndex]) return false;
+    it->second->vstSlots[slotIndex]->setBypass(bypassed);
+    return true;
+}
+
+bool AudioEngine::openVst3Editor(int32_t channelId, int32_t slotIndex, const std::wstring& title) {
+    if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS) return false;
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    auto it = channels_.find(channelId);
+    if (it == channels_.end() || !it->second || !it->second->vstSlots[slotIndex]) return false;
+    return it->second->vstSlots[slotIndex]->openEditor(title);
+}
+
+bool AudioEngine::closeVst3Editor(int32_t channelId, int32_t slotIndex) {
+    if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS) return false;
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    auto it = channels_.find(channelId);
+    if (it == channels_.end() || !it->second || !it->second->vstSlots[slotIndex]) return false;
+    it->second->vstSlots[slotIndex]->closeEditor();
+    return true;
+}
+
+} // namespace bss

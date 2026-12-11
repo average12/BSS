@@ -1,0 +1,712 @@
+#include "session_router.h"
+
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audiopolicy.h>
+#include <endpointvolume.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <propsys.h>
+#include <psapi.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <inspectable.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cwctype>
+#include <cstring>
+
+using Microsoft::WRL::ComPtr;
+
+namespace bss {
+
+namespace {
+
+// Windows 11 (21H2 / 22H2 / 23H2 / 24H2 / 26100+) internal WinRT AudioPolicyConfig interface
+// IID: ab3d4648-e242-459f-b02f-541c70306324
+struct __declspec(uuid("ab3d4648-e242-459f-b02f-541c70306324"))
+IAudioPolicyConfigFactoryWin11 : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE _slot6() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot7() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot8() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot9() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot10() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot11() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot12() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot13() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot14() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot15() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot16() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot17() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot18() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot19() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot20() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot21() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot22() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot23() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot24() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot25() = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPersistedDefaultAudioEndpoint(
+        DWORD processId, EDataFlow flow, ERole role, HSTRING deviceId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPersistedDefaultAudioEndpoint(
+        DWORD processId, EDataFlow flow, ERole role, HSTRING* deviceId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ClearAllPersistedApplicationDefaultEndpoints() = 0;
+};
+
+// Windows 10 (1803+) internal WinRT AudioPolicyConfig interface fallback
+// IID: 2a59116d-6c4f-45e0-a74f-707e3fef9258
+struct __declspec(uuid("2a59116d-6c4f-45e0-a74f-707e3fef9258"))
+IAudioPolicyConfigFactoryWin10 : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE _slot6() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot7() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot8() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot9() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot10() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot11() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot12() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot13() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot14() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot15() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot16() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot17() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot18() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot19() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot20() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot21() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot22() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot23() = 0;
+    virtual HRESULT STDMETHODCALLTYPE _slot24() = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPersistedDefaultAudioEndpoint(
+        DWORD processId, EDataFlow flow, ERole role, HSTRING deviceId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPersistedDefaultAudioEndpoint(
+        DWORD processId, EDataFlow flow, ERole role, HSTRING* deviceId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ClearAllPersistedApplicationDefaultEndpoints() = 0;
+};
+
+// Audio endpoint device interface prefix used by AudioPolicyConfig
+static const wchar_t* kDevInterfaceRenderPrefix = L"\\\\?\\SWD#MMDEVAPI#";
+static const wchar_t* kDevInterfaceRenderSuffix = L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+
+std::wstring toLowerW(const std::wstring& s) {
+    std::wstring out = s;
+    std::transform(out.begin(), out.end(), out.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    return out;
+}
+
+void copyWStr(wchar_t* dst, size_t maxLen, const std::wstring& src) {
+    if (!dst || maxLen == 0) return;
+    const size_t n = std::min(src.size(), maxLen - 1);
+    std::memcpy(dst, src.c_str(), n * sizeof(wchar_t));
+    dst[n] = L'\0';
+}
+
+bool isLikelyVirtualDevice(const std::wstring& name) {
+    const std::wstring low = toLowerW(name);
+    static const wchar_t* kHints[] = {
+        L"bss virtual", L"virtual", L"vb-audio", L"cable", L"voicemeeter", L"elgato",
+        L"sonic studio", L"steam streaming", L"loopbe", L"sonar", L"wave link",
+        L"blackhole", L"vac", L"nvidia virtual"
+    };
+    for (const wchar_t* h : kHints) {
+        if (low.find(h) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+// IPolicyConfig (Win7/10/11) for clean endpoint renaming & interface branding
+struct __declspec(uuid("f8679f50-850a-41cf-9c72-430f290290c8"))
+IPolicyConfigBss : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*, WAVEFORMATEX*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, BOOL, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, BOOL, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR, ERole) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+static const CLSID CLSID_PolicyConfigBss = { 0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 } };
+static const PROPERTYKEY kPkeyParentBusId = { { 0xb3f8fa53, 0x0004, 0x438e, { 0x90, 0x03, 0x51, 0xa4, 0x6e, 0x13, 0x9b, 0xfc } }, 2 };
+static const PROPERTYKEY kPkeyInterfaceBrand = { { 0xb3f8fa53, 0x0004, 0x438e, { 0x90, 0x03, 0x51, 0xa4, 0x6e, 0x13, 0x9b, 0xfc } }, 6 };
+
+bool resolveProcessInfo(uint32_t pid, std::wstring& outNameRaw, std::wstring& outExePath) {
+    if (pid == 0) {
+        outNameRaw = L"System";
+        outExePath.clear();
+        return true;
+    }
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+    wchar_t pathBuf[MAX_PATH * 2]{};
+    DWORD len = static_cast<DWORD>(std::size(pathBuf));
+    bool ok = QueryFullProcessImageNameW(hProc, 0, pathBuf, &len) != 0;
+    CloseHandle(hProc);
+    if (!ok || len == 0) return false;
+
+    outExePath.assign(pathBuf, len);
+    const size_t slash = outExePath.find_last_of(L"\\/");
+    outNameRaw = (slash != std::wstring::npos) ? outExePath.substr(slash + 1) : outExePath;
+    return true;
+}
+
+// SEH-guarded WinRT policy invocation
+HRESULT invokeSetPersistedWin11(IAudioPolicyConfigFactoryWin11* fac, DWORD pid, HSTRING hDev) {
+    __try {
+        HRESULT hr1 = fac->SetPersistedDefaultAudioEndpoint(pid, eRender, eConsole, hDev);
+        HRESULT hr2 = fac->SetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, hDev);
+        return SUCCEEDED(hr1) ? hr1 : hr2;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return E_UNEXPECTED;
+    }
+}
+
+HRESULT invokeSetPersistedWin10(IAudioPolicyConfigFactoryWin10* fac, DWORD pid, HSTRING hDev) {
+    __try {
+        HRESULT hr1 = fac->SetPersistedDefaultAudioEndpoint(pid, eRender, eConsole, hDev);
+        HRESULT hr2 = fac->SetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, hDev);
+        return SUCCEEDED(hr1) ? hr1 : hr2;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return E_UNEXPECTED;
+    }
+}
+
+HRESULT invokeGetPersistedWin11(IAudioPolicyConfigFactoryWin11* fac, DWORD pid, HSTRING* hDev) {
+    __try {
+        return fac->GetPersistedDefaultAudioEndpoint(pid, eRender, eConsole, hDev);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return E_UNEXPECTED;
+    }
+}
+
+class DeviceNotifyClient final : public IMMNotificationClient {
+public:
+    explicit DeviceNotifyClient(std::atomic<uint64_t>& seq) : seq_(seq) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1) + 1); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG c = static_cast<ULONG>(ref_.fetch_sub(1) - 1);
+        if (c == 0) delete this;
+        return c;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+            *ppv = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { seq_.fetch_add(1, std::memory_order_release); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { seq_.fetch_add(1, std::memory_order_release); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { seq_.fetch_add(1, std::memory_order_release); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override { seq_.fetch_add(1, std::memory_order_release); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+private:
+    std::atomic<uint64_t>& seq_;
+    std::atomic<LONG> ref_{1};
+};
+
+} // namespace
+
+SessionRouter::SessionRouter() = default;
+
+SessionRouter::~SessionRouter() {
+    stopDeviceWatcher();
+    restoreAllRoutedProcesses();
+}
+
+void SessionRouter::startDeviceWatcher() {
+    std::lock_guard<std::mutex> lk(watcherMutex_);
+    if (watcherEnum_) return;
+    IMMDeviceEnumerator* en = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en) {
+        auto* client = new DeviceNotifyClient(deviceChangeSeq_);
+        if (SUCCEEDED(en->RegisterEndpointNotificationCallback(client))) {
+            watcherEnum_ = en;
+            watcherClient_ = client;
+        } else {
+            client->Release();
+            en->Release();
+        }
+    }
+}
+
+void SessionRouter::stopDeviceWatcher() {
+    std::lock_guard<std::mutex> lk(watcherMutex_);
+    auto* en = static_cast<IMMDeviceEnumerator*>(watcherEnum_);
+    auto* client = static_cast<IMMNotificationClient*>(watcherClient_);
+    if (en && client) {
+        en->UnregisterEndpointNotificationCallback(client);
+    }
+    if (client) client->Release();
+    if (en) en->Release();
+    watcherEnum_ = nullptr;
+    watcherClient_ = nullptr;
+}
+
+void SessionRouter::clearVolumeCache() {
+    std::lock_guard<std::mutex> lk(volCacheMutex_);
+    volCache_.clear();
+}
+
+std::vector<BssAudioDeviceInfo> SessionRouter::enumerateDevices() {
+    std::vector<BssAudioDeviceInfo> result;
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(hrCom);
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
+        for (int flowIdx = 0; flowIdx <= 1; ++flowIdx) {
+            const EDataFlow flow = (flowIdx == 0) ? eRender : eCapture;
+
+            std::wstring defaultId;
+            ComPtr<IMMDevice> defDev;
+            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, eConsole, &defDev)) && defDev) {
+                LPWSTR idStr = nullptr;
+                if (SUCCEEDED(defDev->GetId(&idStr)) && idStr) {
+                    defaultId = idStr;
+                    CoTaskMemFree(idStr);
+                }
+            }
+
+            ComPtr<IMMDeviceCollection> col;
+            if (FAILED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &col)) || !col) continue;
+
+            UINT count = 0;
+            col->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                ComPtr<IMMDevice> dev;
+                if (FAILED(col->Item(i, &dev)) || !dev) continue;
+
+                LPWSTR idStr = nullptr;
+                if (FAILED(dev->GetId(&idStr)) || !idStr) continue;
+                std::wstring idW(idStr);
+                CoTaskMemFree(idStr);
+
+                std::wstring friendlyName = idW;
+                std::wstring parentBusId;
+                int32_t devSampleRate = 48000;
+                int32_t devChannels = 2;
+                ComPtr<IPropertyStore> props;
+                if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) && props) {
+                    PROPVARIANT pv;
+                    PropVariantInit(&pv);
+                    if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &pv))) {
+                        if (pv.vt == VT_LPWSTR && pv.pwszVal) {
+                            friendlyName = pv.pwszVal;
+                        }
+                        PropVariantClear(&pv);
+                    }
+                    PropVariantInit(&pv);
+                    if (SUCCEEDED(props->GetValue(kPkeyParentBusId, &pv))) {
+                        if (pv.vt == VT_LPWSTR && pv.pwszVal) {
+                            parentBusId = pv.pwszVal;
+                        }
+                        PropVariantClear(&pv);
+                    }
+                    // Read format directly from property store (avoids activating IAudioClient & loading heavy vendor APOs!)
+                    static const PROPERTYKEY kPkeyDeviceFormat = {
+                        { 0xf19f064d, 0x082c, 0x4e27, { 0xbc, 0x73, 0x68, 0x82, 0xa1, 0xbb, 0x8e, 0x4c } }, 0
+                    };
+                    PropVariantInit(&pv);
+                    if (SUCCEEDED(props->GetValue(kPkeyDeviceFormat, &pv))) {
+                        if (pv.vt == VT_BLOB && pv.blob.cbSize >= sizeof(WAVEFORMATEX) && pv.blob.pBlobData) {
+                            const auto* wf = reinterpret_cast<const WAVEFORMATEX*>(pv.blob.pBlobData);
+                            if (wf->nSamplesPerSec > 0) devSampleRate = static_cast<int32_t>(wf->nSamplesPerSec);
+                            if (wf->nChannels > 0) devChannels = static_cast<int32_t>(wf->nChannels);
+                        }
+                        PropVariantClear(&pv);
+                    }
+                }
+
+                BssAudioDeviceInfo info{};
+                copyWStr(info.id, BSS_MAX_ID_STR, idW);
+                copyWStr(info.name, BSS_MAX_STR, friendlyName);
+                copyWStr(info.parentId, BSS_MAX_ID_STR, parentBusId);
+                const std::wstring parentUp = [&]() {
+                    std::wstring u = parentBusId;
+                    for (auto& ch : u) ch = static_cast<wchar_t>(std::towupper(ch));
+                    return u;
+                }();
+                const bool isBssUsbMic = parentUp.find(L"VID_1209&PID_B5") != std::wstring::npos;
+
+                info.isCapture = (flow == eCapture) ? 1 : 0;
+                info.isDefault = (idW == defaultId) ? 1 : 0;
+                info.isVirtual = (isBssUsbMic || isLikelyVirtualDevice(friendlyName)) ? 1 : 0;
+                info.sampleRate = devSampleRate;
+                info.channels = devChannels;
+
+                result.push_back(info);
+            }
+        }
+    }
+
+    if (comInit) CoUninitialize();
+    return result;
+}
+
+std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstring& silentSinkId) {
+    std::vector<DiscoveredSession> result;
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(hrCom);
+
+    const DWORD selfPid = GetCurrentProcessId();
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
+        ComPtr<IMMDeviceCollection> col;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) && col) {
+            UINT devCount = 0;
+            col->GetCount(&devCount);
+            for (UINT d = 0; d < devCount; ++d) {
+                ComPtr<IMMDevice> dev;
+                if (FAILED(col->Item(d, &dev)) || !dev) continue;
+
+                LPWSTR idStr = nullptr;
+                if (FAILED(dev->GetId(&idStr)) || !idStr) continue;
+                std::wstring endpointId(idStr);
+                CoTaskMemFree(idStr);
+
+                // Skip virtual output cables unless it's our configured silent sink (saves ~50% COM session overhead!)
+                if (endpointId != silentSinkId) {
+                    ComPtr<IPropertyStore> ps;
+                    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps)) && ps) {
+                        PROPVARIANT pv;
+                        PropVariantInit(&pv);
+                        bool skipVirtual = false;
+                        if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &pv))) {
+                            if (pv.vt == VT_LPWSTR && pv.pwszVal) {
+                                std::wstring fn = toLowerW(pv.pwszVal);
+                                if (fn.find(L"bss virtual") != std::wstring::npos ||
+                                    fn.find(L"vb-audio") != std::wstring::npos ||
+                                    fn.find(L"virtual audio cable") != std::wstring::npos ||
+                                    fn.find(L"cable in 16ch") != std::wstring::npos) {
+                                    skipVirtual = true;
+                                }
+                            }
+                            PropVariantClear(&pv);
+                        }
+                        if (skipVirtual) continue;
+                    }
+                }
+
+                ComPtr<IAudioSessionManager2> mgr;
+                if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(mgr.GetAddressOf()))) || !mgr) {
+                    continue;
+                }
+
+                ComPtr<IAudioSessionEnumerator> sessEnum;
+                if (FAILED(mgr->GetSessionEnumerator(&sessEnum)) || !sessEnum) continue;
+
+                int sessCount = 0;
+                sessEnum->GetCount(&sessCount);
+                for (int s = 0; s < sessCount; ++s) {
+                    ComPtr<IAudioSessionControl> ctrl;
+                    if (FAILED(sessEnum->GetSession(s, &ctrl)) || !ctrl) continue;
+
+                    AudioSessionState state = AudioSessionStateExpired;
+                    ctrl->GetState(&state);
+                    if (state == AudioSessionStateExpired) continue;
+
+                    ComPtr<IAudioSessionControl2> ctrl2;
+                    if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+
+                    DWORD pid = 0;
+                    ctrl2->GetProcessId(&pid);
+                    if (pid == selfPid) continue; // Never list our own mixer process as an input app!
+
+                    if (ctrl2->IsSystemSoundsSession() == S_OK) {
+                        pid = 0;
+                    }
+
+                    DiscoveredSession ds{};
+                    ds.pid = pid;
+                    ds.endpointId = endpointId;
+                    ds.active = (state == AudioSessionStateActive);
+
+                    if (!resolveProcessInfo(pid, ds.processNameRaw, ds.exePath)) {
+                        if (pid == 0) {
+                            ds.processNameRaw = L"System Sounds";
+                        } else {
+                            continue;
+                        }
+                    }
+                    ds.processName = toLowerW(ds.processNameRaw);
+
+                    LPWSTR disp = nullptr;
+                    if (SUCCEEDED(ctrl->GetDisplayName(&disp)) && disp) {
+                        if (disp[0] != L'\0' && disp[0] != L'@') {
+                            ds.displayName = disp;
+                        }
+                        CoTaskMemFree(disp);
+                    }
+                    if (ds.displayName.empty()) {
+                        // Strip .exe suffix for cleaner display
+                        ds.displayName = ds.processNameRaw;
+                        const auto dot = ds.displayName.rfind(L'.');
+                        if (dot != std::wstring::npos && dot > 0) {
+                            ds.displayName = ds.displayName.substr(0, dot);
+                        }
+                    }
+
+                    ComPtr<ISimpleAudioVolume> vol;
+                    if (SUCCEEDED(ctrl.As(&vol)) && vol) {
+                        float v = 1.0f;
+                        BOOL m = FALSE;
+                        if (SUCCEEDED(vol->GetMasterVolume(&v))) ds.volume = v;
+                        if (SUCCEEDED(vol->GetMute(&m))) ds.muted = (m != FALSE);
+                    }
+
+                    ComPtr<IAudioMeterInformation> meter;
+                    if (SUCCEEDED(ctrl.As(&meter)) && meter) {
+                        float peak = 0.0f;
+                        if (SUCCEEDED(meter->GetPeakValue(&peak))) ds.peakLevel = peak;
+                    }
+
+                    result.push_back(std::move(ds));
+                }
+            }
+        }
+    }
+
+    if (comInit) CoUninitialize();
+    return result;
+}
+
+void SessionRouter::applySessionVolume(uint32_t pid, const std::wstring& endpointId, float volume, bool muted) {
+    volume = std::clamp(volume, 0.0f, 1.0f);
+
+    // Fast cache check: skip expensive COM IAudioSessionManager2 activation if already applied!
+    const uint64_t key = (static_cast<uint64_t>(pid) << 32) ^ static_cast<uint64_t>(std::hash<std::wstring>{}(endpointId));
+    {
+        std::lock_guard<std::mutex> lk(volCacheMutex_);
+        auto it = volCache_.find(key);
+        if (it != volCache_.end() && std::fabs(it->second.vol - volume) < 0.004f && it->second.muted == muted) {
+            return;
+        }
+        volCache_[key] = { volume, muted };
+    }
+
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(hrCom);
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
+        ComPtr<IMMDevice> dev;
+        HRESULT hr = endpointId.empty()
+            ? enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
+            : enumerator->GetDevice(endpointId.c_str(), &dev);
+
+        if (SUCCEEDED(hr) && dev) {
+            ComPtr<IAudioSessionManager2> mgr;
+            if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(mgr.GetAddressOf()))) && mgr) {
+                ComPtr<IAudioSessionEnumerator> sessEnum;
+                if (SUCCEEDED(mgr->GetSessionEnumerator(&sessEnum)) && sessEnum) {
+                    int count = 0;
+                    sessEnum->GetCount(&count);
+                    for (int i = 0; i < count; ++i) {
+                        ComPtr<IAudioSessionControl> ctrl;
+                        if (FAILED(sessEnum->GetSession(i, &ctrl)) || !ctrl) continue;
+                        ComPtr<IAudioSessionControl2> ctrl2;
+                        if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+
+                        DWORD spid = 0;
+                        ctrl2->GetProcessId(&spid);
+                        if (ctrl2->IsSystemSoundsSession() == S_OK) spid = 0;
+                        if (spid != pid) continue;
+
+                        ComPtr<ISimpleAudioVolume> sav;
+                        if (SUCCEEDED(ctrl.As(&sav)) && sav) {
+                            float curVol = -1.0f;
+                            BOOL curMute = FALSE;
+                            sav->GetMasterVolume(&curVol);
+                            sav->GetMute(&curMute);
+                            if (std::fabs(curVol - volume) > 0.005f) {
+                                sav->SetMasterVolume(volume, nullptr);
+                            }
+                            if ((curMute != FALSE) != muted) {
+                                sav->SetMute(muted ? TRUE : FALSE, nullptr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (comInit) CoUninitialize();
+}
+
+bool SessionRouter::setPersistedEndpointInternal(uint32_t pid, const std::wstring& endpointId) {
+    if (pid == 0) return false;
+    HRESULT hrRo = RoInitialize(RO_INIT_MULTITHREADED);
+    const bool roInit = SUCCEEDED(hrRo);
+    if (hrRo == RPC_E_CHANGED_MODE) {
+        hrRo = RoInitialize(RO_INIT_SINGLETHREADED);
+    }
+
+    HSTRING hClass = nullptr;
+    const wchar_t* className = L"Windows.Media.Internal.AudioPolicyConfig";
+    HRESULT hr = WindowsCreateString(className, static_cast<UINT32>(wcslen(className)), &hClass);
+    if (FAILED(hr)) {
+        if (roInit || SUCCEEDED(hrRo)) RoUninitialize();
+        return false;
+    }
+
+    HSTRING hDev = nullptr;
+    if (!endpointId.empty()) {
+        std::wstring fullDevId = std::wstring(kDevInterfaceRenderPrefix) + endpointId + kDevInterfaceRenderSuffix;
+        WindowsCreateString(fullDevId.c_str(), static_cast<UINT32>(fullDevId.size()), &hDev);
+    }
+
+    bool success = false;
+
+    ComPtr<IAudioPolicyConfigFactoryWin11> fac11;
+    if (SUCCEEDED(RoGetActivationFactory(hClass, __uuidof(IAudioPolicyConfigFactoryWin11), reinterpret_cast<void**>(fac11.GetAddressOf()))) && fac11) {
+        hr = invokeSetPersistedWin11(fac11.Get(), pid, hDev);
+        success = SUCCEEDED(hr);
+    } else {
+        ComPtr<IAudioPolicyConfigFactoryWin10> fac10;
+        if (SUCCEEDED(RoGetActivationFactory(hClass, __uuidof(IAudioPolicyConfigFactoryWin10), reinterpret_cast<void**>(fac10.GetAddressOf()))) && fac10) {
+            hr = invokeSetPersistedWin10(fac10.Get(), pid, hDev);
+            success = SUCCEEDED(hr);
+        }
+    }
+
+    if (hDev) WindowsDeleteString(hDev);
+    if (hClass) WindowsDeleteString(hClass);
+    if (roInit || SUCCEEDED(hrRo)) RoUninitialize();
+    return success;
+}
+
+bool SessionRouter::routeProcessToEndpoint(uint32_t pid, const std::wstring& endpointId) {
+    const bool ok = setPersistedEndpointInternal(pid, endpointId);
+    if (ok) {
+        std::lock_guard<std::mutex> lk(routedMutex_);
+        if (endpointId.empty()) {
+            routedPids_.erase(pid);
+        } else {
+            routedPids_.insert(pid);
+        }
+    }
+    return ok;
+}
+
+void SessionRouter::restoreAllRoutedProcesses() {
+    std::unordered_set<uint32_t> copy;
+    {
+        std::lock_guard<std::mutex> lk(routedMutex_);
+        copy.swap(routedPids_);
+    }
+    for (uint32_t pid : copy) {
+        setPersistedEndpointInternal(pid, L"");
+    }
+}
+
+bool SessionRouter::testPolicyConfigAvailable() {
+    HRESULT hrRo = RoInitialize(RO_INIT_MULTITHREADED);
+    if (hrRo == RPC_E_CHANGED_MODE) {
+        hrRo = RoInitialize(RO_INIT_SINGLETHREADED);
+    }
+    const bool roInit = SUCCEEDED(hrRo);
+
+    HSTRING hClass = nullptr;
+    const wchar_t* className = L"Windows.Media.Internal.AudioPolicyConfig";
+    HRESULT hr = WindowsCreateString(className, static_cast<UINT32>(wcslen(className)), &hClass);
+    bool available = false;
+
+    if (SUCCEEDED(hr)) {
+        ComPtr<IAudioPolicyConfigFactoryWin11> fac11;
+        if (SUCCEEDED(RoGetActivationFactory(hClass, __uuidof(IAudioPolicyConfigFactoryWin11), reinterpret_cast<void**>(fac11.GetAddressOf()))) && fac11) {
+            HSTRING outDev = nullptr;
+            HRESULT hrGet = invokeGetPersistedWin11(fac11.Get(), GetCurrentProcessId(), &outDev);
+            if (outDev) WindowsDeleteString(outDev);
+            available = SUCCEEDED(hrGet) || hrGet == HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        } else {
+            ComPtr<IAudioPolicyConfigFactoryWin10> fac10;
+            if (SUCCEEDED(RoGetActivationFactory(hClass, __uuidof(IAudioPolicyConfigFactoryWin10), reinterpret_cast<void**>(fac10.GetAddressOf()))) && fac10) {
+                available = true;
+            }
+        }
+        WindowsDeleteString(hClass);
+    }
+
+    if (roInit) RoUninitialize();
+    return available;
+}
+
+bool SessionRouter::renameAudioEndpoint(const std::wstring& deviceId, const std::wstring& newDesc, const std::wstring& newInterfaceName) {
+    if (deviceId.empty()) return false;
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(hrCom);
+
+    bool ok = false;
+    ComPtr<IPolicyConfigBss> pc;
+    if (SUCCEEDED(CoCreateInstance(CLSID_PolicyConfigBss, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pc))) && pc) {
+        if (!newDesc.empty()) {
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            pv.vt = VT_LPWSTR;
+            pv.pwszVal = const_cast<LPWSTR>(newDesc.c_str());
+            if (SUCCEEDED(pc->SetPropertyValue(deviceId.c_str(), FALSE, PKEY_Device_DeviceDesc, &pv))) {
+                ok = true;
+            }
+        }
+        if (!newInterfaceName.empty()) {
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            pv.vt = VT_LPWSTR;
+            pv.pwszVal = const_cast<LPWSTR>(newInterfaceName.c_str());
+            if (SUCCEEDED(pc->SetPropertyValue(deviceId.c_str(), FALSE, kPkeyInterfaceBrand, &pv))) {
+                ok = true;
+            }
+        }
+    }
+
+    if (comInit) CoUninitialize();
+    return ok;
+}
+
+std::wstring SessionRouter::getDefaultCaptureEndpointId() {
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(hrCom);
+    std::wstring res;
+
+    ComPtr<IMMDeviceEnumerator> en;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en) {
+        ComPtr<IMMDevice> defDev;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eCapture, eConsole, &defDev)) && defDev) {
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(defDev->GetId(&id)) && id) {
+                res = id;
+                CoTaskMemFree(id);
+            }
+        }
+    }
+    if (comInit) CoUninitialize();
+    return res;
+}
+
+bool SessionRouter::setDefaultCaptureEndpoint(const std::wstring& deviceId) {
+    if (deviceId.empty()) return false;
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(hrCom);
+    bool ok = false;
+
+    ComPtr<IPolicyConfigBss> pc;
+    if (SUCCEEDED(CoCreateInstance(CLSID_PolicyConfigBss, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pc))) && pc) {
+        HRESULT hr1 = pc->SetDefaultEndpoint(deviceId.c_str(), eConsole);
+        HRESULT hr2 = pc->SetDefaultEndpoint(deviceId.c_str(), eMultimedia);
+        HRESULT hr3 = pc->SetDefaultEndpoint(deviceId.c_str(), eCommunications);
+        ok = SUCCEEDED(hr1) || SUCCEEDED(hr2) || SUCCEEDED(hr3);
+    }
+    if (comInit) CoUninitialize();
+    return ok;
+}
+
+} // namespace bss

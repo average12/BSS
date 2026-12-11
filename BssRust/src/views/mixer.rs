@@ -1,0 +1,865 @@
+use crate::config::ChannelModel;
+use crate::controller::AudioController;
+use crate::icons::{draw_icon, Icon};
+use crate::theme::*;
+use crate::views::TextureCache;
+use egui::{pos2, vec2, Align, Color32, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui};
+
+#[derive(Default)]
+pub struct MixerViewState {
+    pub output_popover_open: bool,
+    pub mix_popover_open: bool,
+    pub show_hidden_devices_in_pop: bool,
+}
+
+pub enum MixerAction {
+    OpenChannelInspector(i32),
+    CreateChannel,
+    OpenFxRack(i32),
+    OpenMixEditor(i32),
+    CreateMix,
+    OpenSmartSwitch,
+    ToggleCompactWindow,
+}
+
+fn toolbar_icon_button(ui: &mut Ui, icon: Icon, active: bool, w: f32, h: f32, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = if active {
+            ACCENT_TEAL_DIM
+        } else if resp.hovered() {
+            BG_CARD_HOVER
+        } else {
+            BG_CARD
+        };
+        let border = if active {
+            ACCENT_TEAL
+        } else if resp.hovered() {
+            Color32::from_rgb(0x46, 0x46, 0x4A)
+        } else {
+            BORDER_SUBTLE
+        };
+        p.rect_filled(rect, CornerRadius::same(8), bg);
+        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, border), StrokeKind::Inside);
+        let col = if active { ACCENT_TEAL } else if resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
+        draw_icon(p, icon, rect.center(), (h * 0.54).clamp(16.0, 20.0), col);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+fn pill_dropdown_button(ui: &mut Ui, prefix: &str, value: &str, open: bool, min_w: f32, h: f32, font_sz: f32) -> egui::Response {
+    let font_p = egui::FontId::proportional(font_sz);
+    let galley_p = ui.painter().layout_no_wrap(prefix.to_string(), font_p.clone(), TEXT_SECONDARY);
+    let galley_v = ui.painter().layout_no_wrap(value.to_string(), font_p, TEXT_PRIMARY);
+    let content_w = 14.0 + galley_p.size().x + 6.0 + galley_v.size().x + 28.0;
+    let w = content_w.max(min_w);
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = if open {
+            BG_ELEVATED
+        } else if resp.hovered() {
+            BG_CARD_HOVER
+        } else {
+            BG_CARD
+        };
+        let border = if open {
+            ACCENT_TEAL
+        } else if resp.hovered() {
+            Color32::from_rgb(0x46, 0x46, 0x4A)
+        } else {
+            BORDER_SUBTLE
+        };
+        p.rect_filled(rect, CornerRadius::same(8), bg);
+        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, border), StrokeKind::Inside);
+
+        let cy = rect.center().y;
+        let x0 = rect.left() + 12.0;
+        p.galley(pos2(x0, cy - galley_p.size().y * 0.5), galley_p.clone(), TEXT_SECONDARY);
+        p.galley(pos2(x0 + galley_p.size().x + 6.0, cy - galley_v.size().y * 0.5), galley_v, TEXT_PRIMARY);
+        draw_icon(p, Icon::ChevronDown, pos2(rect.right() - 15.0, cy), 14.0, TEXT_SECONDARY);
+    }
+    resp
+}
+
+pub fn render_mixer_view(
+    ui: &mut Ui,
+    ctrl: &mut AudioController,
+    state: &mut MixerViewState,
+    tex_cache: &mut TextureCache,
+    compact_window_open: bool,
+) -> Option<MixerAction> {
+    let mut action: Option<MixerAction> = None;
+
+    let avail_w = ui.available_width();
+    let scale = (avail_w / 1380.0).clamp(1.0, 1.38);
+    let ctrl_h = (34.0 * scale).clamp(32.0, 40.0);
+    let ctrl_font = (13.0 * scale).clamp(12.5, 14.5);
+
+    // 1. Header Bar ("Mixer" | Listening to [Mix] | on [Device] | Pop-Out | Shrink)
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Mixer").size((25.0 * scale).clamp(24.0, 30.0)).strong().color(TEXT_PRIMARY));
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            // Shrink / Expand Mixes View icon button (matches Wave Link 3.5)
+            let shrunk = ctrl.config.settings.shrink_mixes_view;
+            let shrink_icon = if shrunk { Icon::Expand } else { Icon::Shrink };
+            let shrink_tip = if shrunk {
+                "Expand mixes view to fill screen"
+            } else {
+                "Shrink mixes view (compact columns)"
+            };
+            if toolbar_icon_button(ui, shrink_icon, shrunk, ctrl_h + 4.0, ctrl_h, shrink_tip).clicked() {
+                ctrl.config.settings.shrink_mixes_view = !shrunk;
+                ctrl.mark_dirty();
+            }
+
+            // Pop-Out Compact Mode icon button
+            let pop_tip = if compact_window_open {
+                "Close Compact Mini window"
+            } else {
+                "Pop-out Compact Mode window (Horizontal / Vertical)"
+            };
+            if toolbar_icon_button(ui, Icon::PopOut, compact_window_open, ctrl_h + 4.0, ctrl_h, pop_tip).clicked() {
+                action = Some(MixerAction::ToggleCompactWindow);
+            }
+
+            // Output Device Popover Trigger ("on  Headphones (WH-1000XM6)  v")
+            let mon_dev_name = ctrl.get_device_name(&ctrl.config.monitor_device_id);
+            let max_chars = if avail_w >= 1600.0 { 32 } else { 24 };
+            let short_dev = if mon_dev_name.chars().count() > max_chars {
+                format!("{}…", mon_dev_name.chars().take(max_chars - 1).collect::<String>())
+            } else {
+                mon_dev_name.clone()
+            };
+            let out_btn = pill_dropdown_button(ui, "on", &short_dev, state.output_popover_open, 175.0, ctrl_h, ctrl_font);
+            if out_btn.clicked() {
+                state.output_popover_open = !state.output_popover_open;
+                if state.output_popover_open {
+                    state.mix_popover_open = false;
+                }
+            }
+
+            // Render Output Popover anchored directly below out_btn
+            if state.output_popover_open {
+                let pop_w = 320.0;
+                let pop_pos = pos2((out_btn.rect.right() - pop_w).max(16.0), out_btn.rect.bottom() + 6.0);
+                let area_resp = egui::Area::new(egui::Id::new("bss_output_popover"))
+                    .fixed_pos(pop_pos)
+                    .order(egui::Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style())
+                            .fill(Color32::from_rgb(0x1E, 0x1E, 0x20))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(0x38, 0x38, 0x3C)))
+                            .corner_radius(CornerRadius::same(11))
+                            .inner_margin(14.0)
+                            .show(ui, |ui| {
+                                ui.set_width(pop_w - 28.0);
+                                ui.label(RichText::new("Volume").size(12.5).strong().color(TEXT_PRIMARY));
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if mute_button(ui, ctrl.config.monitor_muted, 28.0).clicked() {
+                                        ctrl.config.monitor_muted = !ctrl.config.monitor_muted;
+                                        ctrl.sync_monitor_to_engine();
+                                    }
+                                    let mut mv = ctrl.config.monitor_volume;
+                                    let mlvl = ctrl.smooth_mix_level(ctrl.config.monitor_mix_id);
+                                    if meter_slider(ui, &mut mv, 1.0, mlvl, ctrl.config.monitor_muted, pop_w - 72.0) {
+                                        ctrl.config.monitor_volume = mv;
+                                        ctrl.sync_monitor_to_engine();
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+
+                                // Smart Switch Row (Wave Link 3.5)
+                                ui.horizontal(|ui| {
+                                    let mut ss = ctrl.config.settings.smart_switch_enabled;
+                                    if toggle_switch(ui, &mut ss).changed() {
+                                        ctrl.config.settings.smart_switch_enabled = ss;
+                                        ctrl.mark_dirty();
+                                        if ss {
+                                            ctrl.apply_smart_switch_if_needed();
+                                        }
+                                    }
+                                    ui.label(RichText::new("Smart Switch").size(13.0).strong())
+                                        .on_hover_text("Automatically switches main output to the first connected device in your priority list");
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if toolbar_icon_button(ui, Icon::NavSettings, false, 28.0, 28.0, "Configure Smart Switch priority order").clicked() {
+                                            state.output_popover_open = false;
+                                            action = Some(MixerAction::OpenSmartSwitch);
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+
+                                // Output device list
+                                let hidden = ctrl.config.settings.hidden_output_device_ids.clone();
+                                let mut renders: Vec<_> = ctrl
+                                    .devices
+                                    .iter()
+                                    .filter(|d| !d.is_capture)
+                                    .filter(|d| {
+                                        state.show_hidden_devices_in_pop
+                                            || d.id.eq_ignore_ascii_case(&ctrl.config.monitor_device_id)
+                                            || !hidden.iter().any(|h| h.eq_ignore_ascii_case(&d.id))
+                                    })
+                                    .cloned()
+                                    .collect();
+                                renders.sort_by(|a, b| a.is_virtual.cmp(&b.is_virtual).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+
+                                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                    for d in renders {
+                                        let active = d.id.eq_ignore_ascii_case(&ctrl.config.monitor_device_id);
+                                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                                        if ui.is_rect_visible(rect) {
+                                            let p = ui.painter();
+                                            if active {
+                                                p.rect_filled(rect, CornerRadius::same(7), Color32::from_rgb(0x2A, 0x2A, 0x2E));
+                                                p.rect_filled(
+                                                    Rect::from_min_size(pos2(rect.left() + 3.0, rect.top() + 6.0), vec2(3.0, 18.0)),
+                                                    CornerRadius::same(2),
+                                                    ACCENT_TEAL,
+                                                );
+                                            } else if resp.hovered() {
+                                                p.rect_filled(rect, CornerRadius::same(7), Color32::from_rgb(0x25, 0x25, 0x28));
+                                            }
+                                            p.text(
+                                                pos2(rect.left() + 13.0, rect.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                &d.name,
+                                                egui::FontId::proportional(12.5),
+                                                if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                                            );
+                                        }
+                                        if resp.clicked() {
+                                            ctrl.select_monitor_device(d.id.clone());
+                                            state.output_popover_open = false;
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+                                ui.checkbox(&mut state.show_hidden_devices_in_pop, RichText::new("Show hidden devices").size(12.0).color(TEXT_MUTED));
+                            });
+                    });
+
+                // Close popover when clicking outside
+                if ui.input(|i| i.pointer.any_click()) {
+                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                        if !area_resp.response.rect.contains(pos) && !out_btn.rect.contains(pos) {
+                            state.output_popover_open = false;
+                        }
+                    }
+                }
+            }
+
+            // "Listening to  [Mix]" custom pill selector
+            let cur_mix_name = ctrl
+                .config
+                .mixes
+                .iter()
+                .find(|m| m.id == ctrl.config.monitor_mix_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "Personal Mix".to_string());
+            let mix_btn = pill_dropdown_button(ui, "Listening to", &cur_mix_name, state.mix_popover_open, 170.0, ctrl_h, ctrl_font);
+            if mix_btn.clicked() {
+                state.mix_popover_open = !state.mix_popover_open;
+                if state.mix_popover_open {
+                    state.output_popover_open = false;
+                }
+            }
+
+            if state.mix_popover_open {
+                let pop_w = mix_btn.rect.width().max(210.0);
+                let pop_pos = pos2(mix_btn.rect.left(), mix_btn.rect.bottom() + 6.0);
+                let area_resp = egui::Area::new(egui::Id::new("bss_listen_mix_popover"))
+                    .fixed_pos(pop_pos)
+                    .order(egui::Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style())
+                            .fill(Color32::from_rgb(0x1E, 0x1E, 0x20))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(0x38, 0x38, 0x3C)))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ui.set_width(pop_w - 16.0);
+                                let mixes: Vec<(i32, String, String)> = ctrl
+                                    .config
+                                    .mixes
+                                    .iter()
+                                    .map(|m| (m.id, m.name.clone(), m.icon_kind.clone()))
+                                    .collect();
+                                for (mid, mname, micon) in mixes {
+                                    let active = ctrl.config.monitor_mix_id == mid;
+                                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+                                    if ui.is_rect_visible(rect) {
+                                        let p = ui.painter();
+                                        if active {
+                                            p.rect_filled(rect, CornerRadius::same(7), Color32::from_rgb(0x2A, 0x2A, 0x2E));
+                                            p.rect_filled(
+                                                Rect::from_min_size(pos2(rect.left() + 3.0, rect.top() + 6.0), vec2(3.0, 20.0)),
+                                                CornerRadius::same(2),
+                                                ACCENT_TEAL,
+                                            );
+                                        } else if resp.hovered() {
+                                            p.rect_filled(rect, CornerRadius::same(7), Color32::from_rgb(0x25, 0x25, 0x28));
+                                        }
+                                        draw_category_icon(p, &micon, pos2(rect.left() + 20.0, rect.center().y), 16.0, if active { ACCENT_TEAL } else { TEXT_SECONDARY });
+                                        p.text(
+                                            pos2(rect.left() + 36.0, rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            &mname,
+                                            egui::FontId::proportional(13.0),
+                                            if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        ctrl.config.monitor_mix_id = mid;
+                                        ctrl.sync_monitor_to_engine();
+                                        state.mix_popover_open = false;
+                                    }
+                                }
+                            });
+                    });
+
+                if ui.input(|i| i.pointer.any_click()) {
+                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                        if !area_resp.response.rect.contains(pos) && !mix_btn.rect.contains(pos) {
+                            state.mix_popover_open = false;
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    ui.add_space((14.0 * scale).clamp(12.0, 20.0));
+
+    // 2. Fluid Full-Screen Matrix Grid (Channels x Mixes)
+    let shrunk = ctrl.config.settings.shrink_mixes_view;
+    let max_vol = if ctrl.config.settings.allow_volume_boost { 1.5 } else { 1.0 };
+    let mixes_snapshot = ctrl.config.mixes.clone();
+    let channels_snapshot = ctrl.config.channels.clone();
+    let mix_count = mixes_snapshot.len().max(1);
+    let ch_count = channels_snapshot.len().max(1);
+
+    let avail_w = ui.available_width();
+    let avail_h = ui.available_height();
+
+    let gap = if shrunk { 7.0 } else { (9.0 * scale).round() };
+    let add_col_w = if shrunk { 44.0 } else { (52.0 * scale).round().clamp(48.0, 68.0) };
+    let ch_col_w = if shrunk {
+        (avail_w * 0.19).clamp(256.0, 340.0)
+    } else {
+        (avail_w * 0.245).clamp(300.0, 480.0)
+    };
+
+    // Mix columns expand fluidly to fill 100% of available viewport width up to the "+" button!
+    let ideal_mix_w = (avail_w - ch_col_w - add_col_w - gap * (mix_count as f32 + 1.0) - 2.0) / mix_count as f32;
+    let mix_col_w = if shrunk {
+        ideal_mix_w.clamp(142.0, 220.0)
+    } else {
+        ideal_mix_w.clamp(172.0, 640.0)
+    };
+
+    // Vertical row sizing fills large screens cleanly without wasting vertical space
+    let header_h = if shrunk { 54.0 } else { (66.0 * scale).round().clamp(64.0, 86.0) };
+    let create_btn_h = if shrunk { 44.0 } else { (50.0 * scale).round().clamp(46.0, 64.0) };
+    let ideal_row_h = (avail_h - header_h - create_btn_h - gap * (ch_count as f32 + 2.0) - 8.0) / ch_count as f32;
+    let row_h = if shrunk {
+        ideal_row_h.clamp(50.0, 66.0)
+    } else {
+        ideal_row_h.clamp(62.0, 96.0)
+    };
+
+    // Proportional inner element sizes
+    let card_radius = if shrunk { 9 } else { 11 };
+    let btn_sz = (row_h * 0.42).clamp(27.0, 36.0);
+    let badge_sz = (row_h * 0.56).clamp(30.0, 46.0);
+    let mix_badge_sz = (header_h * 0.54).clamp(30.0, 44.0);
+    let title_font = if shrunk { 12.5 } else { (13.5 * scale).clamp(13.5, 16.0) };
+    let sub_font = if shrunk { 11.0 } else { (11.5 * scale).clamp(11.5, 13.0) };
+    let track_h = if shrunk { 8.0 } else { (9.0 * scale).clamp(8.5, 11.5) };
+    let thumb_r = if shrunk { 6.5 } else { (7.2 * scale).clamp(7.0, 8.8) };
+
+    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+        // --- Mix Headers Row ---
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            // Empty top-left corner spacer above Channel column
+            ui.allocate_space(vec2(ch_col_w, header_h));
+
+            for mix in &mixes_snapshot {
+                let mix_lvl = ctrl.smooth_mix_level(mix.id);
+                let is_mon = ctrl.config.monitor_mix_id == mix.id;
+                let (rect, resp) = ui.allocate_exact_size(vec2(mix_col_w, header_h), Sense::click());
+                if ui.is_rect_visible(rect) {
+                    let p = ui.painter();
+                    let bg = if mix.muted {
+                        BG_MUTED_CARD
+                    } else if resp.hovered() {
+                        BG_CARD_HOVER
+                    } else {
+                        BG_CARD
+                    };
+                    let border = if is_mon {
+                        ACCENT_TEAL.linear_multiply(0.8)
+                    } else if mix.muted {
+                        BORDER_MUTED
+                    } else {
+                        BORDER_SUBTLE
+                    };
+                    p.rect_filled(rect, CornerRadius::same(card_radius), bg);
+                    p.rect_stroke(rect, CornerRadius::same(card_radius), Stroke::new(1.1, border), StrokeKind::Inside);
+
+                    // Mix icon badge
+                    let pad_l = if shrunk { 10.0 } else { 14.0 };
+                    let brect = Rect::from_min_size(pos2(rect.left() + pad_l, rect.center().y - mix_badge_sz * 0.5), vec2(mix_badge_sz, mix_badge_sz));
+                    p.rect_filled(brect, CornerRadius::same(8), Color32::from_rgb(0x2D, 0x2D, 0x32));
+                    draw_category_icon(p, &mix.icon_kind, brect.center(), mix_badge_sz * 0.58, TEXT_PRIMARY);
+
+                    // Mix Name & Subtitle
+                    let tx = brect.right() + (10.0 * scale).clamp(9.0, 14.0);
+                    let dy = if shrunk { 7.0 } else { (9.0 * scale).clamp(8.5, 11.5) };
+                    p.text(
+                        pos2(tx, rect.center().y - dy),
+                        egui::Align2::LEFT_CENTER,
+                        &mix.name,
+                        egui::FontId::proportional(title_font),
+                        TEXT_PRIMARY,
+                    );
+                    let sub = if mix.use_usb_virtual_mic {
+                        "BSS Virtual Mic (USB)".to_string()
+                    } else if !mix.output_device_ids.is_empty() {
+                        let first = &mix.output_device_ids[0];
+                        if ctrl.virtual_pairs.iter().any(|vp| vp.render_id.eq_ignore_ascii_case(first)) {
+                            "BSS Virtual Mic".to_string()
+                        } else if mix.output_device_ids.len() == 1 {
+                            "1 output".to_string()
+                        } else {
+                            format!("{} outputs", mix.output_device_ids.len())
+                        }
+                    } else {
+                        "No output".to_string()
+                    };
+                    let sub_col = if mix.use_usb_virtual_mic { ACCENT_TEAL } else { TEXT_MUTED };
+                    p.text(
+                        pos2(tx, rect.center().y + dy),
+                        egui::Align2::LEFT_CENTER,
+                        sub,
+                        egui::FontId::proportional(sub_font),
+                        sub_col,
+                    );
+
+                    // Bottom horizontal live level bar on mix header (silky smoothed!)
+                    if mix_lvl > 0.004 && !mix.muted {
+                        let bar_w = (rect.width() - 20.0) * mix_lvl.clamp(0.0, 1.0);
+                        let lrect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.bottom() - 4.5), vec2(bar_w, 3.0));
+                        p.rect_filled(lrect, CornerRadius::same(2), ACCENT_TEAL);
+                    }
+                }
+                if resp.clicked() {
+                    action = Some(MixerAction::OpenMixEditor(mix.id));
+                }
+                resp.on_hover_text(format!("Click to configure '{}' outputs & virtual mic", mix.name));
+            }
+
+            // "+" Create Output Mix button (supports unlimited mixes via Direct BSS Virtual USB Mics!)
+            let (add_rect, add_resp) = ui.allocate_exact_size(vec2(add_col_w, header_h), Sense::click());
+            if ui.is_rect_visible(add_rect) {
+                let p = ui.painter();
+                let bg = if add_resp.hovered() { BG_CARD_HOVER } else { BG_CARD };
+                let brd = if add_resp.hovered() { ACCENT_TEAL.linear_multiply(0.7) } else { BORDER_SUBTLE };
+                p.rect_filled(add_rect, CornerRadius::same(card_radius), bg);
+                p.rect_stroke(add_rect, CornerRadius::same(card_radius), Stroke::new(1.0, brd), StrokeKind::Inside);
+                let col = if add_resp.hovered() { ACCENT_TEAL } else { TEXT_SECONDARY };
+                draw_icon(p, Icon::Plus, add_rect.center(), (20.0 * scale).clamp(18.0, 24.0), col);
+            }
+            if add_resp
+                .on_hover_text("Create new Output Mix (auto-provisions a BSS Virtual Mic — unlimited!)")
+                .clicked()
+            {
+                action = Some(MixerAction::CreateMix);
+            }
+        });
+
+        ui.add_space(gap);
+
+        // --- Channel Rows ---
+        for ch in &channels_snapshot {
+            let ch_lvl = ctrl.smooth_channel_level(ch.id);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+
+                // Channel Card (Column 0)
+                let (card_rect, _) = ui.allocate_exact_size(vec2(ch_col_w, row_h), Sense::hover());
+                let bg = if ch.muted { BG_MUTED_CARD } else { BG_CARD };
+                let brd = if ch.muted { BORDER_MUTED } else { BORDER_SUBTLE };
+                ui.painter().rect_filled(card_rect, CornerRadius::same(card_radius), bg);
+                ui.painter().rect_stroke(card_rect, CornerRadius::same(card_radius), Stroke::new(1.0, brd), StrokeKind::Inside);
+
+                // Inner layout of Channel Card
+                let pad_x = if shrunk { 9.0 } else { (12.0 * scale).clamp(10.0, 16.0) };
+                let inner = card_rect.shrink2(vec2(pad_x, 6.0));
+                let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+                let item_sp = if shrunk { 6.0 } else { (8.0 * scale).clamp(7.0, 11.0) };
+                child_ui.spacing_mut().item_spacing.x = item_sp;
+
+                // Badge + Name clickable hit area -> opens 2-Column Channel Inspector
+                let name_w = if shrunk {
+                    (ch_col_w * 0.27).clamp(70.0, 96.0)
+                } else {
+                    (ch_col_w * 0.28).clamp(84.0, 134.0)
+                };
+                let id_w = badge_sz + 10.0 + name_w;
+                let (id_rect, id_resp) = child_ui.allocate_exact_size(vec2(id_w, row_h - 12.0), Sense::click());
+                if child_ui.is_rect_visible(id_rect) {
+                    let brect = Rect::from_min_size(pos2(id_rect.left(), id_rect.center().y - badge_sz * 0.5), vec2(badge_sz, badge_sz));
+                    let tex = tex_cache.get_image(child_ui.ctx(), &ch.custom_image_path);
+                    let col = parse_hex_color(&ch.accent_hex, Color32::from_rgb(0x2B, 0x5B, 0x84));
+                    draw_badge(child_ui.painter(), brect, col, &ch.icon_kind, tex, if shrunk { 7 } else { 9 });
+
+                    let name_col = if id_resp.hovered() { Color32::WHITE } else { TEXT_PRIMARY };
+                    let max_ch_chars = ((name_w / (title_font * 0.56)) as usize).max(8);
+                    let short_name = if ch.name.chars().count() > max_ch_chars {
+                        format!("{}…", ch.name.chars().take(max_ch_chars - 1).collect::<String>())
+                    } else {
+                        ch.name.clone()
+                    };
+                    child_ui.painter().text(
+                        pos2(brect.right() + 10.0, id_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        short_name,
+                        egui::FontId::proportional(title_font),
+                        name_col,
+                    );
+                }
+                if id_resp.clicked() {
+                    action = Some(MixerAction::OpenChannelInspector(ch.id));
+                }
+                id_resp.on_hover_text(format!("Click to inspect '{}' apps & source", ch.name));
+
+                // Channel Mute Button
+                if mute_button(&mut child_ui, ch.muted, btn_sz).clicked() {
+                    ctrl.update_channel_volume(ch.id, ch.master_volume, !ch.muted);
+                }
+
+                // Channel Master Volume MeterSlider
+                let mut vol = ch.master_volume;
+                let slider_w = (inner.width() - id_w - btn_sz * 2.0 - item_sp * 3.0).max(58.0);
+                if meter_slider_sized(&mut child_ui, &mut vol, max_vol, ch_lvl, ch.muted, slider_w, track_h, thumb_r) {
+                    ctrl.update_channel_volume(ch.id, vol, ch.muted);
+                }
+
+                // Green FX Waveform Button -> opens Audio Effects Rack!
+                let fx_btn = fx_waveform_button(&mut child_ui, ch.has_any_fx(), btn_sz)
+                    .on_hover_text("Audio Effects Rack (5-Band EQ, Dynamics & VST3)");
+                if fx_btn.clicked() {
+                    action = Some(MixerAction::OpenFxRack(ch.id));
+                }
+
+                // Matrix Cells for each Mix
+                for mix in &mixes_snapshot {
+                    let cell_opt = ctrl.config.find_cell(ch.id, mix.id).cloned();
+                    let routed = cell_opt.as_ref().map(|c| c.routed).unwrap_or(false);
+                    let c_vol = cell_opt.as_ref().map(|c| c.volume).unwrap_or(0.80);
+                    let c_muted = cell_opt.as_ref().map(|c| c.muted).unwrap_or(false);
+
+                    let (cell_rect, cell_resp) = ui.allocate_exact_size(vec2(mix_col_w, row_h), Sense::click());
+                    if !routed {
+                        let bg = if cell_resp.hovered() { Color32::from_rgb(0x22, 0x26, 0x25) } else { Color32::from_rgb(0x1B, 0x1B, 0x1C) };
+                        let brd = if cell_resp.hovered() { ACCENT_TEAL.linear_multiply(0.55) } else { Color32::from_rgb(0x26, 0x26, 0x28) };
+                        ui.painter().rect_filled(cell_rect, CornerRadius::same(card_radius), bg);
+                        ui.painter().rect_stroke(cell_rect, CornerRadius::same(card_radius), Stroke::new(1.0, brd), StrokeKind::Inside);
+                        if cell_resp.hovered() {
+                            ui.painter().text(
+                                cell_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "+ Route here",
+                                egui::FontId::proportional(sub_font + 0.5),
+                                ACCENT_TEAL,
+                            );
+                        }
+                        if cell_resp.clicked() {
+                            ctrl.set_matrix_cell(ch.id, mix.id, true, c_vol, false);
+                        }
+                    } else {
+                        let eff_muted = c_muted || ch.muted || mix.muted;
+                        let bg = if c_muted { BG_MUTED_CARD } else { BG_CARD };
+                        let brd = if c_muted { BORDER_MUTED } else { BORDER_SUBTLE };
+                        ui.painter().rect_filled(cell_rect, CornerRadius::same(card_radius), bg);
+                        ui.painter().rect_stroke(cell_rect, CornerRadius::same(card_radius), Stroke::new(1.0, brd), StrokeKind::Inside);
+
+                        let cell_pad = if shrunk { 10.0 } else { (14.0 * scale).clamp(12.0, 20.0) };
+                        let ci = cell_rect.shrink2(vec2(cell_pad, 6.0));
+                        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(ci).layout(Layout::left_to_right(Align::Center)));
+                        let cell_sp = if shrunk { 8.0 } else { (10.0 * scale).clamp(8.0, 14.0) };
+                        cui.spacing_mut().item_spacing.x = cell_sp;
+
+                        if mute_button(&mut cui, c_muted, btn_sz).clicked() {
+                            ctrl.set_matrix_cell(ch.id, mix.id, true, c_vol, !c_muted);
+                        }
+                        let mut nv = c_vol;
+                        let sw = (ci.width() - btn_sz - cell_sp).max(54.0);
+                        let cell_lvl = if eff_muted { 0.0 } else { (ch_lvl * c_vol.clamp(0.0, 1.0)).clamp(0.0, 1.0) };
+                        if meter_slider_sized(&mut cui, &mut nv, max_vol, cell_lvl, eff_muted, sw, track_h, thumb_r) {
+                            ctrl.set_matrix_cell(ch.id, mix.id, true, nv, c_muted);
+                        }
+
+                        // Right-click on routed cell to unroute cleanly
+                        cell_resp.context_menu(|ui| {
+                            if ui.button(if c_muted { "Unmute Cell" } else { "Mute Cell" }).clicked() {
+                                ctrl.set_matrix_cell(ch.id, mix.id, true, c_vol, !c_muted);
+                                ui.close_menu();
+                            }
+                            if ui.button("Reset Volume (80%)").clicked() {
+                                ctrl.set_matrix_cell(ch.id, mix.id, true, 0.80, c_muted);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(RichText::new("Unroute from Mix").color(ACCENT_RED)).clicked() {
+                                ctrl.set_matrix_cell(ch.id, mix.id, false, c_vol, c_muted);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+
+        // "+ Create channel" button below channel column
+        let (cr_rect, cr_resp) = ui.allocate_exact_size(vec2(ch_col_w, create_btn_h), Sense::click());
+        if ui.is_rect_visible(cr_rect) {
+            let p = ui.painter();
+            let bg = if cr_resp.hovered() { BG_CARD_HOVER } else { BG_CARD };
+            let brd = if cr_resp.hovered() { ACCENT_TEAL.linear_multiply(0.65) } else { BORDER_SUBTLE };
+            p.rect_filled(cr_rect, CornerRadius::same(card_radius), bg);
+            p.rect_stroke(cr_rect, CornerRadius::same(card_radius), Stroke::new(1.0, brd), StrokeKind::Inside);
+
+            let col = if cr_resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
+            let gal = p.layout_no_wrap("Create channel".into(), egui::FontId::proportional(title_font), col);
+            let icon_sz = 16.0;
+            let total_w = icon_sz + 8.0 + gal.size().x;
+            let start_x = cr_rect.center().x - total_w * 0.5;
+            draw_icon(p, Icon::Plus, pos2(start_x + icon_sz * 0.5, cr_rect.center().y), icon_sz, col);
+            p.galley(pos2(start_x + icon_sz + 8.0, cr_rect.center().y - gal.size().y * 0.5), gal, col);
+        }
+        if cr_resp.clicked() {
+            action = Some(MixerAction::CreateChannel);
+        }
+    });
+
+    action
+}
+
+/// Renders the Pop-Out Compact Mode secondary OS window (clean Wave Link 3.5 Mini Console!)
+pub fn render_compact_window(
+    ui: &mut Ui,
+    ctrl: &mut AudioController,
+    tex_cache: &mut TextureCache,
+    close_requested: &mut bool,
+) {
+    let horiz = ctrl.config.settings.compact_window_horizontal;
+    let max_vol = if ctrl.config.settings.allow_volume_boost { 1.5 } else { 1.0 };
+
+    // Sleek Header Bar (brand + active monitor mix + Horizontal/Vertical toggle + Close)
+    let hdr_h = 34.0;
+    let (hdr_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), hdr_h), Sense::hover());
+    let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(hdr_rect).layout(Layout::left_to_right(Align::Center)));
+    hui.spacing_mut().item_spacing.x = 8.0;
+
+    let (logo_r, _) = hui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+    draw_icon(hui.painter(), Icon::BrandWave, logo_r.center(), 17.0, ACCENT_TEAL);
+    hui.label(RichText::new("Mini Mixer").size(13.5).strong().color(TEXT_PRIMARY));
+
+    // Active monitor mix pill (click to cycle mixes quickly!)
+    let mon_name = ctrl
+        .config
+        .mixes
+        .iter()
+        .find(|m| m.id == ctrl.config.monitor_mix_id)
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| "Personal Mix".into());
+    if hui
+        .add(
+            egui::Button::new(RichText::new(mon_name).size(11.5).color(ACCENT_TEAL))
+                .fill(ACCENT_TEAL_DIM)
+                .stroke(Stroke::new(1.0_f32, ACCENT_TEAL.linear_multiply(0.5)))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(vec2(0.0, 24.0)),
+        )
+        .on_hover_text("Click to cycle monitored mix")
+        .clicked()
+    {
+        ctrl.cycle_monitor_mix();
+    }
+
+    hui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Close").size(11.5).color(TEXT_SECONDARY))
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(vec2(52.0, 24.0)),
+            )
+            .clicked()
+        {
+            *close_requested = true;
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new(if horiz { "Vertical" } else { "Horizontal" }).size(11.5).color(TEXT_PRIMARY))
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(vec2(72.0, 24.0)),
+            )
+            .on_hover_text("Switch between Horizontal bar & Vertical sidebar layout")
+            .clicked()
+        {
+            ctrl.config.settings.compact_window_horizontal = !horiz;
+            ctrl.mark_dirty();
+        }
+    });
+
+    ui.add_space(4.0);
+    let sep_y = ui.cursor().top();
+    ui.painter().line_segment(
+        [pos2(hdr_rect.left(), sep_y), pos2(hdr_rect.right(), sep_y)],
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+    );
+    ui.add_space(8.0);
+
+    let channels: Vec<ChannelModel> = ctrl.config.channels.clone();
+    let n_ch = channels.len().max(1);
+
+    if horiz {
+        // Perfectly aligned equal-height, equal-width channel tiles (zero vertical stagger!)
+        let gap = 8.0;
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height();
+        let card_w = ((avail_w - gap * (n_ch as f32 - 1.0) - 2.0) / n_ch as f32).clamp(124.0, 190.0);
+        let card_h = (avail_h - 6.0).clamp(80.0, 102.0);
+
+        ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+            ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for ch in &channels {
+                    let lvl = ctrl.smooth_channel_level(ch.id);
+                    let (card_rect, _) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
+                    let bg = if ch.muted { BG_MUTED_CARD } else { BG_CARD };
+                    let brd = if ch.muted { BORDER_MUTED } else { BORDER_SUBTLE };
+                    ui.painter().rect_filled(card_rect, CornerRadius::same(10), bg);
+                    ui.painter().rect_stroke(card_rect, CornerRadius::same(10), Stroke::new(1.0_f32, brd), StrokeKind::Inside);
+
+                    // Top row inside card: Icon badge + Name + subtle FX dot
+                    let pad = 9.0;
+                    let badge_sz = 26.0;
+                    let top_y = card_rect.top() + pad + badge_sz * 0.5;
+                    let brect = Rect::from_min_size(pos2(card_rect.left() + pad, card_rect.top() + pad), vec2(badge_sz, badge_sz));
+                    let tex = tex_cache.get_image(ui.ctx(), &ch.custom_image_path);
+                    draw_badge(ui.painter(), brect, parse_hex_color(&ch.accent_hex, ACCENT_TEAL), &ch.icon_kind, tex, 7);
+
+                    let name_avail = card_w - pad * 2.0 - badge_sz - 8.0 - if ch.has_any_fx() { 10.0 } else { 0.0 };
+                    let max_chars = ((name_avail / 7.2) as usize).max(5);
+                    let short_name = if ch.name.chars().count() > max_chars {
+                        format!("{}…", ch.name.chars().take(max_chars - 1).collect::<String>())
+                    } else {
+                        ch.name.clone()
+                    };
+                    ui.painter().text(
+                        pos2(brect.right() + 7.0, top_y),
+                        egui::Align2::LEFT_CENTER,
+                        short_name,
+                        egui::FontId::proportional(12.5),
+                        TEXT_PRIMARY,
+                    );
+                    if ch.has_any_fx() {
+                        ui.painter().circle_filled(pos2(card_rect.right() - pad - 3.0, top_y), 3.5, ACCENT_GREEN_FX);
+                    }
+
+                    // Bottom row inside card: Mute button + smooth MeterSlider
+                    let bot_rect = Rect::from_min_max(
+                        pos2(card_rect.left() + pad - 1.0, card_rect.bottom() - pad - 28.0),
+                        pos2(card_rect.right() - pad + 1.0, card_rect.bottom() - pad),
+                    );
+                    let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(bot_rect).layout(Layout::left_to_right(Align::Center)));
+                    bui.spacing_mut().item_spacing.x = 6.0;
+                    if mute_button(&mut bui, ch.muted, 26.0).clicked() {
+                        ctrl.update_channel_volume(ch.id, ch.master_volume, !ch.muted);
+                    }
+                    let mut v = ch.master_volume;
+                    let sw = (bot_rect.width() - 32.0).max(52.0);
+                    if meter_slider_sized(&mut bui, &mut v, max_vol, lvl, ch.muted, sw, 8.0, 6.4) {
+                        ctrl.update_channel_volume(ch.id, v, ch.muted);
+                    }
+                }
+            });
+        });
+    } else {
+        // Sleek floating vertical sidebar strip — full-width uniform cards
+        let gap = 6.0;
+        let row_h = 52.0;
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let row_w = (ui.available_width() - 2.0).max(220.0);
+            for ch in &channels {
+                let lvl = ctrl.smooth_channel_level(ch.id);
+                let (card_rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+                let bg = if ch.muted { BG_MUTED_CARD } else { BG_CARD };
+                let brd = if ch.muted { BORDER_MUTED } else { BORDER_SUBTLE };
+                ui.painter().rect_filled(card_rect, CornerRadius::same(9), bg);
+                ui.painter().rect_stroke(card_rect, CornerRadius::same(9), Stroke::new(1.0_f32, brd), StrokeKind::Inside);
+
+                let inner = card_rect.shrink2(vec2(10.0, 6.0));
+                let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+                rui.spacing_mut().item_spacing.x = 8.0;
+
+                let badge_sz = 30.0;
+                let (brect, _) = rui.allocate_exact_size(vec2(badge_sz, badge_sz), Sense::hover());
+                let tex = tex_cache.get_image(rui.ctx(), &ch.custom_image_path);
+                draw_badge(rui.painter(), brect, parse_hex_color(&ch.accent_hex, ACCENT_TEAL), &ch.icon_kind, tex, 7);
+
+                let name_w = (row_w * 0.28).clamp(72.0, 108.0);
+                let (nrect, _) = rui.allocate_exact_size(vec2(name_w, 24.0), Sense::hover());
+                let max_chars = ((name_w / 7.4) as usize).max(6);
+                let short_name = if ch.name.chars().count() > max_chars {
+                    format!("{}…", ch.name.chars().take(max_chars - 1).collect::<String>())
+                } else {
+                    ch.name.clone()
+                };
+                rui.painter().text(
+                    pos2(nrect.left(), nrect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    short_name,
+                    egui::FontId::proportional(13.0),
+                    TEXT_PRIMARY,
+                );
+
+                if mute_button(&mut rui, ch.muted, 28.0).clicked() {
+                    ctrl.update_channel_volume(ch.id, ch.master_volume, !ch.muted);
+                }
+                let mut v = ch.master_volume;
+                let sw = (inner.width() - badge_sz - name_w - 28.0 - 24.0).max(64.0);
+                if meter_slider_sized(&mut rui, &mut v, max_vol, lvl, ch.muted, sw, 8.5, 6.8) {
+                    ctrl.update_channel_volume(ch.id, v, ch.muted);
+                }
+
+                ui.add_space(gap);
+            }
+        });
+    }
+}

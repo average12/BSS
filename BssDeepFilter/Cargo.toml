@@ -1,0 +1,31 @@
+[package]
+name = "bss_deepfilter"
+version = "2.0.3"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Lean AVX2+FMA DeepFilterNet 3 inference library for Bettter Sound System (based on Rikorose/DeepFilterNet)"
+
+[lib]
+name = "bss_deepfilter"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+rustfft = "^6.1.0"
+realfft = "^3.1.0"
+itertools = "0.12"
+num-complex = "^0.4"
+log = "0.4"
+anyhow = "1.0"
+ndarray = "^0.16"
+rust-ini = "^0.21"
+tract-core = "^0.21.4"
+tract-onnx = "^0.21.4"
+tract-pulse = "^0.21.4"
+tract-hir = "^0.21.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+panic = "abort"

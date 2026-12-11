@@ -1,0 +1,1046 @@
+use crate::config::*;
+use crate::ffi::{self, *};
+use crate::win32::{self, HotkeySpec, InstalledApp};
+use std::collections::{HashMap, HashSet};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct VirtualMicPair {
+    pub render_id: String,
+    pub render_name: String,
+    pub capture_id: String,
+    pub capture_name: String,
+    pub driver_tag: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScannedVst {
+    pub name: String,
+    pub vendor: String,
+    pub path: String,
+    pub cid: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum HotkeyAction {
+    ChannelMute(i32),
+    MixMute(i32),
+    SoundPad(i32),
+    StopAllSounds,
+    CycleMonitorMix,
+}
+
+pub struct BgInitResult {
+    pub devices: Vec<AudioDeviceInfo>,
+    pub sessions: Vec<AudioSessionInfo>,
+    pub policy_ok: bool,
+    pub usb_driver_ok: bool,
+}
+
+pub struct AudioController {
+    pub config: MixerConfig,
+    pub devices: Vec<AudioDeviceInfo>,
+    pub virtual_pairs: Vec<VirtualMicPair>,
+    pub sessions: Vec<AudioSessionInfo>,
+    pub installed_apps: Vec<InstalledApp>,
+    pub channel_meters: HashMap<i32, BssChannelMeters>,
+    pub mix_meters: HashMap<i32, BssMixMeters>,
+    pub channel_smooth_levels: HashMap<i32, f32>,
+    pub mix_smooth_levels: HashMap<i32, f32>,
+    pub pad_states: HashMap<i32, BssSoundPadState>,
+    pub telemetry: BssEngineTelemetry,
+    pub policy_config_supported: bool,
+    pub usb_mic_driver_available: bool,
+    pub process_memory_mb: f64,
+    pub process_cpu_percent: f32,
+    cpu_monitor: win32::ProcessCpuMonitor,
+    pub engine_ready: bool,
+
+    // FX Clipboard
+    pub copied_dsp: Option<DspConfigModel>,
+    pub copied_vst_slots: Option<Vec<VstSlotModel>>,
+
+    // VST3 scan cache + async receiver
+    pub scanned_vsts: Option<Vec<ScannedVst>>,
+    vst_rx: Option<Receiver<Vec<ScannedVst>>>,
+
+    // Hotkey map
+    pub hotkey_actions: HashMap<i32, HotkeyAction>,
+    pub hotkeys_dirty: bool,
+
+    // Background init & app scanner receivers
+    init_rx: Option<Receiver<BgInitResult>>,
+    apps_rx: Option<Receiver<Vec<InstalledApp>>>,
+
+    last_device_seq: u64,
+    last_session_poll: Instant,
+    last_ram_poll: Instant,
+    last_meter_tick: Instant,
+    save_pending: bool,
+    last_dirty_at: Instant,
+    pub any_meter_active: bool,
+}
+
+/// Starts the C++20 audio engine and pushes live monitor/channel/mix routing IMMEDIATELY
+/// on a background thread BEFORE the OpenGL window is even created (eliminates audible startup delay!).
+pub fn spawn_audio_bootstrap(initial_cfg: Option<MixerConfig>) -> (MixerConfig, Receiver<BgInitResult>) {
+    let cfg = initial_cfg.unwrap_or_else(|| create_default_config(&[]));
+    let sample_rate = cfg.settings.sample_rate;
+    let buffer_frames = cfg.settings.buffer_frames;
+    let cfg_clone = cfg.clone();
+
+    let (init_tx, init_rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("bss-bg-init".into())
+        .spawn(move || {
+            // PHASE 1: LIVE AUDIO FIRST (~5ms FFI calls -> sound starts pumping BEFORE UI appears!)
+            unsafe { bss_engine_init(sample_rate, buffer_frames) };
+
+            // On fresh installs (empty monitor or mic device_id), snapshot real physical devices BEFORE
+            // attaching USB virtual mics so Windows PnP can never trick auto-binding into picking a virtual mic!
+            let needs_fresh_devs = cfg_clone.monitor_device_id.is_empty()
+                || cfg_clone.channels.iter().any(|c| c.source_type == 1 && c.device_id.is_empty());
+            let mut boot_cfg = cfg_clone;
+            if needs_fresh_devs {
+                let pre_devs = ffi::enum_devices();
+                if boot_cfg.monitor_device_id.is_empty() {
+                    if let Some(d) = pre_devs
+                        .iter()
+                        .find(|d| !d.is_capture && d.is_default && !d.is_virtual)
+                        .or_else(|| pre_devs.iter().find(|d| !d.is_capture && !d.is_virtual))
+                    {
+                        boot_cfg.monitor_device_id = d.id.clone();
+                        if let Some(pm) = boot_cfg.mixes.iter_mut().find(|m| m.id == boot_cfg.monitor_mix_id) {
+                            if pm.output_device_ids.is_empty() {
+                                pm.output_device_ids.push(d.id.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(mic) = pre_devs
+                    .iter()
+                    .find(|d| d.is_capture && d.is_default && !d.is_virtual && !is_bss_virtual_device(d))
+                    .or_else(|| pre_devs.iter().find(|d| d.is_capture && !d.is_virtual && !is_bss_virtual_device(d)))
+                {
+                    for ch in &mut boot_cfg.channels {
+                        if ch.source_type == 1 && ch.device_id.is_empty() {
+                            ch.device_id = mic.id.clone();
+                        }
+                    }
+                }
+            }
+
+            sync_audio_routing_fast(&boot_cfg);
+
+            // PHASE 2: Secondary initialization (USB mics, VST3 plugins, soundboard decode, UI device lists)
+            let usb_driver_ok = unsafe { bss_usb_mic_driver_available() != 0 };
+            sync_secondary_assets(&boot_cfg, usb_driver_ok);
+
+            let devices = ffi::enum_devices();
+            let policy_ok = unsafe { bss_test_policy_config() != 0 };
+            let sessions = ffi::enum_sessions();
+
+            // Self-heal Windows Startup Run + StartupApproved registry entry when enabled
+            if boot_cfg.settings.launch_on_startup {
+                win32::set_launch_on_startup(true, boot_cfg.settings.start_minimized);
+            }
+
+            let _ = init_tx.send(BgInitResult {
+                devices,
+                sessions,
+                policy_ok,
+                usb_driver_ok,
+            });
+        })
+        .ok();
+
+    (cfg, init_rx)
+}
+
+impl AudioController {
+    pub fn new(cfg: MixerConfig, init_rx: Receiver<BgInitResult>) -> Self {
+        // Installed apps list is scanned lazily on first Channel Inspector open (zero startup CPU/RAM!)
+        let now = Instant::now();
+        let mut ctrl = Self {
+            config: cfg,
+            devices: Vec::new(),
+            virtual_pairs: Vec::new(),
+            sessions: Vec::new(),
+            installed_apps: Vec::new(),
+            channel_meters: HashMap::new(),
+            mix_meters: HashMap::new(),
+            channel_smooth_levels: HashMap::new(),
+            mix_smooth_levels: HashMap::new(),
+            pad_states: HashMap::new(),
+            telemetry: BssEngineTelemetry::default(),
+            policy_config_supported: false,
+            usb_mic_driver_available: false,
+            process_memory_mb: win32::get_process_memory_mb(),
+            process_cpu_percent: 0.0,
+            cpu_monitor: win32::ProcessCpuMonitor::new(),
+            engine_ready: false,
+            copied_dsp: None,
+            copied_vst_slots: None,
+            scanned_vsts: None,
+            vst_rx: None,
+            hotkey_actions: HashMap::new(),
+            hotkeys_dirty: true,
+            init_rx: Some(init_rx),
+            apps_rx: None,
+            last_device_seq: 0,
+            last_session_poll: now,
+            last_ram_poll: now,
+            last_meter_tick: now,
+            save_pending: false,
+            last_dirty_at: now,
+            any_meter_active: false,
+        };
+        ctrl.rebuild_hotkey_map();
+        ctrl
+    }
+
+    pub fn tick(&mut self, ui_visible: bool, need_sessions: bool) {
+        // 1. Check background engine init completion
+        if let Some(rx) = &self.init_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.devices = res.devices;
+                self.virtual_pairs = detect_virtual_mic_pairs(&self.devices);
+                self.sessions = res.sessions;
+                self.policy_config_supported = res.policy_ok;
+                self.usb_mic_driver_available = res.usb_driver_ok;
+                self.last_device_seq = unsafe { bss_get_device_change_seq() };
+                self.engine_ready = true;
+                self.init_rx = None;
+
+                // Ensure monitor device, Personal Mix output, & default mic are valid on fresh PCs!
+                let mut populated_fresh = false;
+                if self.config.monitor_device_id.is_empty() {
+                    if let Some(def_out_id) = self
+                        .devices
+                        .iter()
+                        .find(|d| !d.is_capture && d.is_default && !d.is_virtual)
+                        .or_else(|| self.devices.iter().find(|d| !d.is_capture && !d.is_virtual))
+                        .map(|d| d.id.clone())
+                    {
+                        self.config.monitor_device_id = def_out_id.clone();
+                        self.sync_monitor_to_engine();
+                        if let Some(pm) = self.config.mixes.iter_mut().find(|m| m.id == self.config.monitor_mix_id) {
+                            if pm.output_device_ids.is_empty() {
+                                pm.output_device_ids.push(def_out_id);
+                            }
+                        }
+                        self.sync_mix_to_engine(self.config.monitor_mix_id);
+                        populated_fresh = true;
+                    }
+                }
+                if let Some(def_mic) = self
+                    .devices
+                    .iter()
+                    .find(|d| d.is_capture && d.is_default && !d.is_virtual && !is_bss_virtual_device(d))
+                    .or_else(|| self.devices.iter().find(|d| d.is_capture && !d.is_virtual && !is_bss_virtual_device(d)))
+                    .map(|d| d.id.clone())
+                {
+                    let mut mic_ids_to_sync = Vec::new();
+                    for ch in &mut self.config.channels {
+                        if ch.source_type == 1 {
+                            let bound_to_bss_virt = !ch.device_id.is_empty()
+                                && self.devices.iter().any(|d| d.id.eq_ignore_ascii_case(&ch.device_id) && is_bss_virtual_device(d));
+                            if ch.device_id.is_empty() || bound_to_bss_virt {
+                                ch.device_id = def_mic.clone();
+                                mic_ids_to_sync.push(ch.id);
+                            }
+                        }
+                    }
+                    for cid in mic_ids_to_sync {
+                        self.sync_channel_to_engine(cid);
+                        populated_fresh = true;
+                    }
+                }
+                if populated_fresh {
+                    self.mark_dirty();
+                }
+
+                self.rebrand_all_virtual_cables();
+                self.apply_smart_switch_if_needed();
+            }
+        }
+
+        // 2. Check background installed apps scan
+        if let Some(rx) = &self.apps_rx {
+            if let Ok(apps) = rx.try_recv() {
+                self.installed_apps = apps;
+                self.apps_rx = None;
+            }
+        }
+
+        // 3. Check async VST3 scan completion
+        if let Some(rx) = &self.vst_rx {
+            if let Ok(vsts) = rx.try_recv() {
+                self.scanned_vsts = Some(vsts);
+                self.vst_rx = None;
+            }
+        }
+
+        if !self.engine_ready {
+            return;
+        }
+
+        // 4. Event-driven device hot-plug check (ZERO 1 Hz COM device polling!)
+        let seq = unsafe { bss_get_device_change_seq() };
+        if seq != self.last_device_seq {
+            self.last_device_seq = seq;
+            self.refresh_devices_now();
+            self.apply_smart_switch_if_needed();
+        }
+
+        // 5. Periodic session/RAM telemetry (throttled aggressively when only Mixer is open!)
+        let now = Instant::now();
+        let session_interval = if need_sessions {
+            Duration::from_millis(1800)
+        } else {
+            Duration::from_secs(6)
+        };
+        if ui_visible && now.duration_since(self.last_session_poll) >= session_interval {
+            self.last_session_poll = now;
+            if need_sessions {
+                self.sessions = ffi::enum_sessions();
+            }
+            let mut tel = BssEngineTelemetry::default();
+            if unsafe { bss_engine_get_telemetry(&mut tel) != 0 } {
+                self.telemetry = tel;
+            }
+        }
+        if ui_visible && now.duration_since(self.last_ram_poll) >= Duration::from_secs(2) {
+            self.last_ram_poll = now;
+            self.process_memory_mb = win32::get_process_memory_mb();
+            self.process_cpu_percent = self.cpu_monitor.sample();
+            let mut tel = BssEngineTelemetry::default();
+            if unsafe { bss_engine_get_telemetry(&mut tel) != 0 } {
+                self.telemetry = tel;
+            }
+        }
+
+        // 6. Real-time meters with silky frame-rate-independent perceptual dB ballistics!
+        if ui_visible {
+            let dt = now.duration_since(self.last_meter_tick).as_secs_f32().clamp(0.001, 0.10);
+            self.last_meter_tick = now;
+            // Smooth 28ms rise / 170ms butter-smooth fall in perceptual dB space (0.0..=1.0)
+            let rise_alpha = 1.0 - (-dt / 0.028).exp();
+            let fall_alpha = 1.0 - (-dt / 0.170).exp();
+            let lin_to_norm = |lin: f32| -> f32 {
+                if lin <= 0.0018 {
+                    0.0
+                } else {
+                    ((20.0 * lin.min(1.2).log10() + 54.0) / 54.0).clamp(0.0, 1.0)
+                }
+            };
+
+            let mut ch_buf = [BssChannelMeters::default(); 32];
+            let cn = unsafe { bss_get_channel_meters(ch_buf.as_mut_ptr(), 32) }.max(0) as usize;
+            let mut active = false;
+            self.channel_meters.clear();
+            for m in &ch_buf[..cn] {
+                let raw_peak = m.post_peak_l.max(m.post_peak_r);
+                // Blend peak + RMS for rich, steady pro-mixer response without spiky flicker
+                let blended = (raw_peak * 0.68 + m.rms * 0.55).min(1.2);
+                let target = lin_to_norm(blended);
+                let prev = *self.channel_smooth_levels.get(&m.channel_id).unwrap_or(&0.0);
+                let next = if target > prev {
+                    prev + (target - prev) * rise_alpha
+                } else {
+                    prev + (target - prev) * fall_alpha
+                };
+                let final_lvl = if next < 0.004 && target == 0.0 { 0.0 } else { next };
+                self.channel_smooth_levels.insert(m.channel_id, final_lvl);
+                if final_lvl > 0.004 || raw_peak > 0.007 || m.pre_peak_l > 0.007 {
+                    active = true;
+                }
+                self.channel_meters.insert(m.channel_id, *m);
+            }
+
+            let mut mx_buf = [BssMixMeters::default(); 16];
+            let mn = unsafe { bss_get_mix_meters(mx_buf.as_mut_ptr(), 16) }.max(0) as usize;
+            self.mix_meters.clear();
+            for m in &mx_buf[..mn] {
+                let raw_peak = m.peak_l.max(m.peak_r);
+                let blended = (raw_peak * 0.68 + m.rms * 0.55).min(1.2);
+                let target = lin_to_norm(blended);
+                let prev = *self.mix_smooth_levels.get(&m.mix_id).unwrap_or(&0.0);
+                let next = if target > prev {
+                    prev + (target - prev) * rise_alpha
+                } else {
+                    prev + (target - prev) * fall_alpha
+                };
+                let final_lvl = if next < 0.004 && target == 0.0 { 0.0 } else { next };
+                self.mix_smooth_levels.insert(m.mix_id, final_lvl);
+                if final_lvl > 0.004 || raw_peak > 0.007 {
+                    active = true;
+                }
+                self.mix_meters.insert(m.mix_id, *m);
+            }
+
+            let mut pad_buf = [BssSoundPadState::default(); 64];
+            let pn = unsafe { bss_soundboard_get_states(pad_buf.as_mut_ptr(), 64) }.max(0) as usize;
+            self.pad_states.clear();
+            for p in &pad_buf[..pn] {
+                if p.is_playing != 0 {
+                    active = true;
+                }
+                self.pad_states.insert(p.pad_id, *p);
+            }
+            self.any_meter_active = active;
+        } else {
+            self.any_meter_active = false;
+        }
+
+        // 7. Debounced auto-save (600ms after last edit)
+        if self.save_pending && now.duration_since(self.last_dirty_at) >= Duration::from_millis(600) {
+            self.save_pending = false;
+            save_config(&self.config);
+        }
+    }
+
+    /// Returns the silky smoothed perceptual meter level (0.0..=1.0) for a channel.
+    pub fn smooth_channel_level(&self, ch_id: i32) -> f32 {
+        *self.channel_smooth_levels.get(&ch_id).unwrap_or(&0.0)
+    }
+
+    /// Returns the silky smoothed perceptual meter level (0.0..=1.0) for a mix.
+    pub fn smooth_mix_level(&self, mix_id: i32) -> f32 {
+        *self.mix_smooth_levels.get(&mix_id).unwrap_or(&0.0)
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.save_pending = true;
+        self.last_dirty_at = Instant::now();
+    }
+
+    pub fn save_now(&mut self) {
+        self.save_pending = false;
+        save_config(&self.config);
+    }
+
+    pub fn ensure_installed_apps_scanned(&mut self) {
+        if !self.installed_apps.is_empty() || self.apps_rx.is_some() {
+            return;
+        }
+        let (apps_tx, apps_rx) = mpsc::channel();
+        self.apps_rx = Some(apps_rx);
+        std::thread::Builder::new()
+            .name("bss-apps-scan".into())
+            .spawn(move || {
+                let apps = win32::scan_installed_apps();
+                let _ = apps_tx.send(apps);
+            })
+            .ok();
+    }
+
+    pub fn refresh_devices_now(&mut self) {
+        self.devices = ffi::enum_devices();
+        self.virtual_pairs = detect_virtual_mic_pairs(&self.devices);
+        self.sessions = ffi::enum_sessions();
+    }
+
+    pub fn rebrand_all_virtual_cables(&self) {
+        if !self.config.settings.auto_rename_virtual_mics {
+            return;
+        }
+        // Re-brand legacy virtual cable pairs bound to mixes so Discord always shows "BSS Virtual Audio"
+        for mix in &self.config.mixes {
+            if mix.use_usb_virtual_mic {
+                let wn = to_wide_null(&mix.name);
+                unsafe { bss_usb_mic_rename_for_mix(mix.id, wn.as_ptr()) };
+            }
+            for out_id in &mix.output_device_ids {
+                if let Some(pair) = self.virtual_pairs.iter().find(|p| p.render_id.eq_ignore_ascii_case(out_id)) {
+                    let render_desc = format!("{} Input", mix.name);
+                    ffi::rename_audio_endpoint(&pair.capture_id, &mix.name, "BSS Virtual Audio");
+                    ffi::rename_audio_endpoint(&pair.render_id, &render_desc, "BSS Virtual Audio");
+                }
+            }
+        }
+    }
+
+    pub fn get_device_name(&self, id: &str) -> String {
+        if id.is_empty() {
+            return "None".to_string();
+        }
+        self.devices
+            .iter()
+            .find(|d| d.id.eq_ignore_ascii_case(id))
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "Disconnected Device".to_string())
+    }
+
+    pub fn find_exe_path_for_process(&self, proc_name: &str) -> Option<String> {
+        if let Some(s) = self.sessions.iter().find(|s| s.process_name.eq_ignore_ascii_case(proc_name) && !s.exe_path.is_empty()) {
+            return Some(s.exe_path.clone());
+        }
+        self.installed_apps
+            .iter()
+            .find(|a| a.process_name.eq_ignore_ascii_case(proc_name) && !a.exe_path.is_empty())
+            .map(|a| a.exe_path.clone())
+    }
+
+    pub fn sync_channel_to_engine(&mut self, ch_id: i32) {
+        if let Some(ch) = self.config.channels.iter().find(|c| c.id == ch_id) {
+            let dev = to_wide_null(&ch.device_id);
+            let procs = to_wide_null(&ch.process_names.join(";"));
+            unsafe {
+                bss_channel_upsert(ch.id, ch.source_type, dev.as_ptr(), procs.as_ptr(), ch.master_volume, ch.muted as i32);
+                let dsp = ch.dsp.to_native();
+                bss_channel_set_dsp(ch.id, &dsp);
+            }
+        }
+        self.mark_dirty();
+    }
+
+    pub fn update_channel_volume(&mut self, ch_id: i32, vol: f32, muted: bool) {
+        if let Some(ch) = self.config.channels.iter_mut().find(|c| c.id == ch_id) {
+            ch.master_volume = vol;
+            ch.muted = muted;
+            unsafe { bss_channel_set_volume(ch_id, vol, muted as i32) };
+            self.mark_dirty();
+        }
+    }
+
+    pub fn sync_channel_dsp(&mut self, ch_id: i32) {
+        if let Some(ch) = self.config.channels.iter().find(|c| c.id == ch_id) {
+            let dsp = ch.dsp.to_native();
+            unsafe { bss_channel_set_dsp(ch.id, &dsp) };
+        }
+        self.mark_dirty();
+    }
+
+    pub fn add_channel(&mut self, mut ch: ChannelModel) -> i32 {
+        let id = self.config.next_channel_id;
+        self.config.next_channel_id += 1;
+        ch.id = id;
+        self.config.channels.push(ch);
+
+        // Route into Personal Mix by default
+        let mix_ids: Vec<i32> = self.config.mixes.iter().map(|m| m.id).collect();
+        for mid in mix_ids {
+            let routed = mid == 1;
+            self.config.cells.push(MatrixCellModel {
+                channel_id: id,
+                mix_id: mid,
+                routed,
+                volume: 0.80,
+                muted: false,
+            });
+            unsafe { bss_matrix_set_cell(id, mid, routed as i32, 0.80, 0) };
+        }
+        self.sync_channel_to_engine(id);
+        self.rebuild_hotkey_map();
+        id
+    }
+
+    pub fn remove_channel(&mut self, ch_id: i32) {
+        self.config.channels.retain(|c| c.id != ch_id);
+        self.config.cells.retain(|c| c.channel_id != ch_id);
+        unsafe { bss_channel_remove(ch_id) };
+        self.rebuild_hotkey_map();
+        self.mark_dirty();
+    }
+
+    pub fn assign_process_to_channel(&mut self, proc_name: &str, ch_id: i32) {
+        for ch in &mut self.config.channels {
+            ch.process_names.retain(|p| !p.eq_ignore_ascii_case(proc_name));
+        }
+        if let Some(ch) = self.config.channels.iter_mut().find(|c| c.id == ch_id) {
+            ch.process_names.push(proc_name.to_string());
+        }
+        let ids: Vec<i32> = self.config.channels.iter().map(|c| c.id).collect();
+        for id in ids {
+            self.sync_channel_to_engine(id);
+        }
+    }
+
+    pub fn sync_mix_to_engine(&mut self, mix_id: i32) {
+        if let Some(mix) = self.config.mixes.iter().find(|m| m.id == mix_id).cloned() {
+            let outs = to_wide_null(&mix.output_device_ids.join(";"));
+            unsafe {
+                bss_mix_upsert(mix.id, mix.master_volume, mix.muted as i32, outs.as_ptr());
+                if mix.use_usb_virtual_mic && self.usb_mic_driver_available {
+                    let wn = to_wide_null(&mix.name);
+                    bss_usb_mic_enable_for_mix(mix.id, wn.as_ptr());
+                } else {
+                    bss_usb_mic_disable_for_mix(mix.id);
+                }
+            }
+            if self.config.settings.auto_rename_virtual_mics {
+                for out_id in &mix.output_device_ids {
+                    if let Some(pair) = self.virtual_pairs.iter().find(|p| p.render_id.eq_ignore_ascii_case(out_id)) {
+                        let rdesc = format!("{} Input", mix.name);
+                        ffi::rename_audio_endpoint(&pair.capture_id, &mix.name, "BSS Virtual Audio");
+                        ffi::rename_audio_endpoint(&pair.render_id, &rdesc, "BSS Virtual Audio");
+                    }
+                }
+            }
+        }
+        self.mark_dirty();
+    }
+
+    /// Creates a new Output Mix. Automatically provisions a dedicated Virtual Output:
+    /// - Reuses an unused legacy kernel virtual cable if one is available, OR
+    /// - Automatically creates a brand-new Direct BSS Virtual USB Microphone (scales past 3 to 16+ outputs!).
+    pub fn add_mix(&mut self, name: String, icon_kind: String) -> i32 {
+        let id = self.config.next_mix_id;
+        self.config.next_mix_id += 1;
+
+        let used_renders: HashSet<String> = self
+            .config
+            .mixes
+            .iter()
+            .flat_map(|m| m.output_device_ids.iter().map(|s| s.to_ascii_lowercase()))
+            .collect();
+
+        let free_cable = self
+            .virtual_pairs
+            .iter()
+            .find(|p| !used_renders.contains(&p.render_id.to_ascii_lowercase()))
+            .map(|p| p.render_id.clone());
+
+        let (output_device_ids, use_usb_virtual_mic) = if let Some(rid) = free_cable {
+            (vec![rid], false)
+        } else {
+            // Beyond 3 legacy cables -> automatically spin up a brand-new Direct BSS Virtual USB Mic!
+            (vec![], self.usb_mic_driver_available)
+        };
+
+        self.config.mixes.push(MixModel {
+            id,
+            name,
+            icon_kind,
+            master_volume: 1.0,
+            muted: false,
+            output_device_ids,
+            mute_hotkey: String::new(),
+            use_usb_virtual_mic,
+        });
+
+        let ch_ids: Vec<i32> = self.config.channels.iter().map(|c| c.id).collect();
+        for cid in ch_ids {
+            self.config.cells.push(MatrixCellModel {
+                channel_id: cid,
+                mix_id: id,
+                routed: false,
+                volume: 0.80,
+                muted: false,
+            });
+            unsafe { bss_matrix_set_cell(cid, id, 0, 0.80, 0) };
+        }
+        self.sync_mix_to_engine(id);
+        self.rebuild_hotkey_map();
+        id
+    }
+
+    pub fn remove_mix(&mut self, mix_id: i32) {
+        if self.config.mixes.len() <= 1 {
+            return;
+        }
+        self.config.mixes.retain(|m| m.id != mix_id);
+        self.config.cells.retain(|c| c.mix_id != mix_id);
+        unsafe { bss_mix_remove(mix_id) };
+        if self.config.monitor_mix_id == mix_id {
+            self.config.monitor_mix_id = self.config.mixes.first().map(|m| m.id).unwrap_or(1);
+            self.sync_monitor_to_engine();
+        }
+        self.rebuild_hotkey_map();
+        self.mark_dirty();
+    }
+
+    pub fn set_matrix_cell(&mut self, ch_id: i32, mix_id: i32, routed: bool, vol: f32, muted: bool) {
+        let cell = self.config.get_or_create_cell_mut(ch_id, mix_id, routed);
+        cell.routed = routed;
+        cell.volume = vol;
+        cell.muted = muted;
+        unsafe { bss_matrix_set_cell(ch_id, mix_id, routed as i32, vol, muted as i32) };
+        self.mark_dirty();
+    }
+
+    pub fn sync_monitor_to_engine(&mut self) {
+        let dev = to_wide_null(&self.config.monitor_device_id);
+        unsafe {
+            bss_set_monitor_routing(
+                self.config.monitor_mix_id,
+                dev.as_ptr(),
+                self.config.monitor_volume,
+                self.config.monitor_muted as i32,
+            );
+        }
+        self.mark_dirty();
+    }
+
+    pub fn select_monitor_device(&mut self, dev_id: String) {
+        let prev = self.config.monitor_device_id.clone();
+        self.config.monitor_device_id = dev_id.clone();
+        if let Some(personal) = self.config.mixes.iter_mut().find(|m| m.id == 1 || m.name.to_ascii_lowercase().contains("personal")) {
+            if personal.output_device_ids.len() <= 1
+                && (personal.output_device_ids.is_empty() || personal.output_device_ids[0].eq_ignore_ascii_case(&prev))
+            {
+                let pid = personal.id;
+                personal.output_device_ids = vec![dev_id];
+                self.sync_mix_to_engine(pid);
+            }
+        }
+        self.sync_monitor_to_engine();
+    }
+
+    pub fn apply_smart_switch_if_needed(&mut self) {
+        if !self.config.settings.smart_switch_enabled || self.config.settings.smart_switch_priority_ids.is_empty() {
+            return;
+        }
+        for pref_id in self.config.settings.smart_switch_priority_ids.clone() {
+            if self.devices.iter().any(|d| !d.is_capture && d.id.eq_ignore_ascii_case(&pref_id)) {
+                if !self.config.monitor_device_id.eq_ignore_ascii_case(&pref_id) {
+                    self.select_monitor_device(pref_id);
+                }
+                break;
+            }
+        }
+    }
+
+    pub fn toggle_mic_mute(&mut self) {
+        if let Some(mic) = self.config.channels.iter().find(|c| c.source_type == 1) {
+            let id = mic.id;
+            let vol = mic.master_volume;
+            let muted = !mic.muted;
+            self.update_channel_volume(id, vol, muted);
+        }
+    }
+
+    pub fn cycle_monitor_mix(&mut self) {
+        if self.config.mixes.is_empty() { return; }
+        let idx = self.config.mixes.iter().position(|m| m.id == self.config.monitor_mix_id).unwrap_or(0);
+        let next = (idx + 1) % self.config.mixes.len();
+        self.config.monitor_mix_id = self.config.mixes[next].id;
+        self.sync_monitor_to_engine();
+    }
+
+    pub fn copy_fx_from(&mut self, ch_id: i32) {
+        if let Some(ch) = self.config.channels.iter().find(|c| c.id == ch_id) {
+            self.copied_dsp = Some(ch.dsp.clone());
+            self.copied_vst_slots = Some(ch.vst_slots.clone());
+        }
+    }
+
+    pub fn paste_fx_to(&mut self, ch_id: i32) -> bool {
+        let Some(dsp) = self.copied_dsp.clone() else { return false; };
+        let vsts = self.copied_vst_slots.clone().unwrap_or_default();
+        if let Some(ch) = self.config.channels.iter_mut().find(|c| c.id == ch_id) {
+            ch.dsp = dsp;
+            for s in 0..4 {
+                unsafe { bss_vst3_remove_from_channel(ch_id, s) };
+            }
+            ch.vst_slots.clear();
+            for slot in vsts {
+                if ffi::vst3_add(ch_id, slot.slot_index, &slot.path, &slot.class_id_hex) {
+                    unsafe { bss_vst3_set_bypass(ch_id, slot.slot_index, slot.bypassed as i32) };
+                    ch.vst_slots.push(slot);
+                }
+            }
+        }
+        self.sync_channel_dsp(ch_id);
+        true
+    }
+
+    pub fn start_vst3_scan(&mut self, force: bool) {
+        if !force && self.scanned_vsts.is_some() {
+            return;
+        }
+        if self.vst_rx.is_some() {
+            return;
+        }
+        let extra = self.config.settings.extra_vst3_dirs.clone();
+        let (tx, rx) = mpsc::channel();
+        self.vst_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("bss-vst-scan".into())
+            .spawn(move || {
+                let mut found = Vec::new();
+                if let Ok(exe) = std::env::current_exe() {
+                    let scanner = exe.parent().unwrap().join("BssVstScanner.exe");
+                    if scanner.exists() {
+                        let mut cmd = Command::new(&scanner);
+                        if !extra.trim().is_empty() {
+                            cmd.arg(&extra);
+                        }
+                        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                        if let Ok(out) = cmd.output() {
+                            let s = String::from_utf8_lossy(&out.stdout);
+                            for line in s.lines() {
+                                let cols: Vec<&str> = line.split('\t').collect();
+                                if cols.len() >= 4 && !cols[0].trim().is_empty() {
+                                    found.push(ScannedVst {
+                                        name: cols[0].to_string(),
+                                        vendor: cols[1].to_string(),
+                                        path: cols[2].to_string(),
+                                        cid: cols[3].to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(found);
+            })
+            .ok();
+    }
+
+    pub fn load_sound_pad_to_engine(&self, pad: &SoundPadModel) {
+        if pad.file_path.is_empty() {
+            unsafe { bss_soundboard_unload_pad(pad.id) };
+            return;
+        }
+        let wp = to_wide_null(&pad.file_path);
+        unsafe {
+            bss_soundboard_load_pad_ex(
+                pad.id,
+                wp.as_ptr(),
+                pad.volume,
+                pad.play_mode,
+                pad.trim_start_sec,
+                pad.trim_end_sec,
+                pad.fade_in_sec,
+                pad.fade_out_sec,
+            );
+        }
+    }
+
+    pub fn reload_engine_settings(&mut self) {
+        let sr = self.config.settings.sample_rate;
+        let bf = self.config.settings.buffer_frames;
+        unsafe {
+            bss_engine_shutdown();
+            bss_engine_init(sr, bf);
+        }
+        sync_config_to_engine(&self.config, &self.devices, self.usb_mic_driver_available);
+        self.mark_dirty();
+    }
+
+    pub fn rebuild_hotkey_map(&mut self) {
+        self.hotkey_actions.clear();
+        let mut id = 1i32;
+        for ch in &self.config.channels {
+            if !ch.mute_hotkey.trim().is_empty() {
+                self.hotkey_actions.insert(id, HotkeyAction::ChannelMute(ch.id));
+                id += 1;
+            }
+        }
+        for m in &self.config.mixes {
+            if !m.mute_hotkey.trim().is_empty() {
+                self.hotkey_actions.insert(id, HotkeyAction::MixMute(m.id));
+                id += 1;
+            }
+        }
+        for p in &self.config.sound_pads {
+            if !p.hotkey.trim().is_empty() {
+                self.hotkey_actions.insert(id, HotkeyAction::SoundPad(p.id));
+                id += 1;
+            }
+        }
+        if !self.config.settings.stop_all_sounds_hotkey.trim().is_empty() {
+            self.hotkey_actions.insert(id, HotkeyAction::StopAllSounds);
+            id += 1;
+        }
+        if !self.config.settings.toggle_monitor_mix_hotkey.trim().is_empty() {
+            self.hotkey_actions.insert(id, HotkeyAction::CycleMonitorMix);
+        }
+        self.hotkeys_dirty = true;
+    }
+
+    pub fn collect_hotkey_specs(&self) -> Vec<HotkeySpec> {
+        let mut specs = Vec::new();
+        for (&id, act) in &self.hotkey_actions {
+            let combo = match act {
+                HotkeyAction::ChannelMute(cid) => self.config.channels.iter().find(|c| c.id == *cid).map(|c| c.mute_hotkey.clone()).unwrap_or_default(),
+                HotkeyAction::MixMute(mid) => self.config.mixes.iter().find(|m| m.id == *mid).map(|m| m.mute_hotkey.clone()).unwrap_or_default(),
+                HotkeyAction::SoundPad(pid) => self.config.sound_pads.iter().find(|p| p.id == *pid).map(|p| p.hotkey.clone()).unwrap_or_default(),
+                HotkeyAction::StopAllSounds => self.config.settings.stop_all_sounds_hotkey.clone(),
+                HotkeyAction::CycleMonitorMix => self.config.settings.toggle_monitor_mix_hotkey.clone(),
+            };
+            if !combo.trim().is_empty() {
+                specs.push(HotkeySpec { id, combo });
+            }
+        }
+        specs
+    }
+
+    pub fn execute_hotkey(&mut self, id: i32) {
+        let Some(act) = self.hotkey_actions.get(&id).cloned() else { return; };
+        match act {
+            HotkeyAction::ChannelMute(cid) => {
+                if let Some(ch) = self.config.channels.iter().find(|c| c.id == cid) {
+                    self.update_channel_volume(cid, ch.master_volume, !ch.muted);
+                }
+            }
+            HotkeyAction::MixMute(mid) => {
+                if let Some(m) = self.config.mixes.iter_mut().find(|m| m.id == mid) {
+                    m.muted = !m.muted;
+                }
+                self.sync_mix_to_engine(mid);
+            }
+            HotkeyAction::SoundPad(pid) => unsafe {
+                bss_soundboard_trigger(pid);
+            },
+            HotkeyAction::StopAllSounds => unsafe {
+                bss_soundboard_stop_all();
+            },
+            HotkeyAction::CycleMonitorMix => self.cycle_monitor_mix(),
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.save_now();
+        unsafe {
+            if self.config.settings.restore_app_routing_on_exit {
+                bss_restore_all_app_routes();
+            }
+            bss_engine_shutdown();
+        }
+    }
+}
+
+/// Phase 1 (Ultra-fast, <5ms): Opens monitor headphones, channels, mixes, DSP, and matrix cells FIRST
+/// so live sound begins immediately without waiting for COM device scans, VSTs, or audio file decoding.
+pub fn sync_audio_routing_fast(cfg: &MixerConfig) {
+    let sink = to_wide_null(&cfg.settings.silent_sink_device_id);
+    unsafe { bss_set_silent_sink_device(sink.as_ptr()) };
+
+    // 1. Open user's monitor headphones FIRST for lowest possible time-to-first-audio!
+    let mon = to_wide_null(&cfg.monitor_device_id);
+    unsafe {
+        bss_set_monitor_routing(cfg.monitor_mix_id, mon.as_ptr(), cfg.monitor_volume, cfg.monitor_muted as i32);
+    }
+
+    // 2. Register mixes & render outputs
+    for mix in &cfg.mixes {
+        let outs = to_wide_null(&mix.output_device_ids.join(";"));
+        unsafe {
+            bss_mix_upsert(mix.id, mix.master_volume, mix.muted as i32, outs.as_ptr());
+        }
+    }
+
+    // 3. Register channels + built-in DSP
+    for ch in &cfg.channels {
+        let dev = to_wide_null(&ch.device_id);
+        let procs = to_wide_null(&ch.process_names.join(";"));
+        unsafe {
+            bss_channel_upsert(ch.id, ch.source_type, dev.as_ptr(), procs.as_ptr(), ch.master_volume, ch.muted as i32);
+            let dsp = ch.dsp.to_native();
+            bss_channel_set_dsp(ch.id, &dsp);
+        }
+    }
+
+    // 4. Register full routing matrix
+    for cell in &cfg.cells {
+        unsafe {
+            bss_matrix_set_cell(cell.channel_id, cell.mix_id, cell.routed as i32, cell.volume, cell.muted as i32);
+        }
+    }
+}
+
+/// Phase 2: Enables Direct USB Mics, loads VST3 plugins, and decodes soundboard files
+/// after primary audio routing is already running!
+pub fn sync_secondary_assets(cfg: &MixerConfig, usb_ok: bool) {
+    if usb_ok {
+        for mix in &cfg.mixes {
+            if mix.use_usb_virtual_mic {
+                let wn = to_wide_null(&mix.name);
+                unsafe { bss_usb_mic_enable_for_mix(mix.id, wn.as_ptr()) };
+            }
+        }
+    }
+
+    for ch in &cfg.channels {
+        for vst in &ch.vst_slots {
+            if ffi::vst3_add(ch.id, vst.slot_index, &vst.path, &vst.class_id_hex) {
+                unsafe { bss_vst3_set_bypass(ch.id, vst.slot_index, vst.bypassed as i32) };
+            }
+        }
+    }
+
+    for pad in &cfg.sound_pads {
+        if !pad.file_path.is_empty() {
+            let wp = to_wide_null(&pad.file_path);
+            unsafe {
+                bss_soundboard_load_pad_ex(
+                    pad.id, wp.as_ptr(), pad.volume, pad.play_mode,
+                    pad.trim_start_sec, pad.trim_end_sec, pad.fade_in_sec, pad.fade_out_sec,
+                );
+            }
+        }
+    }
+}
+
+pub fn sync_config_to_engine(cfg: &MixerConfig, _devices: &[AudioDeviceInfo], usb_ok: bool) {
+    sync_audio_routing_fast(cfg);
+    sync_secondary_assets(cfg, usb_ok);
+}
+
+pub fn is_bss_virtual_device(d: &AudioDeviceInfo) -> bool {
+    d.parent_id.to_ascii_uppercase().contains("VID_1209&PID_B5")
+        || d.name.to_ascii_lowercase().contains("bss virtual")
+}
+
+pub fn detect_virtual_mic_pairs(devices: &[AudioDeviceInfo]) -> Vec<VirtualMicPair> {
+    let mut pairs = Vec::new();
+    let renders: Vec<&AudioDeviceInfo> = devices.iter().filter(|d| !d.is_capture && d.is_virtual).collect();
+    let captures: Vec<&AudioDeviceInfo> = devices.iter().filter(|d| d.is_capture && d.is_virtual).collect();
+    let mut used = HashSet::new();
+
+    let is_16ch = |name: &str| {
+        let l = name.to_ascii_lowercase();
+        l.contains("16ch") || l.contains("16 ch")
+    };
+    let extract_tag = |name: &str| -> String {
+        if let (Some(o), Some(c)) = (name.rfind('('), name.rfind(')')) {
+            if c > o { return name[o + 1..c].trim().to_string(); }
+        }
+        String::new()
+    };
+
+    for cap in captures {
+        let tag = extract_tag(&cap.name);
+        let tag_l = tag.to_ascii_lowercase();
+        if tag_l.contains("elgato") || tag_l.contains("sonic studio") {
+            continue;
+        }
+        // Skip direct USB Virtual Mics (they don't need a render cable pair!)
+        if cap.parent_id.to_ascii_uppercase().contains("VID_1209&PID_B5") {
+            continue;
+        }
+
+        let mut matched: Option<&AudioDeviceInfo> = None;
+        if !cap.parent_id.is_empty() {
+            matched = renders.iter().copied().find(|r| {
+                !used.contains(&r.id)
+                    && !is_16ch(&r.name)
+                    && r.parent_id.eq_ignore_ascii_case(&cap.parent_id)
+            });
+        }
+        if matched.is_none() && !tag.is_empty() {
+            matched = renders.iter().copied().find(|r| {
+                !used.contains(&r.id)
+                    && !is_16ch(&r.name)
+                    && extract_tag(&r.name).eq_ignore_ascii_case(&tag)
+            });
+        }
+        if let Some(r) = matched {
+            used.insert(r.id.clone());
+            pairs.push(VirtualMicPair {
+                render_id: r.id.clone(),
+                render_name: r.name.clone(),
+                capture_id: cap.id.clone(),
+                capture_name: cap.name.clone(),
+                driver_tag: if tag.is_empty() { "Virtual Audio".into() } else { tag },
+            });
+        }
+    }
+    pairs
+}

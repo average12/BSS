@@ -1,0 +1,1039 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include "usb_mic_server.h"
+
+#include <avrt.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <cwctype>
+#include <deque>
+#include <condition_variable>
+
+namespace bss {
+
+namespace {
+
+inline uint16_t be16(uint16_t v) { return _byteswap_ushort(v); }
+inline uint32_t be32(uint32_t v) { return _byteswap_ulong(v); }
+
+bool recvAll(SOCKET s, void* buf, size_t n) {
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    while (n > 0) {
+        int r = recv(s, reinterpret_cast<char*>(p), static_cast<int>(std::min<size_t>(n, 65536)), 0);
+        if (r <= 0) return false;
+        p += r;
+        n -= static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool sendAll(SOCKET s, const void* buf, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(buf);
+    while (n > 0) {
+        int r = send(s, reinterpret_cast<const char*>(p), static_cast<int>(std::min<size_t>(n, 65536)), 0);
+        if (r <= 0) return false;
+        p += r;
+        n -= static_cast<size_t>(r);
+    }
+    return true;
+}
+
+std::vector<uint8_t> makeUsbStringDesc(const std::wstring& s) {
+    const size_t chars = std::min<size_t>(s.size(), 126);
+    std::vector<uint8_t> d(2 + chars * 2);
+    d[0] = static_cast<uint8_t>(d.size());
+    d[1] = 0x03; // STRING
+    for (size_t i = 0; i < chars; ++i) {
+        const uint16_t ch = static_cast<uint16_t>(s[i]);
+        d[2 + i * 2] = static_cast<uint8_t>(ch & 0xFF);
+        d[2 + i * 2 + 1] = static_cast<uint8_t>(ch >> 8);
+    }
+    return d;
+}
+
+std::wstring toUpperW(const std::wstring& s) {
+    std::wstring out = s;
+    for (auto& c : out) c = static_cast<wchar_t>(std::towupper(c));
+    return out;
+}
+
+struct IsoPkt {
+    uint32_t offset = 0;
+    uint32_t length = 0;
+    uint32_t actual = 0;
+    int32_t status = 0;
+};
+
+struct PendingIsoUrb {
+    uint32_t seq = 0;
+    uint32_t startFrame = 0;
+    uint32_t numPkts = 0;
+    uint32_t totalBytes = 0;
+    int64_t completeTick = 0;
+    std::vector<IsoPkt> pkts;
+};
+
+} // namespace
+
+struct UsbMicServer::MicSlot {
+    int32_t mixId = 0;
+    int32_t slotNum = 1; // 1..31
+    std::string busId;
+    uint16_t vid = 0x1209;
+    uint16_t pid = 0xB501;
+
+    mutable std::mutex metaMutex;
+    std::wstring mixName;
+    std::wstring endpointId;
+    std::vector<uint8_t> devDesc;
+    std::vector<uint8_t> cfgDesc;
+    std::vector<uint8_t> str0{4, 0x03, 0x09, 0x04};
+    std::vector<uint8_t> str1; // Manufacturer: "BSS Virtual Audio"
+    std::vector<uint8_t> str2; // Product: mixName
+    std::vector<uint8_t> str3; // Serial: "BSS-MIC-XXXX"
+
+    // Lock-free 48kHz stereo ring buffer (~340ms capacity) fed directly from AudioEngine
+    StereoRingBuffer ring{16384};
+
+    // USB streaming state
+    std::atomic<uint8_t> configuration{0};
+    std::atomic<uint8_t> altSetting1{0};
+    std::atomic<bool> usbMute{false};
+    std::atomic<int16_t> usbVolume{0};
+    std::atomic<bool> active{true};
+    std::atomic<bool> attached{false};
+    std::atomic<uintptr_t> clientSock{~uintptr_t(0)};
+
+    // Simple fractional accumulator for non-48kHz engine sample rates
+    double resampPhase = 0.0;
+    float prevL = 0.0f, prevR = 0.0f;
+
+    void buildDescriptorsLocked() {
+        devDesc = {
+            18, 0x01,
+            0x10, 0x01, // USB 1.1 Full-Speed
+            0x00, 0x00, 0x00,
+            64,
+            static_cast<uint8_t>(vid & 0xFF), static_cast<uint8_t>(vid >> 8),
+            static_cast<uint8_t>(pid & 0xFF), static_cast<uint8_t>(pid >> 8),
+            0x00, 0x01,
+            1, 2, 3,
+            1
+        };
+
+        // Capture-Only UAC1 USB Microphone (48kHz 16-bit Stereo, ISO IN EP 0x81, 192 bytes/ms)
+        cfgDesc = {
+            9, 0x02, 0, 0, 2, 1, 0, 0x80, 50,
+            9, 0x04, 0, 0, 0, 0x01, 0x01, 0x00, 0,
+            9, 0x24, 0x01, 0x00, 0x01, 40, 0, 1, 1,
+            12, 0x24, 0x02, 1, 0x01, 0x02, 0, 2, 0x03, 0x00, 0, 0,
+            10, 0x24, 0x06, 2, 1, 1, 0x03, 0x00, 0x00, 0,
+            9, 0x24, 0x03, 3, 0x01, 0x01, 0, 2, 0,
+            9, 0x04, 1, 0, 0, 0x01, 0x02, 0x00, 0,
+            9, 0x04, 1, 1, 1, 0x01, 0x02, 0x00, 0,
+            7, 0x24, 0x01, 3, 1, 0x01, 0x00,
+            11, 0x24, 0x02, 1, 2, 2, 16, 1, 0x80, 0xBB, 0x00,
+            9, 0x05, 0x81, 0x0D, 0xC0, 0x00, 1, 0, 0,
+            7, 0x25, 0x01, 0, 0, 0, 0
+        };
+        const uint16_t tot = static_cast<uint16_t>(cfgDesc.size());
+        cfgDesc[2] = static_cast<uint8_t>(tot & 0xFF);
+        cfgDesc[3] = static_cast<uint8_t>(tot >> 8);
+
+        str1 = makeUsbStringDesc(L"BSS Virtual Audio");
+        str2 = makeUsbStringDesc(mixName.empty() ? (L"BSS Mix " + std::to_wstring(mixId)) : mixName);
+        wchar_t ser[32]{};
+        std::swprintf(ser, 32, L"BSS-MIC-%04d", mixId);
+        str3 = makeUsbStringDesc(ser);
+    }
+
+    void readPcm16(uint8_t* dst, size_t bytes, std::vector<float>& scratch) {
+        if (usbMute.load(std::memory_order_relaxed)) {
+            std::memset(dst, 0, bytes);
+            return;
+        }
+        const size_t frames = bytes / 4;
+        if (frames == 0) return;
+
+        // Keep latency tight (~15-35ms): trim drift if ring accumulates > 40ms (1920 frames)
+        const size_t avail = ring.availableRead();
+        if (avail > 2400) {
+            ring.discard(avail - 1200);
+        }
+
+        if (scratch.size() < frames * 2) scratch.resize(frames * 2);
+        const size_t got = ring.read(scratch.data(), frames);
+        int16_t* out = reinterpret_cast<int16_t*>(dst);
+
+        for (size_t i = 0; i < got; ++i) {
+            const float l = std::clamp(scratch[i * 2], -1.0f, 1.0f);
+            const float r = std::clamp(scratch[i * 2 + 1], -1.0f, 1.0f);
+            out[i * 2] = static_cast<int16_t>(std::lrintf(l * 32767.0f));
+            out[i * 2 + 1] = static_cast<int16_t>(std::lrintf(r * 32767.0f));
+        }
+        if (got < frames) {
+            std::memset(out + got * 2, 0, (frames - got) * 4);
+        }
+    }
+};
+
+UsbMicServer::UsbMicServer(SessionRouter& router) : router_(router) {
+    usbipExe_ = findUsbipExe();
+}
+
+UsbMicServer::~UsbMicServer() {
+    stop();
+}
+
+std::wstring UsbMicServer::findUsbipExe() {
+    // 1. Prefer app-bundled usbip.exe (<exe_dir>\usbip\usbip.exe) installed by BettterSoundSystem-Setup.msi
+    wchar_t modPath[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, modPath, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::wstring dir(modPath, n);
+        size_t sep = dir.find_last_of(L"\\/");
+        if (sep != std::wstring::npos) {
+            const std::wstring base = dir.substr(0, sep + 1);
+            const std::wstring localCandidates[2] = {
+                base + L"usbip.exe",
+                base + L"usbip\\usbip.exe"
+            };
+            for (const auto& bundled : localCandidates) {
+                DWORD attr = GetFileAttributesW(bundled.c_str());
+                if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                    return bundled;
+                }
+            }
+        }
+    }
+
+    // 2. Fall back to system-wide USBip installation
+    static const wchar_t* kPaths[] = {
+        L"C:\\Program Files\\USBip\\usbip.exe",
+        L"C:\\Program Files (x86)\\USBip\\usbip.exe"
+    };
+    for (const wchar_t* p : kPaths) {
+        DWORD attr = GetFileAttributesW(p);
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            return p;
+        }
+    }
+    return {};
+}
+
+bool UsbMicServer::isDriverInstalled() {
+    return !findUsbipExe().empty();
+}
+
+std::string UsbMicServer::runHiddenProcess(const std::wstring& cmdLine, uint32_t timeoutMs) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return {};
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+
+    PROCESS_INFORMATION pi{};
+    std::wstring mutableCmd = cmdLine;
+    BOOL ok = CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(hWrite);
+
+    std::string out;
+    if (ok) {
+        char buf[1024];
+        DWORD readBytes = 0;
+        const DWORD startTick = GetTickCount();
+        while (true) {
+            DWORD avail = 0;
+            if (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                if (ReadFile(hRead, buf, sizeof(buf), &readBytes, nullptr) && readBytes > 0) {
+                    out.append(buf, readBytes);
+                }
+            } else {
+                if (WaitForSingleObject(pi.hProcess, 15) == WAIT_OBJECT_0) {
+                    while (ReadFile(hRead, buf, sizeof(buf), &readBytes, nullptr) && readBytes > 0) {
+                        out.append(buf, readBytes);
+                    }
+                    break;
+                }
+                if (GetTickCount() - startTick > timeoutMs) {
+                    TerminateProcess(pi.hProcess, 1);
+                    break;
+                }
+            }
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(hRead);
+    return out;
+}
+
+void UsbMicServer::detachStaleBssPorts(const std::wstring& usbipExe) {
+    if (usbipExe.empty()) return;
+    const std::string listing = runHiddenProcess(L"\"" + usbipExe + L"\" port", 2500);
+    int currentPort = -1;
+    size_t pos = 0;
+    while (pos < listing.size()) {
+        size_t nl = listing.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? listing.substr(pos) : listing.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? listing.size() : nl + 1;
+
+        if (line.rfind("Port ", 0) == 0) {
+            currentPort = std::atoi(line.c_str() + 5);
+        } else if (currentPort >= 0 && line.find("127.0.0.1:32450/") != std::string::npos) {
+            runHiddenProcess(L"\"" + usbipExe + L"\" detach -p " + std::to_wstring(currentPort), 2500);
+            currentPort = -1;
+        }
+    }
+}
+
+int UsbMicServer::findAttachedPortForBusId(const std::wstring& usbipExe, const std::string& busId) {
+    if (usbipExe.empty()) return -1;
+    const std::string listing = runHiddenProcess(L"\"" + usbipExe + L"\" port", 2500);
+    const std::string needle = "127.0.0.1:32450/" + busId;
+    int currentPort = -1;
+    size_t pos = 0;
+    while (pos < listing.size()) {
+        size_t nl = listing.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? listing.substr(pos) : listing.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? listing.size() : nl + 1;
+
+        if (line.rfind("Port ", 0) == 0) {
+            currentPort = std::atoi(line.c_str() + 5);
+        } else if (currentPort >= 0 && line.find(needle) != std::string::npos) {
+            return currentPort;
+        }
+    }
+    return -1;
+}
+
+bool UsbMicServer::start() {
+    if (running_.load(std::memory_order_acquire)) return true;
+    usbipExe_ = findUsbipExe();
+    if (usbipExe_.empty()) return false;
+
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls == INVALID_SOCKET) return false;
+
+    BOOL reuse = TRUE;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port_);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(ls, 32) != 0) {
+        closesocket(ls);
+        return false;
+    }
+
+    listenSock_.store(static_cast<uintptr_t>(ls), std::memory_order_release);
+    stopRequested_.store(false, std::memory_order_release);
+    running_.store(true, std::memory_order_release);
+
+    // Clean any orphaned BSS ports asynchronously on first start
+    const std::wstring exeCopy = usbipExe_;
+    acceptThread_ = std::thread(&UsbMicServer::acceptThreadMain, this);
+    detachStaleBssPorts(exeCopy);
+    return true;
+}
+
+void UsbMicServer::stop() {
+    if (!running_.load(std::memory_order_acquire)) return;
+    stopRequested_.store(true, std::memory_order_release);
+
+    // Detach all active BSS USB/IP ports cleanly so zero ghost mics linger in Windows
+    detachStaleBssPorts(usbipExe_);
+
+    // Close listening socket & all client sockets so blocking recv/accept exits immediately
+    uintptr_t lsVal = listenSock_.exchange(~uintptr_t(0), std::memory_order_acq_rel);
+    if (lsVal != ~uintptr_t(0)) {
+        closesocket(static_cast<SOCKET>(lsVal));
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(slotsMutex_);
+        for (auto& [_, slot] : slotsByMix_) {
+            slot->active.store(false, std::memory_order_release);
+            uintptr_t cs = slot->clientSock.exchange(~uintptr_t(0), std::memory_order_acq_rel);
+            if (cs != ~uintptr_t(0)) {
+                shutdown(static_cast<SOCKET>(cs), SD_BOTH);
+                closesocket(static_cast<SOCKET>(cs));
+            }
+        }
+    }
+
+    if (acceptThread_.joinable()) acceptThread_.join();
+
+    {
+        std::lock_guard<std::mutex> lk(clientThreadsMutex_);
+        for (auto& t : clientThreads_) {
+            if (t.joinable()) t.join();
+        }
+        clientThreads_.clear();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(slotsMutex_);
+        slotsByMix_.clear();
+        slotsByBusId_.clear();
+    }
+
+    running_.store(false, std::memory_order_release);
+    WSACleanup();
+}
+
+bool UsbMicServer::enableForMix(int32_t mixId, const std::wstring& mixName) {
+    if (!running_.load(std::memory_order_acquire)) {
+        if (!start()) return false;
+    }
+
+    std::shared_ptr<MicSlot> slot;
+    bool needAttach = false;
+    {
+        std::lock_guard<std::mutex> lk(slotsMutex_);
+        auto it = slotsByMix_.find(mixId);
+        if (it != slotsByMix_.end()) {
+            slot = it->second;
+            std::lock_guard<std::mutex> mlk(slot->metaMutex);
+            if (slot->mixName != mixName) {
+                slot->mixName = mixName;
+                slot->buildDescriptorsLocked();
+            }
+            if (!slot->attached.load(std::memory_order_acquire)) {
+                needAttach = true;
+            }
+        } else {
+            // Pick deterministic slot 1..31 derived from mixId (avoids collisions)
+            int32_t chosen = 1;
+            for (int32_t cand = 1; cand <= 31; ++cand) {
+                std::string bid = "1-" + std::to_string(cand);
+                if (slotsByBusId_.find(bid) == slotsByBusId_.end()) {
+                    chosen = cand;
+                    break;
+                }
+            }
+            slot = std::make_shared<MicSlot>();
+            slot->mixId = mixId;
+            slot->slotNum = chosen;
+            slot->busId = "1-" + std::to_string(chosen);
+            slot->pid = static_cast<uint16_t>(0xB500 + chosen);
+            slot->mixName = mixName;
+            slot->buildDescriptorsLocked();
+
+            slotsByMix_[mixId] = slot;
+            slotsByBusId_[slot->busId] = slot;
+            needAttach = true;
+        }
+    }
+
+    if (needAttach) {
+        std::thread([this, slot]() { attachWorker(slot); }).detach();
+    } else if (slot) {
+        // Already attached: live-rename endpoint
+        renameForMix(mixId, mixName);
+    }
+    return true;
+}
+
+bool UsbMicServer::disableForMix(int32_t mixId) {
+    std::shared_ptr<MicSlot> slot;
+    {
+        std::lock_guard<std::mutex> lk(slotsMutex_);
+        auto it = slotsByMix_.find(mixId);
+        if (it == slotsByMix_.end()) return false;
+        slot = it->second;
+        slotsByBusId_.erase(slot->busId);
+        slotsByMix_.erase(it);
+    }
+
+    if (slot) {
+        slot->active.store(false, std::memory_order_release);
+        const std::wstring exe = usbipExe_;
+        const std::string bid = slot->busId;
+        std::thread([exe, bid, slot]() {
+            int p = findAttachedPortForBusId(exe, bid);
+            if (p >= 0) {
+                runHiddenProcess(L"\"" + exe + L"\" detach -p " + std::to_wstring(p), 2500);
+            }
+            uintptr_t cs = slot->clientSock.exchange(~uintptr_t(0), std::memory_order_acq_rel);
+            if (cs != ~uintptr_t(0)) {
+                shutdown(static_cast<SOCKET>(cs), SD_BOTH);
+                closesocket(static_cast<SOCKET>(cs));
+            }
+        }).detach();
+    }
+    return true;
+}
+
+bool UsbMicServer::renameForMix(int32_t mixId, const std::wstring& newName) {
+    std::shared_ptr<MicSlot> slot;
+    std::wstring epId;
+    {
+        std::lock_guard<std::mutex> lk(slotsMutex_);
+        auto it = slotsByMix_.find(mixId);
+        if (it == slotsByMix_.end()) return false;
+        slot = it->second;
+    }
+    if (!slot) return false;
+    {
+        std::lock_guard<std::mutex> mlk(slot->metaMutex);
+        slot->mixName = newName;
+        slot->buildDescriptorsLocked();
+        epId = slot->endpointId;
+    }
+    if (!epId.empty()) {
+        router_.renameAudioEndpoint(epId, newName, L"BSS Virtual Audio");
+    }
+    return true;
+}
+
+void UsbMicServer::pushMixAudio(int32_t mixId, const float* interleavedStereo, size_t frames, int32_t engineSampleRate) {
+    if (!running_.load(std::memory_order_relaxed) || !interleavedStereo || frames == 0) return;
+
+    std::shared_ptr<MicSlot> slot;
+    {
+        std::unique_lock<std::mutex> lk(slotsMutex_, std::try_to_lock);
+        if (!lk.owns_lock()) return;
+        auto it = slotsByMix_.find(mixId);
+        if (it == slotsByMix_.end()) return;
+        slot = it->second;
+    }
+    if (!slot || !slot->attached.load(std::memory_order_relaxed)) return;
+
+    // Keep ring fresh even while waiting for Discord to open the mic (trim old buffered frames cleanly!)
+    if (!slot->altSetting1.load(std::memory_order_relaxed)) {
+        const size_t avail = slot->ring.availableRead();
+        if (avail > 1440) {
+            slot->ring.discard(avail - 960);
+        }
+    }
+
+    if (engineSampleRate == 48000) {
+        if (slot->ring.availableWrite() >= frames) {
+            slot->ring.write(interleavedStereo, frames);
+        }
+    } else {
+        // Lightweight linear resample into 48000 Hz for the USB Audio Class 1.0 pipe
+        const double step = static_cast<double>(engineSampleRate) / 48000.0;
+        float tmp[2048];
+        size_t outIdx = 0;
+        double ph = slot->resampPhase;
+        while (ph < static_cast<double>(frames) && outIdx < 1024) {
+            const size_t i0 = static_cast<size_t>(ph);
+            const float frac = static_cast<float>(ph - static_cast<double>(i0));
+            const float l0 = (i0 == 0) ? slot->prevL : interleavedStereo[(i0 - 1) * 2];
+            const float r0 = (i0 == 0) ? slot->prevR : interleavedStereo[(i0 - 1) * 2 + 1];
+            const float l1 = interleavedStereo[i0 * 2];
+            const float r1 = interleavedStereo[i0 * 2 + 1];
+            tmp[outIdx * 2] = l0 + (l1 - l0) * frac;
+            tmp[outIdx * 2 + 1] = r0 + (r1 - r0) * frac;
+            ++outIdx;
+            ph += step;
+        }
+        slot->resampPhase = ph - static_cast<double>(frames);
+        slot->prevL = interleavedStereo[(frames - 1) * 2];
+        slot->prevR = interleavedStereo[(frames - 1) * 2 + 1];
+        if (outIdx > 0 && slot->ring.availableWrite() >= outIdx) {
+            slot->ring.write(tmp, outIdx);
+        }
+    }
+}
+
+std::wstring UsbMicServer::getEndpointId(int32_t mixId) const {
+    std::lock_guard<std::mutex> lk(slotsMutex_);
+    auto it = slotsByMix_.find(mixId);
+    if (it == slotsByMix_.end() || !it->second) return {};
+    std::lock_guard<std::mutex> mlk(it->second->metaMutex);
+    return it->second->endpointId;
+}
+
+bool UsbMicServer::hasSlotForMix(int32_t mixId) const {
+    std::lock_guard<std::mutex> lk(slotsMutex_);
+    return slotsByMix_.find(mixId) != slotsByMix_.end();
+}
+
+int32_t UsbMicServer::activeCount() const {
+    std::lock_guard<std::mutex> lk(slotsMutex_);
+    return static_cast<int32_t>(slotsByMix_.size());
+}
+
+void UsbMicServer::attachWorker(std::shared_ptr<MicSlot> slot) {
+    if (!slot || !slot->active.load(std::memory_order_acquire) || stopRequested_.load(std::memory_order_acquire)) return;
+    if (usbipExe_.empty()) return;
+
+    // Serialize usbip.exe attach calls so 3+ startup mixes never race on usbip2_ude.sys!
+    {
+        std::lock_guard<std::mutex> alk(attachMutex_);
+        if (!slot->active.load(std::memory_order_acquire) || stopRequested_.load(std::memory_order_acquire)) return;
+
+        // Snapshot the user's real physical default capture microphone BEFORE plugging in any USB virtual mic!
+        if (savedPhysicalDefaultMic_.empty()) {
+            const auto devs = router_.enumerateDevices();
+            for (const auto& d : devs) {
+                if (d.isCapture == 1 && d.isDefault == 1 && d.isVirtual == 0) {
+                    savedPhysicalDefaultMic_ = d.id;
+                    break;
+                }
+            }
+            if (savedPhysicalDefaultMic_.empty()) {
+                for (const auto& d : devs) {
+                    if (d.isCapture == 1 && d.isVirtual == 0) {
+                        savedPhysicalDefaultMic_ = d.id;
+                        break;
+                    }
+                }
+            }
+        }
+
+        std::wstring bidW(slot->busId.begin(), slot->busId.end());
+        std::wstring cmd = L"\"" + usbipExe_ + L"\" -t " + std::to_wstring(port_) + L" attach -r 127.0.0.1 -b " + bidW;
+        runHiddenProcess(cmd, 5000);
+
+        // Retry once after brief pause if first attach coincided with fresh driver startup
+        if (!slot->attached.load(std::memory_order_acquire) && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire)) {
+            Sleep(450);
+            if (!slot->attached.load(std::memory_order_acquire)) {
+                runHiddenProcess(cmd, 5000);
+            }
+        }
+    }
+
+    resolveAndBrandEndpoint(slot);
+
+    // Prevent Windows PnP from hijacking the user's default physical mic to our newly attached BSS Virtual Mic!
+    if (!savedPhysicalDefaultMic_.empty() && !stopRequested_.load(std::memory_order_acquire)) {
+        const std::wstring curDef = router_.getDefaultCaptureEndpointId();
+        std::wstring myEp;
+        {
+            std::lock_guard<std::mutex> mlk(slot->metaMutex);
+            myEp = slot->endpointId;
+        }
+        if (!myEp.empty() && curDef == myEp && curDef != savedPhysicalDefaultMic_) {
+            router_.setDefaultCaptureEndpoint(savedPhysicalDefaultMic_);
+        }
+    }
+}
+
+void UsbMicServer::resolveAndBrandEndpoint(std::shared_ptr<MicSlot> slot) {
+    if (!slot) return;
+    wchar_t pidNeedle[32]{};
+    std::swprintf(pidNeedle, 32, L"VID_%04X&PID_%04X", slot->vid, slot->pid);
+    const std::wstring needleUp = toUpperW(pidNeedle);
+
+    for (int attempt = 0; attempt < 24 && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire); ++attempt) {
+        auto devs = router_.enumerateDevices();
+        for (const auto& d : devs) {
+            if (d.isCapture != 1) continue;
+            if (toUpperW(d.parentId).find(needleUp) != std::wstring::npos) {
+                std::wstring desiredName;
+                {
+                    std::lock_guard<std::mutex> mlk(slot->metaMutex);
+                    slot->endpointId = d.id;
+                    desiredName = slot->mixName;
+                }
+                if (!desiredName.empty()) {
+                    router_.renameAudioEndpoint(d.id, desiredName, L"BSS Virtual Audio");
+                }
+                return;
+            }
+        }
+        Sleep(150);
+    }
+}
+
+void UsbMicServer::acceptThreadMain() {
+    while (!stopRequested_.load(std::memory_order_acquire)) {
+        uintptr_t lsVal = listenSock_.load(std::memory_order_acquire);
+        if (lsVal == ~uintptr_t(0)) break;
+        SOCKET c = accept(static_cast<SOCKET>(lsVal), nullptr, nullptr);
+        if (c == INVALID_SOCKET) break;
+
+        std::lock_guard<std::mutex> lk(clientThreadsMutex_);
+        clientThreads_.emplace_back(&UsbMicServer::handleClientSocket, this, static_cast<uintptr_t>(c));
+    }
+}
+
+void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
+    SOCKET s = static_cast<SOCKET>(sockVal);
+    BOOL one = TRUE;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+
+    auto writeSummary = [&](const MicSlot& slot) -> bool {
+        uint8_t buf[312]{};
+        std::snprintf(reinterpret_cast<char*>(buf), 256, "/sys/devices/platform/bss-usb-audio/%s", slot.busId.c_str());
+        std::snprintf(reinterpret_cast<char*>(buf + 256), 32, "%s", slot.busId.c_str());
+        auto put32 = [&](size_t off, uint32_t v) { uint32_t b = be32(v); std::memcpy(buf + off, &b, 4); };
+        auto put16 = [&](size_t off, uint16_t v) { uint16_t b = be16(v); std::memcpy(buf + off, &b, 2); };
+        put32(288, 1);
+        put32(292, static_cast<uint32_t>(slot.slotNum));
+        put32(296, 2); // USB_SPEED_FULL
+        put16(300, slot.vid);
+        put16(302, slot.pid);
+        put16(304, 0x0100);
+        buf[306] = 0; buf[307] = 0; buf[308] = 0;
+        buf[309] = 1; // bConfigurationValue
+        buf[310] = 1; // bNumConfigurations
+        buf[311] = 2; // bNumInterfaces
+        return sendAll(s, buf, sizeof(buf));
+    };
+
+    uint8_t opHdr[8]{};
+    if (!recvAll(s, opHdr, 8)) { closesocket(s); return; }
+    const uint16_t code = be16(*reinterpret_cast<uint16_t*>(opHdr + 2));
+
+    if (code == 0x8005) { // OP_REQ_DEVLIST
+        std::vector<std::shared_ptr<MicSlot>> list;
+        {
+            std::lock_guard<std::mutex> lk(slotsMutex_);
+            for (const auto& [_, sl] : slotsByMix_) list.push_back(sl);
+        }
+        uint8_t rep[12]{0x01, 0x11, 0x00, 0x05, 0, 0, 0, 0};
+        uint32_t cnt = be32(static_cast<uint32_t>(list.size()));
+        std::memcpy(rep + 8, &cnt, 4);
+        sendAll(s, rep, 12);
+        for (const auto& sl : list) {
+            writeSummary(*sl);
+            uint8_t ifaces[8] = { 0x01, 0x01, 0x00, 0x00,  0x01, 0x02, 0x00, 0x00 };
+            sendAll(s, ifaces, 8);
+        }
+        closesocket(s);
+        return;
+    }
+
+    if (code != 0x8003) { closesocket(s); return; } // OP_REQ_IMPORT
+
+    char busRaw[33]{};
+    if (!recvAll(s, busRaw, 32)) { closesocket(s); return; }
+    std::string busId(busRaw);
+
+    std::shared_ptr<MicSlot> slot;
+    {
+        std::lock_guard<std::mutex> lk(slotsMutex_);
+        auto it = slotsByBusId_.find(busId);
+        if (it != slotsByBusId_.end()) slot = it->second;
+    }
+
+    if (!slot || !slot->active.load(std::memory_order_acquire)) {
+        uint8_t rep[8]{0x01, 0x11, 0x00, 0x03, 0, 0, 0, 1};
+        sendAll(s, rep, 8);
+        closesocket(s);
+        return;
+    }
+
+    uint8_t rep[8]{0x01, 0x11, 0x00, 0x03, 0, 0, 0, 0};
+    if (!sendAll(s, rep, 8) || !writeSummary(*slot)) {
+        closesocket(s);
+        return;
+    }
+
+    slot->clientSock.store(sockVal, std::memory_order_release);
+    slot->attached.store(true, std::memory_order_release);
+
+    // Async ISO IN Pacer thread so queued Windows usbaudio.sys URBs never stall or drop frames!
+    std::mutex sendMutex;
+    std::mutex isoQueueMutex;
+    std::condition_variable isoCv;
+    std::deque<PendingIsoUrb> isoQueue;
+    std::atomic<bool> connAlive{true};
+
+    LARGE_INTEGER qpf{};
+    QueryPerformanceFrequency(&qpf);
+
+    auto sendRetSubmit = [&](uint32_t seq, int32_t status, uint32_t actualLen,
+                             bool isIso, uint32_t startFrame,
+                             const std::vector<uint8_t>& payload,
+                             const std::vector<IsoPkt>& pkts,
+                             std::vector<uint8_t>& frameOut) -> bool {
+        frameOut.resize(48 + payload.size() + pkts.size() * 16);
+        std::memset(frameOut.data(), 0, 48);
+        auto w32 = [&](size_t off, uint32_t v) { uint32_t b = be32(v); std::memcpy(frameOut.data() + off, &b, 4); };
+        w32(0, 0x00000003); // RET_SUBMIT
+        w32(4, seq);
+        w32(20, static_cast<uint32_t>(status));
+        w32(24, actualLen);
+        w32(28, isIso ? startFrame : 0);
+        w32(32, isIso ? static_cast<uint32_t>(pkts.size()) : 0xFFFFFFFFu);
+        w32(36, 0);
+        if (!payload.empty()) std::memcpy(frameOut.data() + 48, payload.data(), payload.size());
+        size_t off = 48 + payload.size();
+        for (const auto& p : pkts) {
+            w32(off, p.offset);
+            w32(off + 4, p.length);
+            w32(off + 8, p.actual);
+            w32(off + 12, static_cast<uint32_t>(p.status));
+            off += 16;
+        }
+        std::lock_guard<std::mutex> slk(sendMutex);
+        return sendAll(s, frameOut.data(), frameOut.size());
+    };
+
+    std::thread pacerThread([&]() {
+        DWORD taskIdx = 0;
+        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
+        HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+
+        std::vector<uint8_t> pcmBuf;
+        std::vector<float> fScratch;
+        std::vector<uint8_t> frameOut;
+
+        while (connAlive.load(std::memory_order_acquire)) {
+            PendingIsoUrb urb;
+            {
+                std::unique_lock<std::mutex> lk(isoQueueMutex);
+                isoCv.wait(lk, [&]() { return !isoQueue.empty() || !connAlive.load(std::memory_order_acquire); });
+                if (!connAlive.load(std::memory_order_acquire)) break;
+                urb = std::move(isoQueue.front());
+                isoQueue.pop_front();
+            }
+
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            int64_t remTicks = urb.completeTick - now.QuadPart;
+            if (remTicks > 0 && timer) {
+                int64_t wait100ns = static_cast<int64_t>((static_cast<double>(remTicks) / static_cast<double>(qpf.QuadPart)) * 1e7);
+                if (wait100ns > 500) {
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -std::min<int64_t>(wait100ns, 500000); // cap 50ms
+                    SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+                    WaitForSingleObject(timer, 50);
+                }
+            }
+            if (!connAlive.load(std::memory_order_acquire)) break;
+
+            pcmBuf.resize(urb.totalBytes);
+            slot->readPcm16(pcmBuf.data(), urb.totalBytes, fScratch);
+            uint32_t rem = urb.totalBytes;
+            for (auto& p : urb.pkts) {
+                p.status = 0;
+                p.actual = std::min(p.length, rem);
+                rem -= p.actual;
+            }
+            if (!sendRetSubmit(urb.seq, 0, urb.totalBytes, true, urb.startFrame, pcmBuf, urb.pkts, frameOut)) {
+                connAlive.store(false, std::memory_order_release);
+                break;
+            }
+        }
+
+        if (timer) CloseHandle(timer);
+        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+    });
+
+    int64_t nextIsoTick = 0;
+    bool isoClockInit = false;
+    std::vector<uint8_t> outPayload;
+    std::vector<uint8_t> inPayload;
+    std::vector<uint8_t> ctrlFrameOut;
+
+    while (!stopRequested_.load(std::memory_order_acquire) && slot->active.load(std::memory_order_acquire) && connAlive.load(std::memory_order_acquire)) {
+        uint32_t basic[5]{};
+        if (!recvAll(s, basic, 20)) break;
+        const uint32_t cmd = be32(basic[0]);
+        const uint32_t seq = be32(basic[1]);
+        const uint32_t dir = be32(basic[3]);
+        const uint32_t ep = be32(basic[4]);
+
+        if (cmd == 0x00000002) { // CMD_UNLINK
+            uint8_t rest[28]{};
+            if (!recvAll(s, rest, 28)) break;
+            const uint32_t unlinkSeq = be32(*reinterpret_cast<uint32_t*>(rest));
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lk(isoQueueMutex);
+                for (auto it = isoQueue.begin(); it != isoQueue.end(); ++it) {
+                    if (it->seq == unlinkSeq) {
+                        isoQueue.erase(it);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            uint8_t ret[48]{};
+            uint32_t c = be32(0x00000004), sq = be32(seq);
+            int32_t st = found ? -104 : 0; // -ECONNRESET if cancelled from queue
+            uint32_t stBe = be32(static_cast<uint32_t>(st));
+            std::memcpy(ret, &c, 4);
+            std::memcpy(ret + 4, &sq, 4);
+            std::memcpy(ret + 20, &stBe, 4);
+            std::lock_guard<std::mutex> slk(sendMutex);
+            if (!sendAll(s, ret, 48)) break;
+            continue;
+        }
+        if (cmd != 0x00000001) break; // CMD_SUBMIT
+
+        uint8_t subBody[28]{};
+        if (!recvAll(s, subBody, 28)) break;
+        const uint32_t bufLen = be32(*reinterpret_cast<uint32_t*>(subBody + 4));
+        const uint32_t startFrame = be32(*reinterpret_cast<uint32_t*>(subBody + 8));
+        const uint32_t numPkts = be32(*reinterpret_cast<uint32_t*>(subBody + 12));
+        const uint8_t* setup = subBody + 20;
+
+        const bool isIso = (numPkts != 0xFFFFFFFFu && numPkts > 0);
+        if (dir == 0 && bufLen > 0) {
+            outPayload.resize(bufLen);
+            if (!recvAll(s, outPayload.data(), bufLen)) break;
+        } else {
+            outPayload.clear();
+        }
+
+        std::vector<IsoPkt> pkts;
+        if (isIso) {
+            pkts.resize(numPkts);
+            bool pktOk = true;
+            for (uint32_t i = 0; i < numPkts; ++i) {
+                uint32_t raw[4]{};
+                if (!recvAll(s, raw, 16)) { pktOk = false; break; }
+                pkts[i] = { be32(raw[0]), be32(raw[1]), be32(raw[2]), static_cast<int32_t>(be32(raw[3])) };
+            }
+            if (!pktOk) break;
+        }
+
+        if (ep == 0) {
+            int32_t status = 0;
+            inPayload.clear();
+            const uint8_t bmReq = setup[0], bReq = setup[1];
+            const uint16_t wVal = static_cast<uint16_t>(setup[2] | (setup[3] << 8));
+            const uint16_t wIdx = static_cast<uint16_t>(setup[4] | (setup[5] << 8));
+            const uint16_t wLen = static_cast<uint16_t>(setup[6] | (setup[7] << 8));
+            const bool stdReq = (bmReq & 0x60) == 0x00;
+
+            if (stdReq) {
+                switch (bReq) {
+                    case 0x06: { // GET_DESCRIPTOR
+                        const uint8_t dt = static_cast<uint8_t>(wVal >> 8);
+                        const uint8_t di = static_cast<uint8_t>(wVal & 0xFF);
+                        std::lock_guard<std::mutex> mlk(slot->metaMutex);
+                        const std::vector<uint8_t>* src = nullptr;
+                        if (dt == 1 && di == 0) src = &slot->devDesc;
+                        else if (dt == 2 && di == 0) src = &slot->cfgDesc;
+                        else if (dt == 3) {
+                            if (di == 0) src = &slot->str0;
+                            else if (di == 1) src = &slot->str1;
+                            else if (di == 2) src = &slot->str2;
+                            else if (di == 3) src = &slot->str3;
+                        }
+                        if (!src) status = -32;
+                        else {
+                            const size_t n = std::min<size_t>(src->size(), wLen);
+                            inPayload.assign(src->begin(), src->begin() + n);
+                        }
+                        break;
+                    }
+                    case 0x09: // SET_CONFIGURATION
+                        slot->configuration.store(static_cast<uint8_t>(wVal), std::memory_order_relaxed);
+                        slot->altSetting1.store(0, std::memory_order_relaxed);
+                        slot->ring.clear();
+                        isoClockInit = false;
+                        break;
+                    case 0x08: inPayload = { slot->configuration.load(std::memory_order_relaxed) }; break;
+                    case 0x0B: // SET_INTERFACE
+                        if ((wIdx & 0xFF) == 1) {
+                            slot->altSetting1.store(static_cast<uint8_t>(wVal & 0xFF), std::memory_order_relaxed);
+                            if ((wVal & 0xFF) == 0) slot->ring.clear();
+                            isoClockInit = false;
+                        }
+                        break;
+                    case 0x0A: inPayload = { ((wIdx & 0xFF) == 1) ? slot->altSetting1.load(std::memory_order_relaxed) : uint8_t(0) }; break;
+                    case 0x00: inPayload = { 0, 0 }; break;
+                    case 0x0C: inPayload = { 0, 0 }; break;
+                    default: break;
+                }
+            } else {
+                const uint8_t recip = bmReq & 0x1F;
+                const uint8_t cs = static_cast<uint8_t>(wVal >> 8);
+                if (recip == 0x02 && cs == 0x01) { // EP sampling freq control
+                    if (bReq == 0x01) status = 0;
+                    else if (bReq == 0x81 || bReq == 0x82 || bReq == 0x83) inPayload = { 0x80, 0xBB, 0x00 };
+                    else if (bReq == 0x84) inPayload = { 0x01, 0x00, 0x00 };
+                    else status = -32;
+                } else if (recip == 0x01 && (wIdx >> 8) == 2) { // Feature Unit 2
+                    if (cs == 0x01) { // Mute
+                        if (bReq == 0x01 && !outPayload.empty()) slot->usbMute.store(outPayload[0] != 0, std::memory_order_relaxed);
+                        else if (bReq == 0x81) inPayload = { uint8_t(slot->usbMute.load(std::memory_order_relaxed) ? 1 : 0) };
+                        else status = -32;
+                    } else if (cs == 0x02) { // Volume
+                        if (bReq == 0x01 && outPayload.size() >= 2) {
+                            slot->usbVolume.store(static_cast<int16_t>(outPayload[0] | (outPayload[1] << 8)), std::memory_order_relaxed);
+                        } else if (bReq == 0x81) {
+                            int16_t v = slot->usbVolume.load(std::memory_order_relaxed);
+                            inPayload = { uint8_t(v & 0xFF), uint8_t((v >> 8) & 0xFF) };
+                        } else if (bReq == 0x82) { int16_t v = -12288; inPayload = { uint8_t(v & 0xFF), uint8_t((v >> 8) & 0xFF) }; }
+                        else if (bReq == 0x83) { inPayload = { 0x00, 0x00 }; }
+                        else if (bReq == 0x84) { inPayload = { 0x00, 0x01 }; }
+                        else status = -32;
+                    } else status = -32;
+                } else {
+                    status = -32;
+                }
+            }
+            if (inPayload.size() > wLen) inPayload.resize(wLen);
+            const uint32_t actualLen = (dir == 0 && status == 0)
+                ? static_cast<uint32_t>(outPayload.size())
+                : static_cast<uint32_t>(inPayload.size());
+            if (dir == 0) inPayload.clear();
+
+            std::vector<IsoPkt> noPkts;
+            if (!sendRetSubmit(seq, status, actualLen, false, 0, inPayload, noPkts, ctrlFrameOut)) break;
+        } else if (ep == 1 && dir == 1 && isIso) {
+            // If usbaudio.sys is actively submitting ISO IN URBs, streaming alt-setting 1 is guaranteed active
+            // (even if UDECX handled SET_INTERFACE locally without forwarding it over USB/IP!)
+            slot->altSetting1.store(1, std::memory_order_relaxed);
+            uint32_t totalBytes = 0;
+            for (const auto& p : pkts) totalBytes += p.length;
+            if (totalBytes == 0) totalBytes = bufLen;
+
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            const int64_t durTicks = static_cast<int64_t>((static_cast<double>(numPkts) * 0.001) * static_cast<double>(qpf.QuadPart));
+            if (!isoClockInit || (now.QuadPart - nextIsoTick) > (qpf.QuadPart / 8)) {
+                nextIsoTick = now.QuadPart + durTicks;
+                isoClockInit = true;
+            } else {
+                nextIsoTick += durTicks;
+            }
+
+            PendingIsoUrb urb;
+            urb.seq = seq;
+            urb.startFrame = startFrame;
+            urb.numPkts = numPkts;
+            urb.totalBytes = totalBytes;
+            urb.completeTick = nextIsoTick;
+            urb.pkts = std::move(pkts);
+
+            {
+                std::lock_guard<std::mutex> lk(isoQueueMutex);
+                isoQueue.push_back(std::move(urb));
+            }
+            isoCv.notify_one();
+        } else {
+            std::vector<uint8_t> empty;
+            if (!sendRetSubmit(seq, -32, 0, isIso, startFrame, empty, pkts, ctrlFrameOut)) break;
+        }
+    }
+
+    connAlive.store(false, std::memory_order_release);
+    isoCv.notify_all();
+    if (pacerThread.joinable()) pacerThread.join();
+
+    slot->attached.store(false, std::memory_order_release);
+    uintptr_t expected = sockVal;
+    slot->clientSock.compare_exchange_strong(expected, ~uintptr_t(0), std::memory_order_acq_rel);
+    closesocket(s);
+}
+
+} // namespace bss

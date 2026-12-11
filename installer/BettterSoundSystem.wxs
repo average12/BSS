@@ -1,0 +1,153 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Package Name="Bettter Sound System"
+           Manufacturer="Bettter Sound System"
+           Version="2.0.5.0"
+           UpgradeCode="6F4E8C21-9A3B-4D12-B7E6-20A19F8E5C31"
+           Scope="perMachine"
+           InstallerVersion="500"
+           Compressed="yes">
+
+    <SummaryInformation Description="Bettter Sound System — Native Rust + C++20 AVX2 Audio Mixer"
+                        Manufacturer="Bettter Sound System" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Product Icon for Add/Remove Programs & Shortcuts -->
+    <Icon Id="BssAppIcon.ico" SourceFile="..\assets\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="BssAppIcon.ico" />
+    <Property Id="ARPCOMMENTS" Value="Lightweight Native Rust + C++20 AVX2 Audio Mixer with Unlimited Virtual Outputs" />
+
+    <!-- Wizard UI with custom license & Launch-on-Exit checkbox -->
+    <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Bettter Sound System" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#BettterSoundSystemExe]" />
+    <CustomAction Id="LaunchBssApp"
+                  BinaryRef="Wix4UtilCA_X86"
+                  DllEntry="WixShellExec"
+                  Impersonate="yes" />
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchBssApp"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
+
+    <!-- Gracefully close running app during upgrade/uninstall -->
+    <util:CloseApplication Id="CloseBssRunning"
+                           CloseMessage="yes"
+                           Target="BettterSoundSystem.exe"
+                           RebootPrompt="no" />
+
+    <!-- Directory Tree -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Bettter Sound System">
+        <Directory Id="DRIVERFOLDER" Name="driver" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppProgramMenuFolder" Name="Bettter Sound System" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- Core Application Binaries & Runtime -->
+    <ComponentGroup Id="CoreAppComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutableCmp" Guid="A3C1E724-6B19-4F02-9E44-110C4D8B2A01">
+        <File Id="BettterSoundSystemExe" Source="stage\BettterSoundSystem.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="AudioEngineDllCmp" Guid="A3C1E724-6B19-4F02-9E44-110C4D8B2A02">
+        <File Id="BssAudioEngineDll" Source="stage\BssAudioEngine.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="DeepFilterDllCmp" Guid="A3C1E724-6B19-4F02-9E44-110C4D8B2A10">
+        <File Id="BssDeepFilterDll" Source="stage\bss_deepfilter.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="VstScannerExeCmp" Guid="A3C1E724-6B19-4F02-9E44-110C4D8B2A03">
+        <File Id="BssVstScannerExe" Source="stage\BssVstScanner.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="AppIconFileCmp" Guid="A3C1E724-6B19-4F02-9E44-110C4D8B2A04">
+        <File Id="AppIconFile" Source="stage\app.ico" KeyPath="yes" />
+      </Component>
+      <!-- App-local VC++ CRT Runtime (zero VCRedist prerequisite on friends' PCs!) -->
+      <Component Id="CrtRuntimeCmp" Guid="A3C1E724-6B19-4F02-9E44-110C4D8B2A05">
+        <File Id="Msvcp140Dll" Source="stage\msvcp140.dll" KeyPath="yes" />
+        <File Id="Msvcp140_1Dll" Source="stage\msvcp140_1.dll" />
+        <File Id="Vcruntime140Dll" Source="stage\vcruntime140.dll" />
+        <File Id="Vcruntime140_1Dll" Source="stage\vcruntime140_1.dll" />
+        <File Id="Concrt140Dll" Source="stage\concrt140.dll" />
+      </Component>
+      <!-- USB/IP CLI & DLLs for Unlimited Virtual Microphones -->
+      <Component Id="UsbipCliCmp" Guid="A3C1E724-6B19-4F02-9E44-110C4D8B2A06">
+        <File Id="UsbipExe" Source="stage\usbip.exe" KeyPath="yes" />
+        <File Id="DevnodeExe" Source="stage\devnode.exe" />
+        <File Id="LibUsbipDll" Source="stage\libusbip.dll" />
+        <File Id="ResourcesDll" Source="stage\resources.dll" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- WHQL-Signed Virtual USB Host Controller Driver Package -->
+    <ComponentGroup Id="UsbDriverComponents" Directory="DRIVERFOLDER">
+      <Component Id="UsbipUdeDriverCmp" Guid="A3C1E724-6B19-4F02-9E44-110C4D8B2A07">
+        <File Id="UsbipUdeInf" Source="stage\driver\usbip2_ude.inf" KeyPath="yes" />
+        <File Id="UsbipUdeCat" Source="stage\driver\usbip2_ude.cat" />
+        <File Id="UsbipUdeSys" Source="stage\driver\usbip2_ude.sys" />
+        <File Id="InstallUsbDriverCmd" Source="stage\driver\install_usb_mic_driver.cmd" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Start Menu & Desktop Shortcuts -->
+    <ComponentGroup Id="ShortcutComponents">
+      <Component Id="StartMenuShortcutCmp" Directory="AppProgramMenuFolder" Guid="A3C1E724-6B19-4F02-9E44-110C4D8B2A08">
+        <Shortcut Id="StartMenuShortcut"
+                  Name="Bettter Sound System"
+                  Description="Lightweight Native Rust + C++20 Audio Mixer"
+                  Target="[#BettterSoundSystemExe]"
+                  Arguments="--show"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="BssAppIcon.ico" />
+        <RemoveFolder Id="RemoveStartMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\BettterSoundSystem" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="DesktopShortcutCmp" Directory="DesktopFolder" Guid="A3C1E724-6B19-4F02-9E44-110C4D8B2A09">
+        <Shortcut Id="DesktopShortcut"
+                  Name="Bettter Sound System"
+                  Description="Lightweight Native Rust + C++20 Audio Mixer"
+                  Target="[#BettterSoundSystemExe]"
+                  Arguments="--show"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="BssAppIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\BettterSoundSystem" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Silent Deferred Elevated CustomAction to install WHQL Virtual USB Mic Host Controller -->
+    <SetProperty Id="InstallUsbMicDriver"
+                 Value="&quot;[System64Folder]cmd.exe&quot; /c &quot;[#InstallUsbDriverCmd]&quot;"
+                 Before="InstallUsbMicDriver"
+                 Sequence="execute" />
+    <CustomAction Id="InstallUsbMicDriver"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="InstallUsbMicDriver" After="InstallFiles" Condition="NOT REMOVE" />
+    </InstallExecuteSequence>
+
+    <Feature Id="MainFeature" Title="Bettter Sound System" Level="1">
+      <ComponentGroupRef Id="CoreAppComponents" />
+      <ComponentGroupRef Id="UsbDriverComponents" />
+      <ComponentGroupRef Id="ShortcutComponents" />
+    </Feature>
+  </Package>
+</Wix>
