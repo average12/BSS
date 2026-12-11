@@ -1,6 +1,7 @@
 use crate::ffi::{from_wide_buf, to_wide_null};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::*;
@@ -119,6 +120,100 @@ pub fn bring_app_windows_to_front() {
                 if s.contains("Bettter Sound System") {
                     ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
+                }
+            }
+        }
+        1
+    }
+    let pid = unsafe { GetCurrentProcessId() };
+    unsafe { EnumWindows(Some(enum_cb), pid as LPARAM) };
+}
+
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_CLAIMED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
+static RESTORE_ROUTES_ON_EXIT: AtomicBool = AtomicBool::new(true);
+
+pub fn is_exit_requested() -> bool {
+    EXIT_REQUESTED.load(Ordering::Acquire)
+}
+
+pub fn set_restore_routes_on_exit(val: bool) {
+    RESTORE_ROUTES_ON_EXIT.store(val, Ordering::Release);
+}
+
+/// Returns true to the first caller (either main UI thread or hidden-tray exit thread) so clean
+/// shutdown executes exactly once without racing.
+pub fn claim_shutdown() -> bool {
+    !SHUTDOWN_CLAIMED.swap(true, Ordering::AcqRel)
+}
+
+pub fn mark_shutdown_complete() {
+    SHUTDOWN_COMPLETE.store(true, Ordering::Release);
+}
+
+/// Triggers full, clean exit from the tray thread — works identically whether the window is
+/// visible, minimized, or hidden (`SW_HIDE`, where Windows suppresses `WM_PAINT` so winit's
+/// `App::update()` cannot wake up).
+fn trigger_tray_exit(hwnd: HWND) {
+    EXIT_REQUESTED.store(true, Ordering::Release);
+    unsafe {
+        // Remove tray icon and unregister hotkeys immediately for instant visual feedback
+        unregister_all_hotkeys(hwnd);
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+    emit_event(HostEvent::ExitApp);
+    post_close_to_app_windows();
+
+    std::thread::Builder::new()
+        .name("bss-tray-exit".into())
+        .spawn(|| {
+            // Give visible UI thread 150ms to claim & run perform_clean_shutdown() (which also flushes config)
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if claim_shutdown() {
+                // Window was hidden (SW_HIDE) so Windows suppressed WM_PAINT / App::update() —
+                // run full C++ engine & USB virtual device teardown cleanly right here!
+                unsafe {
+                    if RESTORE_ROUTES_ON_EXIT.load(Ordering::Acquire) {
+                        crate::ffi::bss_restore_all_app_routes();
+                    }
+                    crate::ffi::bss_engine_shutdown();
+                }
+                mark_shutdown_complete();
+                std::process::exit(0);
+            } else {
+                // Main UI thread claimed shutdown — wait for it to finish cleanly, then ensure process exits
+                for _ in 0..80 {
+                    if SHUTDOWN_COMPLETE.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::process::exit(0);
+            }
+        })
+        .ok();
+}
+
+/// Posts WM_CLOSE directly to all top-level Bettter Sound System windows (even when SW_HIDE in tray!),
+/// waking the winit event loop immediately so Exit from system tray always works reliably.
+pub fn post_close_to_app_windows() {
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let target_pid = lparam as u32;
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == target_pid {
+            let mut title = [0u16; 128];
+            let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            if len > 0 {
+                let s = String::from_utf16_lossy(&title[..len as usize]);
+                if s.contains("Bettter Sound System") {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             }
         }
@@ -796,6 +891,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let ev = (lparam & 0xFFFF) as u32;
             if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
                 emit_event(HostEvent::ShowWindow);
+                bring_app_windows_to_front();
             } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 let hmenu = CreatePopupMenu();
                 if !hmenu.is_null() {
@@ -814,16 +910,29 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     GetCursorPos(&mut pt);
                     SetForegroundWindow(hwnd);
                     let cmd = TrackPopupMenu(hmenu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, std::ptr::null());
+                    PostMessageW(hwnd, WM_NULL, 0, 0);
                     DestroyMenu(hmenu);
                     match cmd as usize {
-                        ID_TRAY_OPEN => emit_event(HostEvent::ShowWindow),
+                        ID_TRAY_OPEN => {
+                            emit_event(HostEvent::ShowWindow);
+                            bring_app_windows_to_front();
+                        }
                         ID_TRAY_MUTE_MIC => emit_event(HostEvent::ToggleMicMute),
-                        ID_TRAY_STOP_SOUNDS => emit_event(HostEvent::StopAllSounds),
-                        ID_TRAY_EXIT => emit_event(HostEvent::ExitApp),
+                        ID_TRAY_STOP_SOUNDS => {
+                            // Execute directly so it works instantaneously even when hidden (SW_HIDE) in tray!
+                            crate::ffi::bss_soundboard_stop_all();
+                        }
+                        ID_TRAY_EXIT => {
+                            trigger_tray_exit(hwnd);
+                        }
                         _ => {}
                     }
                 }
             }
+            0
+        }
+        WM_COMMAND if (wparam & 0xFFFF) == ID_TRAY_EXIT => {
+            trigger_tray_exit(hwnd);
             0
         }
         WM_SHUTDOWN_HOST => {

@@ -43,6 +43,7 @@ pub struct BssDesktopApp {
     window_visible: bool,
     dark_titlebar_applied: bool,
     really_closing: bool,
+    shutdown_done: bool,
     compact_window_open: bool,
     compact_dark_applied: bool,
     last_compact_horiz: bool,
@@ -73,6 +74,7 @@ impl BssDesktopApp {
         tray_host.set_egui_ctx(cc.egui_ctx.clone());
 
         let mut ctrl = AudioController::new(cfg, bg_rx);
+        win32::set_restore_routes_on_exit(ctrl.config.settings.restore_app_routing_on_exit);
         let init_horiz = ctrl.config.settings.compact_window_horizontal;
         // Register global hotkeys immediately (so they work at boot even while hidden in tray!)
         tray_host.update_hotkeys(ctrl.collect_hotkey_specs());
@@ -107,6 +109,7 @@ impl BssDesktopApp {
             window_visible: start_visible,
             dark_titlebar_applied: false,
             really_closing: false,
+            shutdown_done: false,
             compact_window_open: open_mini,
             compact_dark_applied: false,
             last_compact_horiz: init_horiz,
@@ -136,6 +139,17 @@ impl BssDesktopApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         win32::trim_working_set();
     }
+
+    fn perform_clean_shutdown(&mut self) {
+        if self.shutdown_done || !win32::claim_shutdown() {
+            self.shutdown_done = true;
+            return;
+        }
+        self.shutdown_done = true;
+        self.tray_host.shutdown();
+        self.ctrl.shutdown();
+        win32::mark_shutdown_complete();
+    }
 }
 
 impl eframe::App for BssDesktopApp {
@@ -146,6 +160,9 @@ impl eframe::App for BssDesktopApp {
             self.dark_titlebar_applied = true;
         }
 
+        // Keep tray-exit restore flag in sync with settings
+        win32::set_restore_routes_on_exit(self.ctrl.config.settings.restore_app_routing_on_exit);
+
         // Handle System Tray, Single-Instance Wakeup & Global Hotkey events
         for ev in self.tray_host.poll_events() {
             match ev {
@@ -154,10 +171,18 @@ impl eframe::App for BssDesktopApp {
                 HostEvent::StopAllSounds => unsafe { bss_soundboard_stop_all() },
                 HostEvent::ExitApp => {
                     self.really_closing = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 HostEvent::HotkeyPressed(id) => self.ctrl.execute_hotkey(id),
             }
+        }
+
+        // Reliable Exit from System Tray (works even when hidden SW_HIDE or minimized to tray!)
+        if self.really_closing || win32::is_exit_requested() {
+            self.really_closing = true;
+            self.compact_window_open = false;
+            self.perform_clean_shutdown();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
         }
 
         // Sync hotkeys if changed
@@ -169,7 +194,7 @@ impl eframe::App for BssDesktopApp {
 
         // Intercept Window Close -> Minimize to Tray if configured
         if ctx.input(|i| i.viewport().close_requested()) {
-            if !self.really_closing && self.ctrl.config.settings.minimize_to_tray_on_close {
+            if !self.really_closing && !win32::is_exit_requested() && self.ctrl.config.settings.minimize_to_tray_on_close {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hide_to_tray(ctx);
             }
@@ -453,8 +478,7 @@ impl eframe::App for BssDesktopApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.tray_host.shutdown();
-        self.ctrl.shutdown();
+        self.perform_clean_shutdown();
     }
 }
 
