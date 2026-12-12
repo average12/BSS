@@ -200,8 +200,8 @@ void WasapiCaptureStream::convertToStereoFloat(
                 l += readSample(fp + 6 * bytesPerSample) * 0.5f;
                 r += readSample(fp + 7 * bytesPerSample) * 0.5f;
             }
-            out[f * 2] = std::clamp(l, -1.0f, 1.0f);
-            out[f * 2 + 1] = std::clamp(r, -1.0f, 1.0f);
+            out[f * 2] = std::clamp(l * 0.7071f, -1.0f, 1.0f);
+            out[f * 2 + 1] = std::clamp(r * 0.7071f, -1.0f, 1.0f);
         }
     }
 }

@@ -191,10 +191,14 @@ pub fn render_fx_rack_modal(
                                     .clicked()
                                 {
                                     if let Some(ref list) = scanned_list {
-                                        if let Some(v) = list.get(state.selected_vst_idx) {
+                                        if !list.is_empty() {
+                                            let safe_idx = state.selected_vst_idx.min(list.len() - 1);
+                                            state.selected_vst_idx = safe_idx;
+                                            let v = &list[safe_idx];
                                             let free_slot = (0..4).find(|&s| !ctrl.config.channels[ch_idx].vst_slots.iter().any(|x| x.slot_index == s));
                                             if let Some(fs) = free_slot {
                                                 if ffi::vst3_add(ch_id, fs, &v.path, &v.cid) {
+                                                    let init_state = ffi::vst3_get_state(ch_id, fs);
                                                     ctrl.config.channels[ch_idx].vst_slots.push(VstSlotModel {
                                                         slot_index: fs,
                                                         name: v.name.clone(),
@@ -202,6 +206,7 @@ pub fn render_fx_rack_modal(
                                                         path: v.path.clone(),
                                                         class_id_hex: v.cid.clone(),
                                                         bypassed: false,
+                                                        state_b64: init_state,
                                                     });
                                                     ctrl.mark_dirty();
                                                     state.status_msg = format!("Loaded '{}'", v.name);
@@ -302,6 +307,7 @@ pub fn render_fx_rack_modal(
                                                 if ui.add(egui::Button::new(RichText::new("Open UI").size(11.5)).corner_radius(CornerRadius::same(5))).clicked() {
                                                     let title = to_wide_null(&format!("{} — {}", ch_name, slot.name));
                                                     unsafe { bss_vst3_open_editor(ch_id, slot.slot_index, title.as_ptr()) };
+                                                    ctrl.mark_dirty();
                                                 }
                                                 if ui.add_enabled(idx + 1 < slots.len(), egui::Button::new(RichText::new("Down").size(11.0)).corner_radius(CornerRadius::same(5))).clicked() {
                                                     swap_pair = Some((idx, idx + 1));
@@ -320,19 +326,33 @@ pub fn render_fx_rack_modal(
                                 ctrl.config.channels[ch_idx].vst_slots.retain(|x| x.slot_index != si);
                                 ctrl.mark_dirty();
                             } else if let Some((a, b)) = swap_pair {
-                                let sa = slots[a].clone();
-                                let sb = slots[b].clone();
+                                let mut sa = slots[a].clone();
+                                let mut sb = slots[b].clone();
+                                // Preserve live VST3 knob/preset state across slot reorder!
+                                let live_a = ffi::vst3_get_state(ch_id, sa.slot_index);
+                                if !live_a.is_empty() { sa.state_b64 = live_a; }
+                                let live_b = ffi::vst3_get_state(ch_id, sb.slot_index);
+                                if !live_b.is_empty() { sb.state_b64 = live_b; }
                                 unsafe {
                                     bss_vst3_remove_from_channel(ch_id, sa.slot_index);
                                     bss_vst3_remove_from_channel(ch_id, sb.slot_index);
                                 }
-                                ffi::vst3_add(ch_id, sb.slot_index, &sa.path, &sa.class_id_hex);
-                                unsafe { bss_vst3_set_bypass(ch_id, sb.slot_index, sa.bypassed as i32) };
-                                ffi::vst3_add(ch_id, sa.slot_index, &sb.path, &sb.class_id_hex);
-                                unsafe { bss_vst3_set_bypass(ch_id, sa.slot_index, sb.bypassed as i32) };
+                                if ffi::vst3_add(ch_id, sb.slot_index, &sa.path, &sa.class_id_hex) {
+                                    if !sa.state_b64.is_empty() { ffi::vst3_set_state(ch_id, sb.slot_index, &sa.state_b64); }
+                                    unsafe { bss_vst3_set_bypass(ch_id, sb.slot_index, sa.bypassed as i32) };
+                                }
+                                if ffi::vst3_add(ch_id, sa.slot_index, &sb.path, &sb.class_id_hex) {
+                                    if !sb.state_b64.is_empty() { ffi::vst3_set_state(ch_id, sa.slot_index, &sb.state_b64); }
+                                    unsafe { bss_vst3_set_bypass(ch_id, sa.slot_index, sb.bypassed as i32) };
+                                }
                                 for x in &mut ctrl.config.channels[ch_idx].vst_slots {
-                                    if x.slot_index == sa.slot_index { x.slot_index = sb.slot_index; }
-                                    else if x.slot_index == sb.slot_index { x.slot_index = sa.slot_index; }
+                                    if x.slot_index == sa.slot_index {
+                                        x.slot_index = sb.slot_index;
+                                        x.state_b64 = sa.state_b64.clone();
+                                    } else if x.slot_index == sb.slot_index {
+                                        x.slot_index = sa.slot_index;
+                                        x.state_b64 = sb.state_b64.clone();
+                                    }
                                 }
                                 ctrl.mark_dirty();
                             }
@@ -804,6 +824,9 @@ pub fn render_fx_rack_modal(
         if ctrl.config.channels[ch_idx].dsp.de_esser_listen {
             ctrl.config.channels[ch_idx].dsp.de_esser_listen = false;
             ctrl.sync_channel_dsp(ch_id);
+        }
+        if !ctrl.config.channels[ch_idx].vst_slots.is_empty() {
+            ctrl.mark_dirty();
         }
         *open = false;
     }

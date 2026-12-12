@@ -246,6 +246,7 @@ pub struct VstSlotModel {
     #[serde(default)] pub path: String,
     #[serde(default)] pub class_id_hex: String,
     #[serde(default)] pub bypassed: bool,
+    #[serde(default)] pub state_b64: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

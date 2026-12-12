@@ -325,4 +325,23 @@ BSS_API int32_t bss_vst3_close_editor(int32_t channelId, int32_t slotIndex) {
     return eng && eng->closeVst3Editor(channelId, slotIndex) ? 1 : 0;
 }
 
+BSS_API int32_t bss_vst3_get_state(int32_t channelId, int32_t slotIndex, char* outBase64, int32_t maxLen) {
+    auto* eng = getEngine();
+    if (!eng || !outBase64 || maxLen <= 0) return 0;
+    std::string b64 = eng->getVst3StateBase64(channelId, slotIndex);
+    if (b64.empty()) {
+        outBase64[0] = '\0';
+        return 0;
+    }
+    const int32_t n = std::min<int32_t>(static_cast<int32_t>(b64.size()), maxLen - 1);
+    std::memcpy(outBase64, b64.data(), static_cast<size_t>(n));
+    outBase64[n] = '\0';
+    return n;
+}
+
+BSS_API int32_t bss_vst3_set_state(int32_t channelId, int32_t slotIndex, const char* stateBase64) {
+    auto* eng = getEngine();
+    return eng && eng->setVst3StateBase64(channelId, slotIndex, safeCStr(stateBase64)) ? 1 : 0;
+}
+
 } // extern "C"

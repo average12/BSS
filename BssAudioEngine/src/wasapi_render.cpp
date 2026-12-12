@@ -63,6 +63,7 @@ void WasapiRenderStream::pushFrames(const float* stereoFrames, size_t frames) {
 void WasapiRenderStream::writeToDeviceFormat(
     const float* stereoIn, size_t frames, uint8_t* rawOut, uint16_t channels, uint16_t bitsPerSample, bool isFloat) {
     // Ultra-fast AVX2 SIMD path for standard Windows WASAPI 32-bit float stereo (99% of endpoints!)
+    // Masks any NaN samples cleanly to 0.0f before clamping to [-1, +1] so DACs never receive NaN!
     if (isFloat && bitsPerSample == 32 && channels == 2) {
         float* dst = reinterpret_cast<float*>(rawOut);
         const size_t totalFloats = frames * 2;
@@ -71,11 +72,14 @@ void WasapiRenderStream::writeToDeviceFormat(
         size_t i = 0;
         for (; i + 8 <= totalFloats; i += 8) {
             __m256 v = _mm256_loadu_ps(stereoIn + i);
+            __m256 validMask = _mm256_cmp_ps(v, v, _CMP_ORD_Q);
+            v = _mm256_and_ps(v, validMask);
             v = _mm256_max_ps(vMin, _mm256_min_ps(vMax, v));
             _mm256_storeu_ps(dst + i, v);
         }
         for (; i < totalFloats; ++i) {
-            dst[i] = std::clamp(stereoIn[i], -1.0f, 1.0f);
+            float s = stereoIn[i];
+            dst[i] = std::isfinite(s) ? std::clamp(s, -1.0f, 1.0f) : 0.0f;
         }
         return;
     }

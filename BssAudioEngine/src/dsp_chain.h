@@ -87,6 +87,7 @@ public:
         neuralDenoiser_.setPreferMonoVoice(preferMono);
     }
     bool isRtaActive() const { return rtaActiveCountdown_.load(std::memory_order_relaxed) > 0; }
+    bool isMasterBypassed() const { return active_.masterBypass != 0; }
     void setParams(const BssDspParams& params);
     BssDspParams getParams() const;
 

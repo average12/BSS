@@ -20,8 +20,16 @@ public:
         data_.assign(cap * 2, 0.0f);
     }
 
+    // Consumer-safe clear: advances readPos_ to current writePos_ without mutating writePos_.
+    // Eliminates SPSC wrap-around data race if the producer is concurrently writing!
     void clear() {
-        readPos_.store(0, std::memory_order_release);
+        const size_t w = writePos_.load(std::memory_order_acquire);
+        readPos_.store(w, std::memory_order_release);
+    }
+
+    // Only call when BOTH producer and consumer are stopped.
+    void resetStopped() {
+        readPos_.store(0, std::memory_order_relaxed);
         writePos_.store(0, std::memory_order_release);
     }
 
@@ -37,7 +45,7 @@ public:
         return capacity_ - (w - r);
     }
 
-    // Write interleaved stereo frames. If buffer is nearly full, drops oldest space safely via caller or returns written count.
+    // Write interleaved stereo frames. Returns actual number of stereo frames written.
     size_t write(const float* interleavedStereo, size_t frames) {
         const size_t avail = availableWrite();
         const size_t toWrite = std::min(frames, avail);

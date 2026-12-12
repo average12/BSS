@@ -326,6 +326,8 @@ extern "C" {
         window_title: *const u16,
     ) -> i32;
     pub fn bss_vst3_close_editor(channel_id: i32, slot_index: i32) -> i32;
+    pub fn bss_vst3_get_state(channel_id: i32, slot_index: i32, out_base64: *mut u8, max_len: i32) -> i32;
+    pub fn bss_vst3_set_state(channel_id: i32, slot_index: i32, state_base64: *const i8) -> i32;
 }
 
 pub fn enum_devices() -> Vec<AudioDeviceInfo> {
@@ -371,4 +373,23 @@ pub fn vst3_add(ch_id: i32, slot: i32, path: &str, cid: &str) -> bool {
     let wp = to_wide_null(path);
     let cs = CString::new(cid).unwrap_or_default();
     unsafe { bss_vst3_add_to_channel(ch_id, slot, wp.as_ptr(), cs.as_ptr()) != 0 }
+}
+
+pub fn vst3_get_state(ch_id: i32, slot: i32) -> String {
+    let mut buf = vec![0u8; 512 * 1024];
+    let n = unsafe { bss_vst3_get_state(ch_id, slot, buf.as_mut_ptr(), buf.len() as i32) };
+    if n > 0 {
+        buf.truncate(n as usize);
+        String::from_utf8(buf).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+pub fn vst3_set_state(ch_id: i32, slot: i32, state_b64: &str) -> bool {
+    if state_b64.is_empty() {
+        return false;
+    }
+    let Ok(cs) = CString::new(state_b64) else { return false; };
+    unsafe { bss_vst3_set_state(ch_id, slot, cs.as_ptr()) != 0 }
 }

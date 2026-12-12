@@ -818,7 +818,7 @@ void AudioEngine::discoveryThreadMain() {
                 // Restart failed hardware/loopback capture streams automatically (device hot-plug resilience)
                 if ((ch->sourceType == BSS_SRC_CAPTURE_DEVICE || ch->sourceType == BSS_SRC_RENDER_LOOPBACK) &&
                     !ch->deviceId.empty() && (!ch->deviceCapture || ch->deviceCapture->hasFailed())) {
-                    if (ch->deviceCapture) ch->deviceCapture->stop();
+                    if (ch->deviceCapture) staleCaps.push_back(std::move(ch->deviceCapture));
                     ch->deviceCapture = std::make_unique<WasapiCaptureStream>(
                         ch->sourceType == BSS_SRC_CAPTURE_DEVICE ? CaptureKind::PhysicalCapture : CaptureKind::EndpointLoopback,
                         ch->deviceId, 0, sampleRate_);
@@ -1172,16 +1172,42 @@ void AudioEngine::processAudioBlock(size_t frames) {
         decayMeter(ch->prePeakR, preR);
 
         // Run Built-in Real-Time DSP Chain + VST3 Plugin Slots
-        // Skip heavy neural/DSP/VST3 inference when the channel is completely muted & settled (and FX Rack closed)!
+        // Also let reverb/delay VST3 tails & compressor/gate meters decay smoothly after audio stops!
+        bool hasActiveVst = false;
+        for (const auto& vst : ch->vstSlots) {
+            if (vst && vst->isLoaded() && !vst->isBypassed()) {
+                hasActiveVst = true;
+                break;
+            }
+        }
+        if (hasPcmSource) {
+            ch->tailBlocksRemaining = hasActiveVst ? 150 : 30;
+        }
         const bool fullyMutedSettled =
             ch->muted && ch->targetGain == 0.0f && ch->currentGain < 1e-5f && !ch->dsp.isRtaActive();
-        if (hasPcmSource && !fullyMutedSettled) {
+        const bool shouldRunFx = (hasPcmSource || ch->tailBlocksRemaining > 0) && !fullyMutedSettled;
+        if (shouldRunFx) {
+            const bool isTailBlock = !hasPcmSource;
             ch->dsp.process(ch->audioBuf.data(), frames);
-            for (auto& vst : ch->vstSlots) {
-                if (vst && vst->isLoaded() && !vst->isBypassed()) {
-                    vst->processInterleavedStereo(ch->audioBuf.data(), static_cast<int32_t>(frames));
+            if (!ch->dsp.isMasterBypassed() && hasActiveVst) {
+                for (auto& vst : ch->vstSlots) {
+                    if (vst && vst->isLoaded() && !vst->isBypassed()) {
+                        vst->processInterleavedStereo(ch->audioBuf.data(), static_cast<int32_t>(frames));
+                    }
                 }
             }
+            if (isTailBlock) {
+                float tL = 0.0f, tR = 0.0f, tRms = 0.0f;
+                measureStereo(ch->audioBuf.data(), frames, tL, tR, tRms);
+                if (tL > 1e-5f || tR > 1e-5f) {
+                    hasPcmSource = true;
+                    --ch->tailBlocksRemaining;
+                } else {
+                    ch->tailBlocksRemaining = 0;
+                }
+            }
+        } else if (!hasPcmSource) {
+            ch->tailBlocksRemaining = 0;
         }
 
         // Apply Channel Master Volume & Mute smoothly (fast AVX2 path when slider is steady!)
@@ -1347,22 +1373,26 @@ void AudioEngine::processAudioBlock(size_t frames) {
         if (mixIt != mixes_.end() && mixIt->second && accIt != deviceAccumBuffers_.end()) {
             const float tgtMonGain = monitorTargetGain_;
             float mg = monitorCurrentGain_;
-            const float* src = mixIt->second->mixBuf.data();
-            float* dst = accIt->second.data();
-            if (std::fabs(tgtMonGain - mg) < 1e-5f) {
-                mg = tgtMonGain;
-                if (mg > 1e-5f) {
-                    if (std::fabs(mg - 1.0f) < 1e-5f) avxAddInPlace(dst, src, totalFloats);
-                    else avxMixAddScaled(dst, src, totalFloats, mg);
-                }
+            if (!mixIt->second->lastHadAudio) {
+                monitorCurrentGain_ = tgtMonGain;
             } else {
-                for (size_t i = 0; i < frames; ++i) {
-                    mg += (tgtMonGain - mg) * kSmoothCoeff;
-                    dst[i * 2] += src[i * 2] * mg;
-                    dst[i * 2 + 1] += src[i * 2 + 1] * mg;
+                const float* src = mixIt->second->mixBuf.data();
+                float* dst = accIt->second.data();
+                if (std::fabs(tgtMonGain - mg) < 1e-5f) {
+                    mg = tgtMonGain;
+                    if (mg > 1e-5f) {
+                        if (std::fabs(mg - 1.0f) < 1e-5f) avxAddInPlace(dst, src, totalFloats);
+                        else avxMixAddScaled(dst, src, totalFloats, mg);
+                    }
+                } else {
+                    for (size_t i = 0; i < frames; ++i) {
+                        mg += (tgtMonGain - mg) * kSmoothCoeff;
+                        dst[i * 2] += src[i * 2] * mg;
+                        dst[i * 2 + 1] += src[i * 2 + 1] * mg;
+                    }
                 }
+                monitorCurrentGain_ = mg;
             }
-            monitorCurrentGain_ = mg;
         }
     }
 
@@ -1468,20 +1498,30 @@ int32_t AudioEngine::scanVst3(const std::wstring& extraDirs, BssVstPluginInfo* o
 
 bool AudioEngine::addVst3ToChannel(int32_t channelId, int32_t slotIndex, const std::wstring& pluginPath, const std::string& classIdHex) {
     if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS) return false;
-    auto inst = std::make_unique<Vst3PluginInstance>();
+    auto inst = std::make_shared<Vst3PluginInstance>();
     if (!inst->load(pluginPath, classIdHex, static_cast<double>(sampleRate_), bufferFrames_)) {
         return false;
     }
-    std::lock_guard<std::mutex> lk(stateMutex_);
-    auto it = channels_.find(channelId);
-    if (it == channels_.end() || !it->second) return false;
-    it->second->vstSlots[slotIndex] = std::move(inst);
-    return true;
+    std::shared_ptr<Vst3PluginInstance> old;
+    bool inserted = false;
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = channels_.find(channelId);
+        if (it != channels_.end() && it->second) {
+            old = std::move(it->second->vstSlots[slotIndex]);
+            it->second->vstSlots[slotIndex] = inst;
+            inserted = true;
+        }
+    }
+    // Never unload/join VST3 editor threads while holding stateMutex_!
+    if (old) old->unload();
+    if (!inserted && inst) inst->unload();
+    return inserted;
 }
 
 bool AudioEngine::removeVst3FromChannel(int32_t channelId, int32_t slotIndex) {
     if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS) return false;
-    std::unique_ptr<Vst3PluginInstance> old;
+    std::shared_ptr<Vst3PluginInstance> old;
     {
         std::lock_guard<std::mutex> lk(stateMutex_);
         auto it = channels_.find(channelId);
@@ -1494,28 +1534,64 @@ bool AudioEngine::removeVst3FromChannel(int32_t channelId, int32_t slotIndex) {
 
 bool AudioEngine::setVst3Bypass(int32_t channelId, int32_t slotIndex, bool bypassed) {
     if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS) return false;
-    std::lock_guard<std::mutex> lk(stateMutex_);
-    auto it = channels_.find(channelId);
-    if (it == channels_.end() || !it->second || !it->second->vstSlots[slotIndex]) return false;
-    it->second->vstSlots[slotIndex]->setBypass(bypassed);
+    std::shared_ptr<Vst3PluginInstance> slot;
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = channels_.find(channelId);
+        if (it == channels_.end() || !it->second || !it->second->vstSlots[slotIndex]) return false;
+        slot = it->second->vstSlots[slotIndex];
+    }
+    slot->setBypass(bypassed);
     return true;
 }
 
 bool AudioEngine::openVst3Editor(int32_t channelId, int32_t slotIndex, const std::wstring& title) {
     if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS) return false;
-    std::lock_guard<std::mutex> lk(stateMutex_);
-    auto it = channels_.find(channelId);
-    if (it == channels_.end() || !it->second || !it->second->vstSlots[slotIndex]) return false;
-    return it->second->vstSlots[slotIndex]->openEditor(title);
+    std::shared_ptr<Vst3PluginInstance> slot;
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = channels_.find(channelId);
+        if (it == channels_.end() || !it->second || !it->second->vstSlots[slotIndex]) return false;
+        slot = it->second->vstSlots[slotIndex];
+    }
+    return slot->openEditor(title);
 }
 
 bool AudioEngine::closeVst3Editor(int32_t channelId, int32_t slotIndex) {
     if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS) return false;
-    std::lock_guard<std::mutex> lk(stateMutex_);
-    auto it = channels_.find(channelId);
-    if (it == channels_.end() || !it->second || !it->second->vstSlots[slotIndex]) return false;
-    it->second->vstSlots[slotIndex]->closeEditor();
+    std::shared_ptr<Vst3PluginInstance> slot;
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = channels_.find(channelId);
+        if (it == channels_.end() || !it->second || !it->second->vstSlots[slotIndex]) return false;
+        slot = it->second->vstSlots[slotIndex];
+    }
+    slot->closeEditor();
     return true;
+}
+
+std::string AudioEngine::getVst3StateBase64(int32_t channelId, int32_t slotIndex) {
+    if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS) return {};
+    std::shared_ptr<Vst3PluginInstance> slot;
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = channels_.find(channelId);
+        if (it == channels_.end() || !it->second || !it->second->vstSlots[slotIndex]) return {};
+        slot = it->second->vstSlots[slotIndex];
+    }
+    return slot->getStateBase64();
+}
+
+bool AudioEngine::setVst3StateBase64(int32_t channelId, int32_t slotIndex, const std::string& b64) {
+    if (slotIndex < 0 || slotIndex >= BSS_MAX_VST_SLOTS || b64.empty()) return false;
+    std::shared_ptr<Vst3PluginInstance> slot;
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        auto it = channels_.find(channelId);
+        if (it == channels_.end() || !it->second || !it->second->vstSlots[slotIndex]) return false;
+        slot = it->second->vstSlots[slotIndex];
+    }
+    return slot->setStateBase64(b64);
 }
 
 } // namespace bss

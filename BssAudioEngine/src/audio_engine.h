@@ -58,7 +58,8 @@ struct ChannelNode {
 
     // DSP & VST3
     ChannelDspChain dsp;
-    std::unique_ptr<Vst3PluginInstance> vstSlots[BSS_MAX_VST_SLOTS];
+    std::shared_ptr<Vst3PluginInstance> vstSlots[BSS_MAX_VST_SLOTS];
+    int32_t tailBlocksRemaining = 0;
 
     // Working audio buffer (interleaved stereo float32)
     std::vector<float> audioBuf;
@@ -159,6 +160,8 @@ public:
     bool setVst3Bypass(int32_t channelId, int32_t slotIndex, bool bypassed);
     bool openVst3Editor(int32_t channelId, int32_t slotIndex, const std::wstring& title);
     bool closeVst3Editor(int32_t channelId, int32_t slotIndex);
+    std::string getVst3StateBase64(int32_t channelId, int32_t slotIndex);
+    bool setVst3StateBase64(int32_t channelId, int32_t slotIndex, const std::string& b64);
 
 private:
     static uint64_t cellKey(int32_t chId, int32_t mixId) {

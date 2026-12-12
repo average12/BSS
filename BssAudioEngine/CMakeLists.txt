@@ -101,6 +101,8 @@ target_link_libraries(BssAudioEngine PRIVATE
     runtimeobject
     psapi
     user32
+    gdi32
+    shell32
     ws2_32
 )
 
@@ -110,6 +112,7 @@ add_executable(BssEngineTests
     src/dsp_chain.cpp
     src/neural_denoiser.cpp
     src/resampler.cpp
+    src/vst3_host.cpp
 )
 target_include_directories(BssEngineTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -120,11 +123,12 @@ target_compile_definitions(BssEngineTests PRIVATE
     _UNICODE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
+    _CRT_SECURE_NO_WARNINGS
 )
 if(MSVC)
     target_compile_options(BssEngineTests PRIVATE /O2 /arch:AVX2 /fp:fast /W3 /EHsc)
 endif()
-target_link_libraries(BssEngineTests PRIVATE bss_rnnoise)
+target_link_libraries(BssEngineTests PRIVATE bss_rnnoise ole32 user32 gdi32 shell32)
 
 # Standalone out-of-process crash-isolated VST3 scanner (Wave Link 3.1 resilience)
 add_executable(BssVstScanner
@@ -145,4 +149,4 @@ target_compile_definitions(BssVstScanner PRIVATE
 if(MSVC)
     target_compile_options(BssVstScanner PRIVATE /O2 /W3 /EHsc)
 endif()
-target_link_libraries(BssVstScanner PRIVATE ole32 user32)
+target_link_libraries(BssVstScanner PRIVATE ole32 user32 gdi32 shell32)

@@ -262,6 +262,8 @@ BSS_API int32_t bss_vst3_remove_from_channel(int32_t channelId, int32_t slotInde
 BSS_API int32_t bss_vst3_set_bypass(int32_t channelId, int32_t slotIndex, int32_t bypassed);
 BSS_API int32_t bss_vst3_open_editor(int32_t channelId, int32_t slotIndex, const wchar_t* windowTitle);
 BSS_API int32_t bss_vst3_close_editor(int32_t channelId, int32_t slotIndex);
+BSS_API int32_t bss_vst3_get_state(int32_t channelId, int32_t slotIndex, char* outBase64, int32_t maxLen);
+BSS_API int32_t bss_vst3_set_state(int32_t channelId, int32_t slotIndex, const char* stateBase64);
 
 #ifdef __cplusplus
 }

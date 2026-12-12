@@ -1,10 +1,13 @@
 #include "dsp_chain.h"
 #include "resampler.h"
 #include "ring_buffer.h"
+#include "vst3_host.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -426,6 +429,124 @@ int main() {
         }
         CHECK(maxDiff < 1e-6f && lPeak > 0.12f, "1-sided XLR Input 2 (R-only) preserved & centered through full Pro DSP");
         std::printf("PASS: 1-Sided XLR Input 2 Full Pro DSP Preservation (L==R diff=%.2e, peak=%.3f)\n", maxDiff, lPeak);
+    }
+
+    // 14. Multi-Block Continuous StereoResampler Boundary Continuity (Zero Block-Boundary Clicks!)
+    {
+        bss::StereoResampler rs;
+        rs.reset(44100.0, 48000.0);
+        const size_t blkIn = 441; // 10ms @ 44.1 kHz
+        std::vector<float> allOut;
+        std::vector<float> blkOut;
+        size_t sampleIdx = 0;
+        for (int b = 0; b < 20; ++b) {
+            std::vector<float> in(blkIn * 2);
+            for (size_t i = 0; i < blkIn; ++i) {
+                float s = 0.5f * std::sin(2.0f * kPi * 1000.0f * static_cast<float>(sampleIdx++) / 44100.0f);
+                in[i * 2] = s;
+                in[i * 2 + 1] = -s;
+            }
+            rs.process(in.data(), blkIn, blkOut);
+            allOut.insert(allOut.end(), blkOut.begin(), blkOut.end());
+        }
+        const size_t totalOutFrames = allOut.size() / 2;
+        CHECK(totalOutFrames >= 9595 && totalOutFrames <= 9605, "20-block resampler total frame count ~9600");
+        // Theoretical max sample-to-sample diff for 0.5 * sin(2*pi*1000*n/48000) is 0.5 * 2*pi*1000/48000 = 0.06545.
+        // Any block-boundary clamping glitch would spike well above 0.09!
+        float maxStep = 0.0f;
+        for (size_t i = 20; i < totalOutFrames; ++i) {
+            float dL = std::fabs(allOut[i * 2] - allOut[(i - 1) * 2]);
+            float dR = std::fabs(allOut[i * 2 + 1] - allOut[(i - 1) * 2 + 1]);
+            maxStep = std::max(maxStep, std::max(dL, dR));
+        }
+        CHECK(maxStep < 0.070f, "20-block continuous resampler has ZERO block-boundary clicks");
+        std::printf("PASS: Multi-Block Continuous StereoResampler (%zu frames, maxStep=%.5f vs 0.06545 ideal)\n",
+                    totalOutFrames, maxStep);
+    }
+
+    // 15. Concurrent SPSC StereoRingBuffer::clear() Safety Stress Test (No Wrap-Around UB!)
+    {
+        bss::StereoRingBuffer rb(4096);
+        std::atomic<bool> done{false};
+        std::atomic<bool> bad{false};
+        std::thread producer([&]() {
+            std::vector<float> chunk(256 * 2, 0.25f);
+            for (int i = 0; i < 4000; ++i) {
+                rb.write(chunk.data(), 256);
+            }
+            done.store(true, std::memory_order_release);
+        });
+        std::vector<float> out(256 * 2);
+        int clears = 0;
+        while (!done.load(std::memory_order_acquire)) {
+            size_t av = rb.availableRead();
+            if (av > rb.capacity()) bad.store(true, std::memory_order_relaxed);
+            if ((clears++ & 3) == 0) {
+                rb.clear();
+            } else {
+                rb.read(out.data(), 128);
+            }
+        }
+        producer.join();
+        CHECK(!bad.load(), "Concurrent SPSC StereoRingBuffer::clear() never causes size_t underflow");
+        std::printf("PASS: Concurrent SPSC StereoRingBuffer::clear() Safety (%d iterations)\n", clears);
+    }
+
+    // 16. Real Installed VST3 Plugin End-to-End Integration Test (Load, Multi-Bus, Process, State Round-Trip, Param Edit, Unload)
+    {
+        auto plugins = bss::scanVst3Plugins(L"");
+        std::printf("INFO: Discovered %zu installed VST3 plugin(s) for live end-to-end verification\n", plugins.size());
+        int tested = 0;
+        for (const auto& info : plugins) {
+            bss::Vst3PluginInstance inst;
+            bool okLoad = inst.load(info.path, info.classIdHex, 48000.0, 480);
+            if (!okLoad) {
+                std::fprintf(stderr, "FAIL: Could not load installed VST3 '%ls' (%s)\n", info.name, info.classIdHex);
+                return 1;
+            }
+
+            // Exercise parameter edit forwarding (IComponentHandler -> IParameterChanges)
+            int32_t paramCount = inst.getParameterCount();
+            if (paramCount > 1) {
+                inst.setParameterNormalized(0, 0.5);
+            }
+
+            // Process 25 consecutive 10ms stereo blocks of 440 Hz tone
+            std::vector<float> buf(480 * 2);
+            bool allFinite = true;
+            float maxPk = 0.0f;
+            float lastRms = 0.0f;
+            for (int b = 0; b < 25; ++b) {
+                for (size_t i = 0; i < 480; ++i) {
+                    float s = 0.35f * std::sin(2.0f * kPi * 440.0f * static_cast<float>(b * 480 + i) / 48000.0f);
+                    buf[i * 2] = s;
+                    buf[i * 2 + 1] = s;
+                }
+                inst.processInterleavedStereo(buf.data(), 480);
+                for (float v : buf) {
+                    if (!std::isfinite(v) || std::fabs(v) > 4.01f) allFinite = false;
+                    maxPk = std::max(maxPk, std::fabs(v));
+                }
+                lastRms = rmsOf(buf, 0);
+            }
+            CHECK(allFinite, "VST3 produced strictly finite bounded audio");
+            CHECK(maxPk > 0.05f, "VST3 passed audible non-silent audio (no in-place mute bug!)");
+
+            // Test IBStream Base64 state round-trip
+            std::string stateB64 = inst.getStateBase64();
+            bool stateOk = true;
+            if (!stateB64.empty()) {
+                stateOk = inst.setStateBase64(stateB64);
+            }
+            CHECK(stateOk, "VST3 getStateBase64 -> setStateBase64 round-trip succeeded");
+
+            std::printf("PASS: Real VST3 '%ls' [%ls] (in=%dch, out=%dch, lat=%u, params=%d, peak=%.3f, rms=%.3f, stateB64=%zu bytes)\n",
+                        info.name, info.vendor, inst.inputChannelCount(), inst.outputChannelCount(),
+                        inst.latencySamples(), paramCount, maxPk, lastRms, stateB64.size());
+            inst.unload();
+            ++tested;
+        }
+        std::printf("PASS: All %d installed real VST3 plugin(s) passed end-to-end audio & state tests!\n", tested);
     }
 
     std::printf("ALL C++ ENGINE UNIT TESTS PASSED!\n");

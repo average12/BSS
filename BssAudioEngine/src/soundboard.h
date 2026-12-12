@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bss_engine_api.h"
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -29,6 +30,9 @@ struct ActiveVoice {
     size_t cursorFrame = 0;
     float volume = 1.0f;
     bool loop = false;
+    bool stopping = false;
+    size_t stopFadeRemaining = 0;
+    size_t stopFadeTotal = 0;
 };
 
 class SoundboardEngine {
@@ -50,7 +54,8 @@ public:
     void renderAdd(float* outInterleavedStereo, size_t frames);
 
     int32_t getStates(BssSoundPadState* outStates, int32_t maxCount);
-    int32_t activeVoiceCount() const;
+    // Lock-free atomic read safe on the real-time audio mixer thread!
+    int32_t activeVoiceCount() const { return activeVoiceCount_.load(std::memory_order_acquire); }
 
 private:
     bool decodeAudioFile(const std::wstring& path, std::vector<float>& outStereo, int targetSampleRate);
@@ -61,6 +66,7 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<int32_t, std::shared_ptr<DecodedSoundPad>> pads_;
     std::vector<ActiveVoice> voices_;
+    std::atomic<int32_t> activeVoiceCount_{0};
 };
 
 } // namespace bss

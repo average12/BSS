@@ -545,8 +545,23 @@ impl AudioController {
         self.last_dirty_at = Instant::now();
     }
 
+    pub fn snapshot_vst3_states(&mut self) {
+        if !self.engine_ready {
+            return;
+        }
+        for ch in &mut self.config.channels {
+            for vst in &mut ch.vst_slots {
+                let s = ffi::vst3_get_state(ch.id, vst.slot_index);
+                if !s.is_empty() {
+                    vst.state_b64 = s;
+                }
+            }
+        }
+    }
+
     pub fn save_now(&mut self) {
         self.save_pending = false;
+        self.snapshot_vst3_states();
         save_config(&self.config);
     }
 
@@ -964,7 +979,15 @@ impl AudioController {
     }
 
     pub fn copy_fx_from(&mut self, ch_id: i32) {
-        if let Some(ch) = self.config.channels.iter().find(|c| c.id == ch_id) {
+        if let Some(ch) = self.config.channels.iter_mut().find(|c| c.id == ch_id) {
+            if self.engine_ready {
+                for vst in &mut ch.vst_slots {
+                    let s = ffi::vst3_get_state(ch.id, vst.slot_index);
+                    if !s.is_empty() {
+                        vst.state_b64 = s;
+                    }
+                }
+            }
             self.copied_dsp = Some(ch.dsp.clone());
             self.copied_vst_slots = Some(ch.vst_slots.clone());
         }
@@ -981,6 +1004,9 @@ impl AudioController {
             ch.vst_slots.clear();
             for slot in vsts {
                 if ffi::vst3_add(ch_id, slot.slot_index, &slot.path, &slot.class_id_hex) {
+                    if !slot.state_b64.is_empty() {
+                        ffi::vst3_set_state(ch_id, slot.slot_index, &slot.state_b64);
+                    }
                     unsafe { bss_vst3_set_bypass(ch_id, slot.slot_index, slot.bypassed as i32) };
                     ch.vst_slots.push(slot);
                 }
@@ -1054,6 +1080,7 @@ impl AudioController {
     }
 
     pub fn reload_engine_settings(&mut self) {
+        self.snapshot_vst3_states();
         let sr = self.config.settings.sample_rate;
         let bf = self.config.settings.buffer_frames;
         unsafe {
@@ -1207,6 +1234,9 @@ pub fn sync_secondary_assets(cfg: &MixerConfig, usb_ok: bool) {
     for ch in &cfg.channels {
         for vst in &ch.vst_slots {
             if ffi::vst3_add(ch.id, vst.slot_index, &vst.path, &vst.class_id_hex) {
+                if !vst.state_b64.is_empty() {
+                    ffi::vst3_set_state(ch.id, vst.slot_index, &vst.state_b64);
+                }
                 unsafe { bss_vst3_set_bypass(ch.id, vst.slot_index, vst.bypassed as i32) };
             }
         }
