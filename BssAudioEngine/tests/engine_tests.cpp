@@ -599,6 +599,127 @@ int main() {
         std::printf("PASS: ASRC Clock-Drift Glide Continuity (%zu frames, maxStep=%.5f vs 0.06545 ideal)\n", totalFrames, maxStep);
     }
 
+    // 18. Lookahead Clipguard Limiter: +6 dB overdriven vocal stays clean (ultra-low THD, zero flat-top clipping!)
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        dsp.setPreferMonoVoice(true);
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.limiterEnabled = 1;
+        p.limiterCeilingDb = -1.0f; // 0.8913 linear
+        p.limiterReleaseMs = 60.0f;
+        dsp.setParams(p);
+
+        const size_t n = 9600; // 200 ms @ 48 kHz
+        const double freq = 200.0;
+        std::vector<float> buf(n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            float s = 1.8f * static_cast<float>(std::sin(2.0 * kPi * freq * static_cast<double>(i) / 48000.0));
+            buf[i * 2] = buf[i * 2 + 1] = s;
+        }
+        for (size_t off = 0; off < n; off += 480) {
+            dsp.process(buf.data() + off * 2, 480);
+        }
+
+        const float pk = peakOf(buf);
+        CHECK(pk <= 0.895f, "lookahead limiter strictly holds -1.0 dB ceiling");
+
+        // Measure THD & flat-top count on settled second half (4800..9600 = 100 ms = exact 20 cycles of 200 Hz)
+        const size_t start = 4800;
+        const size_t len = 4800;
+        double cosSum = 0.0, sinSum = 0.0, totPow = 0.0;
+        int flatPairs = 0;
+        for (size_t i = start; i < start + len; ++i) {
+            const double x = buf[i * 2];
+            const double ang = 2.0 * kPi * freq * static_cast<double>(i) / 48000.0;
+            cosSum += x * std::cos(ang);
+            sinSum += x * std::sin(ang);
+            totPow += x * x;
+            if (i > start && std::fabs(buf[i * 2]) > 0.885f &&
+                std::fabs(buf[i * 2] - buf[(i - 1) * 2]) < 1e-4f) {
+                ++flatPairs;
+            }
+        }
+        const double fundAmp = 2.0 * std::hypot(cosSum, sinSum) / static_cast<double>(len);
+        const double fundPow = 0.5 * fundAmp * fundAmp * static_cast<double>(len);
+        const double harmPow = std::max(0.0, totPow - fundPow);
+        const double thdPct = 100.0 * std::sqrt(harmPow / std::max(fundPow, 1e-12));
+        CHECK(thdPct < 2.0, "lookahead limiter THD < 2% on +6 dB overdriven signal");
+        CHECK(flatPairs == 0, "lookahead limiter produces zero flat-topped clipped samples");
+        std::printf("PASS: Lookahead Clipguard Limiter (+6dB drive -> peak=%.4f, THD=%.2f%%, flat=%d)\n", pk, thdPct, flatPairs);
+    }
+
+    // 19. DeepFilterNet 3 Clean Speech Unity Gain & Noise Reduction (regression test for erb/df threshold bug)
+    {
+        bss::NeuralVoiceDenoiser dn;
+        dn.prepare(48000.0f);
+        dn.setPreferMonoVoice(true);
+
+        // Kick off async DeepFilterNet 3 load and wait up to 4s
+        float warm[480 * 2]{};
+        dn.process(warm, 480, 0.40f);
+        for (int w = 0; w < 400 && !dn.isDeepFilterActive(); ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(dn.isDeepFilterActive(), "DeepFilterNet 3 DLL loaded and activated");
+
+        // Realistic glottal-harmonic speech signal with proper accumulated pitch phase & syllable pauses (1.5s @ 40% Light)
+        const size_t frames = 150 * 480;
+        std::vector<float> speech(frames * 2);
+        double phase = 0.0;
+        for (size_t i = 0; i < frames; ++i) {
+            const float t = static_cast<float>(i) / 48000.0f;
+            // Realistic speech cadence: 180 ms voiced syllable + 70 ms pause
+            const float cyc = std::fmod(t, 0.25f);
+            float env = 0.0f;
+            if (cyc < 0.18f) {
+                const float u = cyc / 0.18f;
+                env = std::sin(kPi * u);
+            }
+            const float f0 = 125.0f + 18.0f * std::sin(2.0f * kPi * 2.1f * t);
+            phase += 2.0 * kPi * static_cast<double>(f0) / 48000.0;
+            // Moving vowel formants (F1: 450..750 Hz, F2: 1100..2100 Hz, F3: 2600 Hz)
+            const float f1 = 600.0f + 150.0f * std::sin(2.0f * kPi * 1.3f * t);
+            const float f2 = 1600.0f + 450.0f * std::cos(2.0f * kPi * 1.9f * t);
+            float v = 0.0f;
+            for (int h = 1; h <= 24; ++h) {
+                const float fh = f0 * static_cast<float>(h);
+                const float w = std::exp(-std::pow((fh - f1) / 140.0f, 2.0f))
+                              + 0.70f * std::exp(-std::pow((fh - f2) / 220.0f, 2.0f))
+                              + 0.35f * std::exp(-std::pow((fh - 2650.0f) / 300.0f, 2.0f));
+                v += w * static_cast<float>(std::sin(phase * static_cast<double>(h)));
+            }
+            const float s = v * env * 0.14f;
+            speech[i * 2] = speech[i * 2 + 1] = s;
+        }
+        const float inRms = rmsOf(speech, 20 * 480);
+        for (size_t off = 0; off < frames; off += 480) {
+            dn.process(speech.data() + off * 2, 480, 0.40f);
+        }
+        const float outRms = rmsOf(speech, 20 * 480);
+        const float gainDb = 20.0f * std::log10(std::max(outRms, 1e-9f) / std::max(inRms, 1e-9f));
+        CHECK(gainDb > -2.5f && gainDb < 1.5f, "DeepFilterNet 3 preserves clean speech unity level (no -12dB drop!)");
+
+        // Feed steady broadband hiss at 85% Studio strength and verify strong noise suppression (>18 dB)
+        const size_t nFrames = 80 * 480;
+        std::vector<float> hiss(nFrames * 2);
+        uint32_t rng = 0x12345678u;
+        for (size_t i = 0; i < nFrames; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const float r = (static_cast<float>((rng >> 8) & 0xFFFFFFu) / 8388608.0f - 1.0f) * 0.04f;
+            hiss[i * 2] = hiss[i * 2 + 1] = r;
+        }
+        const float hissInRms = rmsOf(hiss, 30 * 480);
+        for (size_t off = 0; off < nFrames; off += 480) {
+            dn.process(hiss.data() + off * 2, 480, 0.85f);
+        }
+        const float hissOutRms = rmsOf(hiss, 40 * 480);
+        const float hissAttenDb = 20.0f * std::log10(std::max(hissInRms, 1e-9f) / std::max(hissOutRms, 1e-9f));
+        CHECK(hissAttenDb > 18.0f, "DeepFilterNet 3 strongly suppresses steady broadband noise at 85%");
+        std::printf("PASS: DeepFilterNet 3 Clean Speech & Noise Suppression (cleanGain=%+.2f dB, hissAtten=%.1f dB)\n",
+                    gainDb, hissAttenDb);
+    }
+
     std::printf("ALL C++ ENGINE UNIT TESTS PASSED!\n");
     return 0;
 }

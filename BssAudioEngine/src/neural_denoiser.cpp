@@ -73,21 +73,21 @@ DeepFilterApi& dfApi() {
 }
 
 /// Maps UI Suppression Strength [0.0..1.0] to DeepFilterNet 3's native spectral parameters:
-///  - `attenLimDb`: caps max noise attenuation (6 dB gentle -> 100 dB unlimited neural suppression)
-///  - `postFilterBeta`: suppresses residual background noise between speech harmonics while talking!
+///  - `attenLimDb`: smooth musical curve (40% -> ~16 dB gentle, 50% Light -> ~24 dB, 85% Studio -> ~68 dB, >=92% -> 100 dB unlimited)
+///  - `postFilterBeta`: kept off (0.0) up to 55% for maximum voice transparency, ramping smoothly to 0.020 @ 85% and 0.035 @ 100%
 void mapStrengthToDfParams(float strength, float& outAttenLimDb, float& outPfBeta) {
     const float s = std::clamp(strength, 0.0f, 1.0f);
-    if (s >= 0.90f) {
+    if (s >= 0.92f) {
         outAttenLimDb = 100.0f; // Unlimited: zero noisy dry mixback
     } else {
-        outAttenLimDb = 6.0f + 84.0f * std::pow(s / 0.90f, 1.45f);
+        outAttenLimDb = 4.0f + 76.0f * std::pow(s / 0.92f, 2.2f);
     }
 
-    if (s <= 0.25f) {
+    if (s <= 0.55f) {
         outPfBeta = 0.0f;
     } else {
-        // Ramps smoothly to 0.028 @ 75%, 0.035 @ 85% (studio default), 0.045 @ 100%
-        outPfBeta = 0.045f * std::pow((s - 0.25f) / 0.75f, 1.15f);
+        // Official DF3 default beta=0.020 around Studio 85%, up to 0.035 at Max 100%
+        outPfBeta = 0.035f * std::pow((s - 0.55f) / 0.45f, 1.25f);
     }
 }
 } // namespace

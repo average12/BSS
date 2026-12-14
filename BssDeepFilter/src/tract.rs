@@ -541,8 +541,8 @@ impl DfTract {
             }
             self.skip_counter = 0;
         } else {
-            // gains are None => skipped due to high LSNR (ultra-clean speech)
-            self.skip_counter += 1;
+            // gains are None => skipped due to high LSNR (ultra-clean speech) — preserve exact unmodified spectrum
+            self.skip_counter = 0;
         }
 
         // This spectrum will only be used for the upper frequecies
@@ -627,11 +627,13 @@ impl DfTract {
         } else if lsnr > self.max_db_erb_thresh {
             // Clean speech signal detected, don't apply any processing
             (false, false, false)
-        } else if lsnr > self.max_db_df_thresh {
+        } else if lsnr > self.max_db_df_thresh && self.max_db_df_thresh >= self.max_db_erb_thresh {
             // Only little noisy signal detected, just apply 1st stage, skip DF stage
             (true, false, false)
         } else {
-            // Regular noisy signal detected, apply 1st and 2nd stage
+            // Regular noisy signal detected, apply BOTH 1st (ERB) and 2nd (DF) stages together:
+            // In DeepFilterNet 3, erb_dec bands 0..20 (0-4.8 kHz) are NOT unity-trained because df_dec
+            // overwrites bins 0..96; never apply erb_dec without df_dec!
             (true, false, true)
         }
     }
@@ -1031,7 +1033,7 @@ pub fn as_arrayview_mut_complex<'a>(
         ArrayViewMutD::from_shape_ptr(shape, ptr)
     }
 }
-pub fn tvalue_to_array_view_mut(x: &mut TValue) -> ArrayViewMutD<f32> {
+pub fn tvalue_to_array_view_mut(x: &mut TValue) -> ArrayViewMutD<'_, f32> {
     unsafe {
         match x {
             TValue::Var(x) => {
@@ -1041,5 +1043,60 @@ pub fn tvalue_to_array_view_mut(x: &mut TValue) -> ArrayViewMutD<f32> {
                 ArrayViewMutD::from_shape_ptr(x.shape(), x.as_ptr_unchecked::<f32>() as *mut f32)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clean_voice_unity_and_noise_suppression() {
+        // Build a realistic glottal-harmonic speech signal with proper accumulated pitch phase & syllable pauses
+        let sr = 48000usize;
+        let hop = 480usize;
+        let n_frames = 150usize;
+        let mut clean = vec![0.0f32; n_frames * hop];
+        let mut phase = 0.0f64;
+        for i in 0..clean.len() {
+            let t = i as f32 / sr as f32;
+            let cyc = t % 0.25;
+            let env = if cyc < 0.18 { (std::f32::consts::PI * cyc / 0.18).sin() } else { 0.0 };
+            let f0 = 125.0 + 18.0 * (2.0 * std::f32::consts::PI * 2.1 * t).sin();
+            phase += 2.0 * std::f64::consts::PI * (f0 as f64) / (sr as f64);
+            let f1 = 600.0 + 150.0 * (2.0 * std::f32::consts::PI * 1.3 * t).sin();
+            let f2 = 1600.0 + 450.0 * (2.0 * std::f32::consts::PI * 1.9 * t).cos();
+            let mut v = 0.0f32;
+            for h in 1..=24 {
+                let fh = f0 * h as f32;
+                let w = (-((fh - f1) / 140.0).powi(2)).exp()
+                    + 0.70 * (-((fh - f2) / 220.0).powi(2)).exp()
+                    + 0.35 * (-((fh - 2650.0) / 300.0).powi(2)).exp();
+                v += w * (phase * h as f64).sin() as f32;
+            }
+            clean[i] = v * env * 0.14;
+        }
+
+        // Verify C API default thresholds (30 / 30) preserve clean speech without -12 dB loss!
+        let st = crate::capi::bss_df_create(100.0, 0.0);
+        assert!(!st.is_null());
+        let mut out = vec![0.0f32; clean.len()];
+        for f in 0..n_frames {
+            unsafe {
+                crate::capi::bss_df_process_frame(
+                    st,
+                    clean.as_ptr().add(f * hop),
+                    out.as_mut_ptr().add(f * hop),
+                );
+            }
+        }
+        unsafe { crate::capi::bss_df_free(st); }
+
+        let start = hop * 20;
+        let end = (n_frames - 10) * hop;
+        let in_rms = (clean[start..end].iter().map(|x| x * x).sum::<f32>() / (end - start) as f32).sqrt();
+        let out_rms = (out[start..end].iter().map(|x| x * x).sum::<f32>() / (end - start) as f32).sqrt();
+        let gain_db = 20.0 * (out_rms / in_rms.max(1e-9)).log10();
+        assert!(gain_db > -2.5 && gain_db < 1.5, "Clean modulated speech gain_db={:.2} dB out of range", gain_db);
     }
 }

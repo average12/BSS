@@ -602,8 +602,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use rand::distributions::{Distribution, Uniform};
-
     use super::*;
 
     #[test]
@@ -614,11 +612,11 @@ mod tests {
         let hop = n_fft / 2;
         let nb_bands = 24;
         let state = DFState::new(sr, n_fft, hop, nb_bands, 1);
-        let d = Uniform::new(-1., 1.);
         let mut input = Vec::with_capacity(n_freqs);
-        let mut rng = rand::thread_rng();
-        for _ in 0..(n_freqs) {
-            input.push(Complex32::new(d.sample(&mut rng), d.sample(&mut rng)))
+        for i in 0..n_freqs {
+            let re = ((i as f32) * 0.37).sin();
+            let im = ((i as f32) * 0.73).cos();
+            input.push(Complex32::new(re, im));
         }
         let mut mask = vec![1.; nb_bands];
         mask[3] = 0.3;

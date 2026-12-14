@@ -54,6 +54,16 @@ inline float coeffFromMs(float ms, float sr) {
     return std::exp(-1.0f / (sec * sr));
 }
 
+// C1-continuous soft-knee ceiling guard: 100% linear below 98.5% of ceiling, strictly <= ceiling above
+inline float softCeilingGuard(float x, float ceiling) {
+    const float ax = std::fabs(x);
+    const float knee = ceiling * 0.985f;
+    if (ax <= knee) return x;
+    const float margin = std::max(ceiling - knee, 1e-6f);
+    const float y = knee + margin * std::tanh((ax - knee) / margin);
+    return (x >= 0.0f) ? y : -y;
+}
+
 // Lightweight iterative in-place Radix-2 Cooley-Tukey FFT for demand-driven 1024-pt RTA spectrum
 void radix2Fft(float* re, float* im, int n) {
     // Bit-reversal permutation
@@ -323,7 +333,10 @@ void ChannelDspChain::prepare(float sampleRate) {
     gateEnv_ = 0.0f;
     gateGain_ = 1.0f;
     gateHoldSamples_ = 0;
-    limiterGain_ = 1.0f;
+    limLookaheadSamples_ = std::clamp(static_cast<int>(std::round(0.0015f * sampleRate_)), 16, kLimRingSize - 2);
+    limAtkCoeff_ = coeffFromMs(0.32f, sampleRate_);
+    wasLimiterActive_ = false;
+    resetLimiterState();
 
     std::memset(rtaRing_, 0, sizeof(rtaRing_));
     rtaWriteIdx_ = 0;
@@ -437,12 +450,43 @@ void ChannelDspChain::recalcFiltersLocked() {
     deEssRel_ = coeffFromMs(32.0f, sampleRate_);
     deEssBodyCoeff_ = coeffFromMs(8.0f, sampleRate_);
 
-    // Brickwall Limiter
+    // Lookahead Brickwall Limiter (Clipguard)
     limCeiling_ = dbToLin(std::clamp(active_.limiterCeilingDb, -12.0f, -0.05f));
-    limRelCoeff_ = coeffFromMs(active_.limiterReleaseMs, sampleRate_);
+    limAtkCoeff_ = coeffFromMs(0.32f, sampleRate_);
+    limRelCoeff_ = coeffFromMs(std::clamp(active_.limiterReleaseMs, 15.0f, 500.0f), sampleRate_);
 
     // DeepFilterNet 3 strength
     nsStrength_ = std::clamp(active_.noiseStrength, 0.0f, 1.0f);
+}
+
+void ChannelDspChain::resetLimiterState() {
+    limiterGain_ = 1.0f;
+    std::memset(limDelayL_, 0, sizeof(limDelayL_));
+    std::memset(limDelayR_, 0, sizeof(limDelayR_));
+    limWriteIdx_ = 0;
+    limSampleSeq_ = 0;
+    limDeqHead_ = 0;
+    limDeqTail_ = 0;
+}
+
+inline float ChannelDspChain::updateLimiterWindowPeak(float inPeak) {
+    const uint64_t seq = limSampleSeq_++;
+    const uint64_t win = static_cast<uint64_t>(limLookaheadSamples_);
+    while (limDeqHead_ != limDeqTail_ && limDeqSeq_[limDeqHead_] + win < seq) {
+        limDeqHead_ = (limDeqHead_ + 1) & (kLimRingSize - 1);
+    }
+    while (limDeqHead_ != limDeqTail_) {
+        const int backIdx = (limDeqTail_ - 1) & (kLimRingSize - 1);
+        if (limDeqVal_[backIdx] <= inPeak) {
+            limDeqTail_ = backIdx;
+        } else {
+            break;
+        }
+    }
+    limDeqSeq_[limDeqTail_] = seq;
+    limDeqVal_[limDeqTail_] = inPeak;
+    limDeqTail_ = (limDeqTail_ + 1) & (kLimRingSize - 1);
+    return limDeqVal_[limDeqHead_];
 }
 
 DspTelemetrySnapshot ChannelDspChain::getTelemetry() const {
@@ -603,8 +647,18 @@ void ChannelDspChain::process(float* buf, size_t frames) {
     const bool deEssListen = deEssListen_;
 
     const float limCeiling = limCeiling_;
+    const float limAtkCoeff = limAtkCoeff_;
     const float limRelCoeff = limRelCoeff_;
+    const int limLa = limLookaheadSamples_;
     const float nsStrength = nsStrength_;
+
+    if (doLimiter && !wasLimiterActive_) {
+        resetLimiterState();
+        wasLimiterActive_ = true;
+    } else if (!doLimiter && wasLimiterActive_) {
+        resetLimiterState();
+        wasLimiterActive_ = false;
+    }
 
     float worstCompGr = 0.0f;
     float peakCompInDb = -96.0f;
@@ -869,16 +923,20 @@ void ChannelDspChain::process(float* buf, size_t frames) {
                 compGrSmoothDb_ = 0.0f;
             }
 
-            // 7. Brickwall Limiter (Clipguard)
+            // 7. True 1.5 ms Lookahead Brickwall Limiter (Clipguard — smooth gain anticipation, zero flat-top clipping!)
             if (doLimiter) {
-                const float peak = std::fabs(m);
-                const float desiredGain = (peak > limCeiling) ? (limCeiling / peak) : 1.0f;
-                if (desiredGain < limiterGain_) {
-                    limiterGain_ = desiredGain;
-                } else {
-                    limiterGain_ = limRelCoeff * limiterGain_ + (1.0f - limRelCoeff) * 1.0f;
-                }
-                m = std::clamp(m * limiterGain_, -limCeiling, limCeiling);
+                limDelayL_[limWriteIdx_] = m;
+                limDelayR_[limWriteIdx_] = m;
+                const int readIdx = (limWriteIdx_ + kLimRingSize - limLa) & (kLimRingSize - 1);
+                const float dM = limDelayL_[readIdx];
+                limWriteIdx_ = (limWriteIdx_ + 1) & (kLimRingSize - 1);
+
+                const float windowPeak = updateLimiterWindowPeak(std::fabs(m));
+                const float desiredGain = (windowPeak > limCeiling) ? (limCeiling / windowPeak) : 1.0f;
+                const float lc = (desiredGain < limiterGain_) ? limAtkCoeff : limRelCoeff;
+                limiterGain_ = lc * limiterGain_ + (1.0f - lc) * desiredGain;
+
+                m = softCeilingGuard(dM * limiterGain_, limCeiling);
 
                 if (limiterGain_ < 0.999f) {
                     const float lgr = fastLinToDb(limiterGain_);
@@ -1069,20 +1127,22 @@ void ChannelDspChain::process(float* buf, size_t frames) {
             compGrSmoothDb_ = 0.0f;
         }
 
-        // 7. Brickwall Limiter (Clipguard)
+        // 7. True 1.5 ms Lookahead Brickwall Limiter (Clipguard — smooth gain anticipation, zero flat-top clipping!)
         if (doLimiter) {
-            const float peak = std::max(std::fabs(l), std::fabs(r));
-            const float desiredGain = (peak > limCeiling) ? (limCeiling / peak) : 1.0f;
-            if (desiredGain < limiterGain_) {
-                limiterGain_ = desiredGain;
-            } else {
-                limiterGain_ = limRelCoeff * limiterGain_ + (1.0f - limRelCoeff) * 1.0f;
-            }
-            l *= limiterGain_;
-            r *= limiterGain_;
+            limDelayL_[limWriteIdx_] = l;
+            limDelayR_[limWriteIdx_] = r;
+            const int readIdx = (limWriteIdx_ + kLimRingSize - limLa) & (kLimRingSize - 1);
+            const float dL = limDelayL_[readIdx];
+            const float dR = limDelayR_[readIdx];
+            limWriteIdx_ = (limWriteIdx_ + 1) & (kLimRingSize - 1);
 
-            l = std::clamp(l, -limCeiling, limCeiling);
-            r = std::clamp(r, -limCeiling, limCeiling);
+            const float windowPeak = updateLimiterWindowPeak(std::max(std::fabs(l), std::fabs(r)));
+            const float desiredGain = (windowPeak > limCeiling) ? (limCeiling / windowPeak) : 1.0f;
+            const float lc = (desiredGain < limiterGain_) ? limAtkCoeff : limRelCoeff;
+            limiterGain_ = lc * limiterGain_ + (1.0f - lc) * desiredGain;
+
+            l = softCeilingGuard(dL * limiterGain_, limCeiling);
+            r = softCeilingGuard(dR * limiterGain_, limCeiling);
 
             if (limiterGain_ < 0.999f) {
                 const float lgr = fastLinToDb(limiterGain_);

@@ -105,6 +105,7 @@ private:
     void updateRtaSpectrum();
 
     static constexpr int kMaxLookaheadSamples = 256; // > 5 ms @ 48 kHz
+    static constexpr int kLimRingSize = 128;         // power-of-two ring (> 1.5 ms lookahead @ 48 kHz)
     static constexpr int kRtaFftSize = 1024;
 
     float sampleRate_ = 48000.0f;
@@ -170,10 +171,24 @@ private:
     float deEssLastFilterDb_ = 0.0f;
     int deEssUpdateCounter_ = 0;
 
-    // Brickwall Limiter (Clipguard)
+    // True Transparent Lookahead Brickwall Limiter (Clipguard — 1.5 ms lookahead + O(1) peak deque)
     float limCeiling_ = 0.944f;
+    float limAtkCoeff_ = 0.937f;
     float limRelCoeff_ = 0.9996f;
+    int limLookaheadSamples_ = 72;
     float limiterGain_ = 1.0f;
+    bool wasLimiterActive_ = false;
+    float limDelayL_[kLimRingSize]{};
+    float limDelayR_[kLimRingSize]{};
+    int limWriteIdx_ = 0;
+    uint64_t limSampleSeq_ = 0;
+    uint64_t limDeqSeq_[kLimRingSize]{};
+    float limDeqVal_[kLimRingSize]{};
+    int limDeqHead_ = 0;
+    int limDeqTail_ = 0;
+
+    void resetLimiterState();
+    inline float updateLimiterWindowPeak(float inPeak);
 
     float nsStrength_ = 0.85f;
     bool eqBandActive_[BSS_MAX_EQ_BANDS]{};

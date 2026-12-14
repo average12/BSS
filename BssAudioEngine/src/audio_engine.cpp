@@ -1327,11 +1327,16 @@ void AudioEngine::processAudioBlock(size_t frames) {
             }
             if (mixHasAudio) {
                 measureStereo(mix->mixBuf.data(), frames, mPeakL, mPeakR, mRms);
-                // Only run soft-clipping pass if peak actually exceeds 0.98!
+                // C1-continuous soft-knee safety clipper above 0.98 (zero cliff discontinuity!)
                 if (mPeakL > 0.98f || mPeakR > 0.98f) {
                     float* mb = mix->mixBuf.data();
                     for (size_t i = 0; i < totalFloats; ++i) {
-                        if (std::fabs(mb[i]) > 0.98f) mb[i] = std::tanh(mb[i]);
+                        const float x = mb[i];
+                        const float ax = std::fabs(x);
+                        if (ax > 0.98f) {
+                            const float y = 0.98f + 0.02f * std::tanh((ax - 0.98f) / 0.02f);
+                            mb[i] = (x >= 0.0f) ? y : -y;
+                        }
                     }
                     mPeakL = std::min(mPeakL, 1.0f);
                     mPeakR = std::min(mPeakR, 1.0f);
