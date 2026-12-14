@@ -114,7 +114,9 @@ bool WasapiCaptureStream::start() {
     if (worker_.joinable()) return true;
     stopRequested_.store(false, std::memory_order_release);
     failed_.store(false, std::memory_order_release);
-    ring_.clear();
+    ring_.resetStopped();
+    primed_ = false;
+    needsFadeIn_ = true;
     worker_ = std::thread(&WasapiCaptureStream::threadMain, this);
     return true;
 }
@@ -128,15 +130,79 @@ void WasapiCaptureStream::stop() {
 }
 
 size_t WasapiCaptureStream::readFrames(float* outStereo, size_t frames) {
+    if (!outStereo || frames == 0) return 0;
     const size_t avail = ring_.availableRead();
-    // Guard against latency drift: keep at most ~45ms buffered in capture queue
-    const size_t maxKeep = static_cast<size_t>(engineSampleRate_ * 45 / 1000);
-    if (avail > maxKeep + frames) {
-        ring_.discard(avail - maxKeep);
+    if (avail == 0) {
+        primed_ = false;
+        needsFadeIn_ = true;
+        return 0;
     }
+
+    // 15ms jitter pre-buffer cushion on stream start or underrun recovery:
+    // Absorbs WASAPI 10ms vs QPC mixer 10ms clock phase jitter under heavy GPU/CPU game load
+    // so Process Loopback / mic capture NEVER slams hard zero gaps into game audio!
+    const size_t minPrime = std::max<size_t>(frames, static_cast<size_t>(engineSampleRate_ * 15 / 1000));
+    if (!primed_) {
+        if (avail < minPrime) {
+            return 0;
+        }
+        primed_ = true;
+        needsFadeIn_ = true;
+    }
+
+    // Guard against extreme latency drift (>75ms) with a smooth 64-sample overlap crossfade instead of a hard click!
+    const size_t maxKeep = static_cast<size_t>(engineSampleRate_ * 75 / 1000);
+    float fadeTail[64 * 2]{};
+    size_t crossfadeLen = 0;
+    if (avail > maxKeep + frames) {
+        const size_t excess = avail - (engineSampleRate_ * 30 / 1000);
+        crossfadeLen = std::min<size_t>(64, excess);
+        if (crossfadeLen > 0) {
+            ring_.read(fadeTail, crossfadeLen);
+            if (excess > crossfadeLen) {
+                ring_.discard(excess - crossfadeLen);
+            }
+        }
+    }
+
     const size_t got = ring_.read(outStereo, frames);
+    if (got == 0) {
+        primed_ = false;
+        needsFadeIn_ = true;
+        return 0;
+    }
+
+    if (crossfadeLen > 0) {
+        const size_t n = std::min(crossfadeLen, got);
+        for (size_t i = 0; i < n; ++i) {
+            const float alpha = static_cast<float>(i) / static_cast<float>(n);
+            outStereo[i * 2]     = fadeTail[i * 2]     * (1.0f - alpha) + outStereo[i * 2]     * alpha;
+            outStereo[i * 2 + 1] = fadeTail[i * 2 + 1] * (1.0f - alpha) + outStereo[i * 2 + 1] * alpha;
+        }
+    }
+
+    if (needsFadeIn_) {
+        const size_t fade = std::min<size_t>(got, 48);
+        for (size_t i = 0; i < fade; ++i) {
+            const float g = static_cast<float>(i) / static_cast<float>(fade);
+            outStereo[i * 2] *= g;
+            outStereo[i * 2 + 1] *= g;
+        }
+        needsFadeIn_ = false;
+    }
+
     if (got < frames) {
+        // Smooth 1ms fade-out at tail on partial underrun + zero remainder (zero hard step clicks!)
+        const size_t fade = std::min<size_t>(got, 48);
+        for (size_t i = 0; i < fade; ++i) {
+            const size_t idx = got - fade + i;
+            const float g = 1.0f - static_cast<float>(i) / static_cast<float>(fade);
+            outStereo[idx * 2] *= g;
+            outStereo[idx * 2 + 1] *= g;
+        }
         std::memset(outStereo + got * 2, 0, (frames - got) * 2 * sizeof(float));
+        primed_ = false;
+        needsFadeIn_ = true;
     }
     return got;
 }
@@ -291,11 +357,11 @@ void WasapiCaptureStream::threadMain() {
     ComPtr<IAudioCaptureClient> captureClient;
 
     if (SUCCEEDED(hr) && audioClient && mixFmt && sampleEvent) {
-        // Respect device's native default period (critical for 44.1kHz / USB headset / Bluetooth HFP mics!)
+        // Respect device's native default period with resilient 40ms capture cushion (absorbs heavy GPU/CPU game spikes!)
         REFERENCE_TIME defPeriod = 0, minPeriod = 0;
-        REFERENCE_TIME bufDur = 200000; // 20ms default
+        REFERENCE_TIME bufDur = 400000; // 40ms resilient shared capture buffer
         if (kind_ != CaptureKind::ProcessLoopback && SUCCEEDED(audioClient->GetDevicePeriod(&defPeriod, &minPeriod)) && defPeriod > 0) {
-            bufDur = std::max<REFERENCE_TIME>(200000, defPeriod * 2);
+            bufDur = std::max<REFERENCE_TIME>(400000, defPeriod * 3);
         }
 
         hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags, bufDur, 0, mixFmt, nullptr);

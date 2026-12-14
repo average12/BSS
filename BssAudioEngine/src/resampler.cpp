@@ -19,7 +19,7 @@ void StereoResampler::reset(double srcRate, double dstRate) {
     srcRate_ = srcRate > 100.0 ? srcRate : 48000.0;
     dstRate_ = dstRate > 100.0 ? dstRate : 48000.0;
     ratio_ = srcRate_ / dstRate_;
-    bypass_ = std::fabs(srcRate_ - dstRate_) < 0.5;
+    bypass_ = std::fabs(ratio_ - 1.0) < 1e-6;
     fracPos_ = 1.0;
     std::memset(histL_, 0, sizeof(histL_));
     std::memset(histR_, 0, sizeof(histR_));
@@ -31,8 +31,49 @@ void StereoResampler::setRates(double srcRate, double dstRate) {
         srcRate_ = srcRate > 100.0 ? srcRate : 48000.0;
         dstRate_ = dstRate > 100.0 ? dstRate : 48000.0;
         ratio_ = srcRate_ / dstRate_;
-        bypass_ = std::fabs(srcRate_ - dstRate_) < 0.5;
+        bypass_ = std::fabs(ratio_ - 1.0) < 1e-6;
     }
+}
+
+void StereoResampler::setRatio(double ratio) {
+    ratio_ = std::clamp(ratio, 0.05, 20.0);
+    bypass_ = std::fabs(ratio_ - 1.0) < 1e-6;
+}
+
+void StereoResampler::seedHistory(const float* stereoFrames, size_t frames) {
+    if (!stereoFrames || frames == 0) return;
+    for (int i = 0; i < 3; ++i) {
+        int64_t idx = static_cast<int64_t>(frames) - 3 + i;
+        if (idx < 0) idx = 0;
+        histL_[i] = stereoFrames[idx * 2];
+        histR_[i] = stereoFrames[idx * 2 + 1];
+    }
+    hasHistory_ = true;
+    fracPos_ = 3.0; // Start at in[0] immediately following hist_[2] == prev[N-1]
+}
+
+size_t StereoResampler::flushToBypass(std::vector<float>& outStereo) {
+    outStereo.clear();
+    if (!hasHistory_) {
+        ratio_ = 1.0;
+        bypass_ = true;
+        return 0;
+    }
+    // Emit remaining 1-2 buffered lookahead samples up to hist_[2] so next bypass sample in[0] is continuous
+    double pos = fracPos_;
+    while (pos < 2.95) {
+        const int64_t i1 = std::clamp<int64_t>(static_cast<int64_t>(std::floor(pos)), 0, 2);
+        const int64_t i2 = std::min<int64_t>(i1 + 1, 2);
+        const float t = static_cast<float>(pos - static_cast<double>(i1));
+        outStereo.push_back(histL_[i1] + (histL_[i2] - histL_[i1]) * t);
+        outStereo.push_back(histR_[i1] + (histR_[i2] - histR_[i1]) * t);
+        pos += 1.0;
+    }
+    ratio_ = 1.0;
+    bypass_ = true;
+    hasHistory_ = false;
+    fracPos_ = 1.0;
+    return outStereo.size() / 2;
 }
 
 size_t StereoResampler::process(const float* inStereo, size_t inFrames, std::vector<float>& outStereo) {

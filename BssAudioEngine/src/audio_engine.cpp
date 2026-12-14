@@ -1083,8 +1083,8 @@ void AudioEngine::mixerThreadMain() {
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
         int64_t waitTicks = nextDue.QuadPart - now.QuadPart;
-        if (waitTicks < -blockTicks * 4) {
-            // Resync clock if thread was stalled (e.g., PC woke from sleep)
+        if (waitTicks < -blockTicks * 2) {
+            // Resync clock if thread was stalled (e.g., game shader hitch or PC wake) so we don't burst empty blocks!
             nextDue.QuadPart = now.QuadPart;
             waitTicks = 0;
         }

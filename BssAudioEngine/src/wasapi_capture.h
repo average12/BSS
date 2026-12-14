@@ -45,6 +45,10 @@ private:
     StereoRingBuffer ring_{16384};
     StereoResampler resampler_;
 
+    // Consumer-side (mixer thread) anti-static jitter cushion & crossfade state
+    bool primed_ = false;
+    bool needsFadeIn_ = true;
+
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> failed_{false};

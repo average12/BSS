@@ -549,6 +549,56 @@ int main() {
         std::printf("PASS: All %d installed real VST3 plugin(s) passed end-to-end audio & state tests!\n", tested);
     }
 
+    // 17. ASRC Clock-Drift Glide Transition Continuity (Bypass -> +0.25% -> -0.25% -> Bypass with ZERO clicks!)
+    {
+        bss::StereoResampler rs;
+        rs.reset(48000.0, 48000.0);
+        std::vector<float> allOut;
+        std::vector<float> tmp;
+        size_t sampleIdx = 0;
+        const size_t blk = 480;
+        for (int b = 0; b < 16; ++b) {
+            std::vector<float> in(blk * 2);
+            for (size_t i = 0; i < blk; ++i) {
+                float s = 0.5f * std::sin(2.0f * kPi * 1000.0f * static_cast<float>(sampleIdx++) / 48000.0f);
+                in[i * 2] = s;
+                in[i * 2 + 1] = -s;
+            }
+            if (b < 4) {
+                // Bypass steady state
+                allOut.insert(allOut.end(), in.begin(), in.end());
+                rs.seedHistory(in.data(), blk);
+            } else if (b < 8) {
+                // Engage +0.25% ASRC drift-glide
+                rs.setRatio(1.0025);
+                rs.process(in.data(), blk, tmp);
+                allOut.insert(allOut.end(), tmp.begin(), tmp.end());
+            } else if (b < 12) {
+                // Smoothly swing to -0.25% ASRC drift-glide
+                rs.setRatio(0.9975);
+                rs.process(in.data(), blk, tmp);
+                allOut.insert(allOut.end(), tmp.begin(), tmp.end());
+            } else {
+                // Flush back to zero-copy bypass
+                if (b == 12) {
+                    rs.flushToBypass(tmp);
+                    allOut.insert(allOut.end(), tmp.begin(), tmp.end());
+                }
+                allOut.insert(allOut.end(), in.begin(), in.end());
+            }
+        }
+        const size_t totalFrames = allOut.size() / 2;
+        float maxStep = 0.0f;
+        for (size_t i = 10; i < totalFrames; ++i) {
+            float dL = std::fabs(allOut[i * 2] - allOut[(i - 1) * 2]);
+            float dR = std::fabs(allOut[i * 2 + 1] - allOut[(i - 1) * 2 + 1]);
+            maxStep = std::max(maxStep, std::max(dL, dR));
+        }
+        // Ideal 1kHz @ 48kHz maxStep = 0.5 * 2*pi*1000/48000 = 0.06545; any click/jump would exceed 0.12!
+        CHECK(maxStep < 0.095f, "ASRC Bypass <-> Drift-Glide transitions are click-free");
+        std::printf("PASS: ASRC Clock-Drift Glide Continuity (%zu frames, maxStep=%.5f vs 0.06545 ideal)\n", totalFrames, maxStep);
+    }
+
     std::printf("ALL C++ ENGINE UNIT TESTS PASSED!\n");
     return 0;
 }
