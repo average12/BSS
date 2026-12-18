@@ -328,6 +328,7 @@ pub struct AppSettingsModel {
     #[serde(default)] pub start_minimized: bool,
     #[serde(default)] pub launch_on_startup: bool,
     #[serde(default)] pub compact_mode: bool,
+    #[serde(default)] pub sidebar_collapsed: bool,
     #[serde(default)] pub shrink_mixes_view: bool,
     #[serde(default)] pub vertical_layout: bool,
     #[serde(default)] pub allow_volume_boost: bool,
@@ -350,7 +351,7 @@ impl Default for AppSettingsModel {
             sample_rate: 48000, buffer_frames: 480, silent_sink_device_id: String::new(),
             restore_app_routing_on_exit: true, minimize_to_tray_on_close: true,
             start_minimized: false, launch_on_startup: false, compact_mode: false,
-            shrink_mixes_view: false, vertical_layout: false, allow_volume_boost: false,
+            sidebar_collapsed: false, shrink_mixes_view: false, vertical_layout: false, allow_volume_boost: false,
             auto_rename_virtual_mics: true, smart_switch_enabled: false,
             smart_switch_priority_ids: Vec::new(), hidden_output_device_ids: Vec::new(),
             compact_window_horizontal: true, compact_window_left: -1.0, compact_window_top: -1.0,
@@ -397,6 +398,99 @@ impl MixerConfig {
         });
         self.cells.last_mut().unwrap()
     }
+    pub fn sanitize(&mut self) {
+        let safe_f = |v: f32, def: f32, lo: f32, hi: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { def }
+        };
+
+        // Sample rate & buffer frames
+        if !matches!(self.settings.sample_rate, 44100 | 48000 | 96000) {
+            self.settings.sample_rate = 48000;
+        }
+        self.settings.buffer_frames = self.settings.buffer_frames.clamp(128, 2048);
+
+        self.monitor_volume = safe_f(self.monitor_volume, 1.0, 0.0, 1.5);
+
+        // Ensure mixes is non-empty and monitor_mix_id points to a valid mix
+        if self.mixes.is_empty() {
+            self.mixes.push(MixModel {
+                id: 1,
+                name: "Personal Mix".into(),
+                icon_kind: "Headphones".into(),
+                master_volume: 1.0,
+                muted: false,
+                output_device_ids: if self.monitor_device_id.is_empty() { vec![] } else { vec![self.monitor_device_id.clone()] },
+                mute_hotkey: String::new(),
+                use_usb_virtual_mic: false,
+            });
+        }
+        for m in &mut self.mixes {
+            if m.name.trim().is_empty() { m.name = "Mix".into(); }
+            m.master_volume = safe_f(m.master_volume, 1.0, 0.0, 1.5);
+        }
+        if !self.mixes.iter().any(|m| m.id == self.monitor_mix_id) {
+            self.monitor_mix_id = self.mixes[0].id;
+        }
+
+        // Sanitize channels & DSP parameters (prevents NaN/Inf from breaking biquads/egui painter!)
+        for ch in &mut self.channels {
+            if ch.name.trim().is_empty() { ch.name = "Channel".into(); }
+            ch.master_volume = safe_f(ch.master_volume, 0.85, 0.0, 1.5);
+            ch.dsp.ensure_eight_bands();
+            ch.dsp.gain_db = safe_f(ch.dsp.gain_db, 0.0, -24.0, 24.0);
+            ch.dsp.pan = safe_f(ch.dsp.pan, 0.0, -1.0, 1.0);
+            ch.dsp.high_pass_hz = safe_f(ch.dsp.high_pass_hz, 80.0, 20.0, 250.0);
+            ch.dsp.noise_strength = safe_f(ch.dsp.noise_strength, 0.85, 0.0, 1.0);
+            ch.dsp.gate_threshold_db = safe_f(ch.dsp.gate_threshold_db, -42.0, -80.0, 0.0);
+            ch.dsp.gate_attack_ms = safe_f(ch.dsp.gate_attack_ms, 4.0, 0.5, 100.0);
+            ch.dsp.gate_hold_ms = safe_f(ch.dsp.gate_hold_ms, 120.0, 0.0, 1000.0);
+            ch.dsp.gate_release_ms = safe_f(ch.dsp.gate_release_ms, 180.0, 10.0, 1000.0);
+            ch.dsp.gate_range_db = safe_f(ch.dsp.gate_range_db, -40.0, -80.0, 0.0);
+            for b in &mut ch.dsp.eq_bands {
+                b.frequency_hz = safe_f(b.frequency_hz, 1000.0, 20.0, 20000.0);
+                b.gain_db = safe_f(b.gain_db, 0.0, -15.0, 15.0);
+                b.q = safe_f(b.q, 1.0, 0.2, 24.0);
+            }
+            ch.dsp.comp_threshold_db = safe_f(ch.dsp.comp_threshold_db, -18.0, -60.0, 0.0);
+            ch.dsp.comp_ratio = safe_f(ch.dsp.comp_ratio, 3.0, 1.0, 20.0);
+            ch.dsp.comp_attack_ms = safe_f(ch.dsp.comp_attack_ms, 8.0, 0.5, 100.0);
+            ch.dsp.comp_release_ms = safe_f(ch.dsp.comp_release_ms, 120.0, 10.0, 1000.0);
+            ch.dsp.comp_makeup_db = safe_f(ch.dsp.comp_makeup_db, 0.0, -12.0, 24.0);
+            ch.dsp.comp_knee_db = safe_f(ch.dsp.comp_knee_db, 4.0, 0.0, 12.0);
+            ch.dsp.comp_sc_hpf_hz = safe_f(ch.dsp.comp_sc_hpf_hz, 90.0, 0.0, 300.0);
+            ch.dsp.comp_mix = safe_f(ch.dsp.comp_mix, 1.0, 0.0, 1.0);
+            ch.dsp.comp_lookahead_ms = safe_f(ch.dsp.comp_lookahead_ms, 2.0, 0.0, 5.0);
+            ch.dsp.de_esser_freq_hz = safe_f(ch.dsp.de_esser_freq_hz, 6500.0, 3200.0, 11500.0);
+            ch.dsp.de_esser_thresh_db = safe_f(ch.dsp.de_esser_thresh_db, -24.0, -55.0, 0.0);
+            ch.dsp.de_esser_range_db = safe_f(ch.dsp.de_esser_range_db, 12.0, 1.0, 20.0);
+            ch.dsp.de_esser_bandwidth_q = safe_f(ch.dsp.de_esser_bandwidth_q, 2.0, 0.5, 6.0);
+            ch.dsp.limiter_ceiling_db = safe_f(ch.dsp.limiter_ceiling_db, -0.5, -12.0, -0.05);
+            ch.dsp.limiter_release_ms = safe_f(ch.dsp.limiter_release_ms, 60.0, 15.0, 500.0);
+        }
+
+        for cell in &mut self.cells {
+            cell.volume = safe_f(cell.volume, 0.80, 0.0, 1.5);
+        }
+
+        for pad in &mut self.sound_pads {
+            pad.volume = safe_f(pad.volume, 0.90, 0.0, 2.0);
+            pad.trim_start_sec = safe_f(pad.trim_start_sec, 0.0, 0.0, 3600.0);
+            pad.trim_end_sec = safe_f(pad.trim_end_sec, 0.0, 0.0, 3600.0);
+            if pad.trim_end_sec > 0.0 && pad.trim_start_sec > pad.trim_end_sec {
+                pad.trim_start_sec = (pad.trim_end_sec - 0.05).max(0.0);
+            }
+            pad.fade_in_sec = safe_f(pad.fade_in_sec, 0.0, 0.0, 30.0);
+            pad.fade_out_sec = safe_f(pad.fade_out_sec, 0.0, 0.0, 30.0);
+        }
+
+        // Reconcile next_*_id strictly above existing max IDs (prevents ID collisions!)
+        let max_ch = self.channels.iter().map(|c| c.id).max().unwrap_or(0);
+        let max_mx = self.mixes.iter().map(|m| m.id).max().unwrap_or(0);
+        let max_pd = self.sound_pads.iter().map(|p| p.id).max().unwrap_or(0);
+        self.next_channel_id = self.next_channel_id.max(max_ch + 1).max(1);
+        self.next_mix_id = self.next_mix_id.max(max_mx + 1).max(1);
+        self.next_pad_id = self.next_pad_id.max(max_pd + 1).max(1);
+    }
 }
 
 pub fn config_dir() -> PathBuf {
@@ -414,11 +508,7 @@ pub fn load_config_fast() -> Option<MixerConfig> {
     let path = config_path();
     let txt = std::fs::read_to_string(&path).ok()?;
     let mut cfg: MixerConfig = serde_json::from_str(&txt).ok()?;
-    for ch in &mut cfg.channels {
-        if ch.dsp.eq_bands.len() < 5 {
-            ch.dsp.eq_bands = default_eq_bands();
-        }
-    }
+    cfg.sanitize();
     Some(cfg)
 }
 
@@ -510,10 +600,6 @@ pub fn export_profile(cfg: &MixerConfig, path: &Path) -> Result<(), String> {
 pub fn import_profile(path: &Path) -> Result<MixerConfig, String> {
     let txt = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut cfg: MixerConfig = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
-    for ch in &mut cfg.channels {
-        if ch.dsp.eq_bands.len() < 5 {
-            ch.dsp.eq_bands = default_eq_bands();
-        }
-    }
+    cfg.sanitize();
     Ok(cfg)
 }

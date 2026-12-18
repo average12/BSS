@@ -318,6 +318,7 @@ void ChannelDspChain::prepare(float sampleRate) {
     std::memset(compDelayL_, 0, sizeof(compDelayL_));
     std::memset(compDelayR_, 0, sizeof(compDelayR_));
     compDelayWriteIdx_ = 0;
+    wasCompActive_ = false;
 
     deEssSib1_.reset();
     deEssSib2_.reset();
@@ -329,6 +330,7 @@ void ChannelDspChain::prepare(float sampleRate) {
     deEssGrDb_ = 0.0f;
     deEssLastFilterDb_ = 0.0f;
     deEssUpdateCounter_ = 0;
+    wasDeEssActive_ = false;
 
     gateEnv_ = 0.0f;
     gateGain_ = 1.0f;
@@ -419,11 +421,7 @@ void ChannelDspChain::recalcFiltersLocked() {
         totalMakeupDb += std::clamp(-0.42f * compThresh_ * compSlope_, 0.0f, 18.0f);
     }
     compMakeupLin_ = dbToLin(std::clamp(totalMakeupDb, -12.0f, 30.0f));
-    compMix_ = std::clamp(active_.compMix > 0.0f ? active_.compMix : 1.0f, 0.0f, 1.0f);
-    // Allow explicit 0.0 mix only if lookahead/scHpf indicate pro params are initialized
-    if (active_.compScHpfHz >= 19.0f) {
-        compMix_ = std::clamp(active_.compMix, 0.0f, 1.0f);
-    }
+    compMix_ = std::clamp(active_.compMix, 0.0f, 1.0f);
     const float scHz = std::clamp(active_.compScHpfHz, 0.0f, 300.0f);
     compUseScHpf_ = (scHz > 20.5f);
     if (compUseScHpf_) {
@@ -564,6 +562,13 @@ void ChannelDspChain::process(float* buf, size_t frames) {
     }
 
     if (active_.masterBypass) {
+        wasNsActive_ = false;
+        wasCompActive_ = false;
+        wasDeEssActive_ = false;
+        if (wasLimiterActive_) {
+            resetLimiterState();
+            wasLimiterActive_ = false;
+        }
         telGateGainDb_.store(0.0f, std::memory_order_relaxed);
         telCompGrDb_.store(0.0f, std::memory_order_relaxed);
         telCompInputDb_.store(-96.0f, std::memory_order_relaxed);
@@ -593,6 +598,13 @@ void ChannelDspChain::process(float* buf, size_t frames) {
     const bool doLimiter = active_.limiterEnabled != 0;
 
     if (!doGain && !doNS && !doGate && !doEq && !doComp && !doDeEss && !doLimiter) {
+        wasNsActive_ = false;
+        wasCompActive_ = false;
+        wasDeEssActive_ = false;
+        if (wasLimiterActive_) {
+            resetLimiterState();
+            wasLimiterActive_ = false;
+        }
         telGateGainDb_.store(0.0f, std::memory_order_relaxed);
         telCompGrDb_.store(0.0f, std::memory_order_relaxed);
         telCompInputDb_.store(-96.0f, std::memory_order_relaxed);
@@ -652,6 +664,36 @@ void ChannelDspChain::process(float* buf, size_t frames) {
     const int limLa = limLookaheadSamples_;
     const float nsStrength = nsStrength_;
 
+    if (doComp && !wasCompActive_) {
+        std::memset(compDelayL_, 0, sizeof(compDelayL_));
+        std::memset(compDelayR_, 0, sizeof(compDelayR_));
+        compDelayWriteIdx_ = 0;
+        compRmsSq_ = 0.0f;
+        compGrSmoothDb_ = 0.0f;
+        compScHpf_.reset();
+        wasCompActive_ = true;
+    } else if (!doComp && wasCompActive_) {
+        compGrSmoothDb_ = 0.0f;
+        wasCompActive_ = false;
+    }
+    if (doDeEss && !wasDeEssActive_) {
+        deEssSib1_.reset();
+        deEssSib2_.reset();
+        deEssBodyLP_.reset();
+        deEssDynFilter_.reset();
+        deEssDynFilter_.setBypass();
+        deEssSibEnv_ = 0.0f;
+        deEssBodyEnv_ = 0.0f;
+        deEssGrDb_ = 0.0f;
+        deEssLastFilterDb_ = 0.0f;
+        deEssUpdateCounter_ = 0;
+        wasDeEssActive_ = true;
+    } else if (!doDeEss && wasDeEssActive_) {
+        deEssGrDb_ = 0.0f;
+        deEssLastFilterDb_ = 0.0f;
+        deEssDynFilter_.setBypass();
+        wasDeEssActive_ = false;
+    }
     if (doLimiter && !wasLimiterActive_) {
         resetLimiterState();
         wasLimiterActive_ = true;

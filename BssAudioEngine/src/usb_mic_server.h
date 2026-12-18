@@ -69,6 +69,8 @@ private:
     void attachWorker(std::shared_ptr<MicSlot> slot);
     void resolveAndBrandEndpoint(std::shared_ptr<MicSlot> slot);
     void notifySinkStateChanged();
+    void spawnTrackedWorker(std::function<void()> fn);
+    void reapCompletedThreadsLocked(std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>>& list);
 
     SessionRouter& router_;
     std::wstring usbipExe_;
@@ -92,7 +94,9 @@ private:
     std::wstring savedPhysicalDefaultRender_;
 
     std::mutex clientThreadsMutex_;
-    std::vector<std::thread> clientThreads_;
+    std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>> clientThreads_;
+    std::mutex workerThreadsMutex_;
+    std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>> workerThreads_;
 };
 
 } // namespace bss

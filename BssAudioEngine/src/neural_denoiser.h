@@ -1,5 +1,6 @@
 #pragma once
 
+#include "resampler.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -90,6 +91,14 @@ private:
     float lastSnrDb_ = 0.0f;
     float vadHoldFrames_ = 18.0f;
     float vadHushGain_ = 1.0f;
+    float smoothWL_ = 0.5f;
+    float smoothWR_ = 0.5f;
+    bool stereoLatched_ = false;
+    bool outFifoPrimed_ = false;
+    StereoResampler inResampler_;
+    StereoResampler outResampler_;
+    std::vector<float> rsInBuf_;
+    std::vector<float> rsOutBuf_;
     std::atomic<bool> preferMonoVoice_{false};
 };
 

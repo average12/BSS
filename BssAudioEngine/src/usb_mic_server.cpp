@@ -126,6 +126,7 @@ struct UsbMicServer::MicSlot {
     std::atomic<bool> active{true};
     std::atomic<bool> attached{false};
     std::atomic<bool> attachInFlight{false};
+    std::atomic<bool> micResetPending{false};
     std::atomic<uint64_t> lastIsoOutTickMs{0};
     std::atomic<uintptr_t> clientSock{~uintptr_t(0)};
 
@@ -229,6 +230,10 @@ struct UsbMicServer::MicSlot {
     }
 
     void readPcm16(uint8_t* dst, size_t bytes, std::vector<float>& scratch) {
+        if (micResetPending.exchange(false, std::memory_order_acquire)) {
+            ring.clear();
+            micNeedsFadeIn = true;
+        }
         if (usbMute.load(std::memory_order_relaxed)) {
             std::memset(dst, 0, bytes);
             return;
@@ -286,8 +291,10 @@ struct UsbMicServer::MicSlot {
         int16_t* out = reinterpret_cast<int16_t*>(dst);
 
         for (size_t i = 0; i < got; ++i) {
-            const float l = std::clamp(scratch[i * 2], -1.0f, 1.0f);
-            const float r = std::clamp(scratch[i * 2 + 1], -1.0f, 1.0f);
+            const float rawL = scratch[i * 2];
+            const float rawR = scratch[i * 2 + 1];
+            const float l = std::isfinite(rawL) ? std::clamp(rawL, -1.0f, 1.0f) : 0.0f;
+            const float r = std::isfinite(rawR) ? std::clamp(rawR, -1.0f, 1.0f) : 0.0f;
             out[i * 2] = static_cast<int16_t>(std::lrintf(l * 32767.0f));
             out[i * 2 + 1] = static_cast<int16_t>(std::lrintf(r * 32767.0f));
         }
@@ -446,11 +453,42 @@ int UsbMicServer::findAttachedPortForBusId(const std::wstring& usbipExe, const s
 
         if (line.rfind("Port ", 0) == 0) {
             currentPort = std::atoi(line.c_str() + 5);
-        } else if (currentPort >= 0 && line.find(needle) != std::string::npos) {
-            return currentPort;
+        } else if (currentPort >= 0) {
+            size_t hit = line.find(needle);
+            if (hit != std::string::npos) {
+                const size_t after = hit + needle.size();
+                // Require exact busId boundary so "1-1" NEVER matches "1-16" or "1-10"!
+                if (after >= line.size() || !std::isdigit(static_cast<unsigned char>(line[after]))) {
+                    return currentPort;
+                }
+            }
         }
     }
     return -1;
+}
+
+void UsbMicServer::reapCompletedThreadsLocked(
+    std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>>& list) {
+    for (auto it = list.begin(); it != list.end();) {
+        if (it->second && it->second->load(std::memory_order_acquire)) {
+            if (it->first.joinable()) it->first.join();
+            it = list.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void UsbMicServer::spawnTrackedWorker(std::function<void()> fn) {
+    std::lock_guard<std::mutex> lk(workerThreadsMutex_);
+    reapCompletedThreadsLocked(workerThreads_);
+    if (stopRequested_.load(std::memory_order_acquire)) return;
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread t([f = std::move(fn), done]() {
+        f();
+        done->store(true, std::memory_order_release);
+    });
+    workerThreads_.emplace_back(std::move(t), std::move(done));
 }
 
 bool UsbMicServer::start() {
@@ -462,7 +500,10 @@ bool UsbMicServer::start() {
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
 
     SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (ls == INVALID_SOCKET) return false;
+    if (ls == INVALID_SOCKET) {
+        WSACleanup();
+        return false;
+    }
 
     BOOL reuse = TRUE;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
@@ -473,6 +514,7 @@ bool UsbMicServer::start() {
 
     if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(ls, 32) != 0) {
         closesocket(ls);
+        WSACleanup();
         return false;
     }
 
@@ -504,18 +546,17 @@ void UsbMicServer::stop() {
         std::lock_guard<std::mutex> lk(slotsMutex_);
         for (auto& [_, slot] : slotsByMix_) {
             slot->active.store(false, std::memory_order_release);
-            uintptr_t cs = slot->clientSock.exchange(~uintptr_t(0), std::memory_order_acq_rel);
+            // Signal shutdown only — handleClientSocket() is the sole owner calling closesocket() after pacerThread joins!
+            uintptr_t cs = slot->clientSock.load(std::memory_order_acquire);
             if (cs != ~uintptr_t(0)) {
                 shutdown(static_cast<SOCKET>(cs), SD_BOTH);
-                closesocket(static_cast<SOCKET>(cs));
             }
         }
         for (auto& [_, slot] : slotsByChannel_) {
             slot->active.store(false, std::memory_order_release);
-            uintptr_t cs = slot->clientSock.exchange(~uintptr_t(0), std::memory_order_acq_rel);
+            uintptr_t cs = slot->clientSock.load(std::memory_order_acquire);
             if (cs != ~uintptr_t(0)) {
                 shutdown(static_cast<SOCKET>(cs), SD_BOTH);
-                closesocket(static_cast<SOCKET>(cs));
             }
         }
     }
@@ -523,11 +564,25 @@ void UsbMicServer::stop() {
     if (acceptThread_.joinable()) acceptThread_.join();
 
     {
-        std::lock_guard<std::mutex> lk(clientThreadsMutex_);
-        for (auto& t : clientThreads_) {
+        std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>> toJoin;
+        {
+            std::lock_guard<std::mutex> lk(workerThreadsMutex_);
+            toJoin.swap(workerThreads_);
+        }
+        for (auto& [t, _] : toJoin) {
             if (t.joinable()) t.join();
         }
-        clientThreads_.clear();
+    }
+
+    {
+        std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>> toJoin;
+        {
+            std::lock_guard<std::mutex> lk(clientThreadsMutex_);
+            toJoin.swap(clientThreads_);
+        }
+        for (auto& [t, _] : toJoin) {
+            if (t.joinable()) t.join();
+        }
     }
 
     {
@@ -588,7 +643,7 @@ bool UsbMicServer::enableForMix(int32_t mixId, const std::wstring& mixName) {
     }
 
     if (needAttach) {
-        std::thread([this, slot]() { attachWorker(slot); }).detach();
+        spawnTrackedWorker([this, slot]() { attachWorker(slot); });
     } else if (slot) {
         // Already attached: live-rename endpoint
         renameForMix(mixId, mixName);
@@ -611,17 +666,16 @@ bool UsbMicServer::disableForMix(int32_t mixId) {
         slot->active.store(false, std::memory_order_release);
         const std::wstring exe = usbipExe_;
         const std::string bid = slot->busId;
-        std::thread([exe, bid, slot]() {
+        spawnTrackedWorker([exe, bid, slot]() {
             int p = findAttachedPortForBusId(exe, bid);
             if (p >= 0) {
                 runHiddenProcess(L"\"" + exe + L"\" detach -p " + std::to_wstring(p), 2500);
             }
-            uintptr_t cs = slot->clientSock.exchange(~uintptr_t(0), std::memory_order_acq_rel);
+            uintptr_t cs = slot->clientSock.load(std::memory_order_acquire);
             if (cs != ~uintptr_t(0)) {
                 shutdown(static_cast<SOCKET>(cs), SD_BOTH);
-                closesocket(static_cast<SOCKET>(cs));
             }
-        }).detach();
+        });
     }
     return true;
 }
@@ -698,7 +752,7 @@ bool UsbMicServer::enableChannelSink(int32_t channelId, const std::wstring& chan
     }
 
     if (needAttach) {
-        std::thread([this, slot]() { attachWorker(slot); }).detach();
+        spawnTrackedWorker([this, slot]() { attachWorker(slot); });
     } else if (slot) {
         renameChannelSink(channelId, channelName);
     }
@@ -720,17 +774,16 @@ bool UsbMicServer::disableChannelSink(int32_t channelId) {
         slot->active.store(false, std::memory_order_release);
         const std::wstring exe = usbipExe_;
         const std::string bid = slot->busId;
-        std::thread([exe, bid, slot]() {
+        spawnTrackedWorker([exe, bid, slot]() {
             int p = findAttachedPortForBusId(exe, bid);
             if (p >= 0) {
                 runHiddenProcess(L"\"" + exe + L"\" detach -p " + std::to_wstring(p), 2500);
             }
-            uintptr_t cs = slot->clientSock.exchange(~uintptr_t(0), std::memory_order_acq_rel);
+            uintptr_t cs = slot->clientSock.load(std::memory_order_acquire);
             if (cs != ~uintptr_t(0)) {
                 shutdown(static_cast<SOCKET>(cs), SD_BOTH);
-                closesocket(static_cast<SOCKET>(cs));
             }
-        }).detach();
+        });
     }
     return true;
 }
@@ -829,12 +882,18 @@ bool UsbMicServer::pullChannelSinkAudio(int32_t channelId, float* dstInterleaved
     size_t crossfadeLen = 0;
     if (avail > 6720) {
         const size_t excess = avail - 1440; // target 30ms
-        crossfadeLen = std::min<size_t>(64, excess);
-        if (crossfadeLen > 0) {
-            slot->ring.read(fadeTail, crossfadeLen);
-            if (excess > crossfadeLen) slot->ring.discard(excess - crossfadeLen);
+        if (engineSampleRate == 48000) {
+            crossfadeLen = std::min<size_t>(64, excess);
+            if (crossfadeLen > 0) {
+                slot->ring.read(fadeTail, crossfadeLen);
+                if (excess > crossfadeLen) slot->ring.discard(excess - crossfadeLen);
+            }
+        } else {
+            slot->ring.discard(excess);
+            slot->sinkNeedsFadeIn = true;
         }
         slot->sinkResampQueue.clear();
+        slot->sinkResampler.reset(48000.0, static_cast<double>(std::max(engineSampleRate, 8000)));
         slot->sinkDriftActive = false;
         avail = slot->ring.availableRead();
     }
@@ -1166,20 +1225,25 @@ void UsbMicServer::attachWorker(std::shared_ptr<MicSlot> slot) {
 
     // Prevent Windows PnP from hijacking the user's default mic or default playback speakers!
     if (!stopRequested_.load(std::memory_order_acquire)) {
-        std::wstring myEp;
+        std::wstring myEp, savedMic, savedRender;
         {
             std::lock_guard<std::mutex> mlk(slot->metaMutex);
             myEp = slot->endpointId;
         }
-        if (!slot->isPlaybackSink && !savedPhysicalDefaultMic_.empty()) {
+        {
+            std::lock_guard<std::mutex> alk(attachMutex_);
+            savedMic = savedPhysicalDefaultMic_;
+            savedRender = savedPhysicalDefaultRender_;
+        }
+        if (!slot->isPlaybackSink && !savedMic.empty()) {
             const std::wstring curDef = router_.getDefaultCaptureEndpointId();
-            if (!myEp.empty() && curDef == myEp && curDef != savedPhysicalDefaultMic_) {
-                router_.setDefaultCaptureEndpoint(savedPhysicalDefaultMic_);
+            if (!myEp.empty() && curDef == myEp && curDef != savedMic) {
+                router_.setDefaultCaptureEndpoint(savedMic);
             }
-        } else if (slot->isPlaybackSink && !savedPhysicalDefaultRender_.empty()) {
+        } else if (slot->isPlaybackSink && !savedRender.empty()) {
             const std::wstring curDef = router_.getDefaultRenderEndpointId();
-            if (!myEp.empty() && curDef == myEp && curDef != savedPhysicalDefaultRender_) {
-                router_.setDefaultRenderEndpoint(savedPhysicalDefaultRender_);
+            if (!myEp.empty() && curDef == myEp && curDef != savedRender) {
+                router_.setDefaultRenderEndpoint(savedRender);
             }
         }
     }
@@ -1234,7 +1298,13 @@ void UsbMicServer::acceptThreadMain() {
         if (c == INVALID_SOCKET) break;
 
         std::lock_guard<std::mutex> lk(clientThreadsMutex_);
-        clientThreads_.emplace_back(&UsbMicServer::handleClientSocket, this, static_cast<uintptr_t>(c));
+        reapCompletedThreadsLocked(clientThreads_);
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::thread t([this, sock = static_cast<uintptr_t>(c), done]() {
+            handleClientSocket(sock);
+            done->store(true, std::memory_order_release);
+        });
+        clientThreads_.emplace_back(std::move(t), std::move(done));
     }
 }
 
@@ -1536,7 +1606,7 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
                         slot->configuration.store(static_cast<uint8_t>(wVal), std::memory_order_relaxed);
                         slot->altSetting1.store(0, std::memory_order_relaxed);
                         if (slot->isPlaybackSink) slot->sinkResetPending.store(true, std::memory_order_release);
-                        else slot->ring.clear();
+                        else slot->micResetPending.store(true, std::memory_order_release);
                         isoClockInit = false;
                         break;
                     case 0x08: inPayload = { slot->configuration.load(std::memory_order_relaxed) }; break;
@@ -1546,7 +1616,7 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
                             const uint8_t oldAlt = slot->altSetting1.exchange(newAlt, std::memory_order_relaxed);
                             if (newAlt == 0) {
                                 if (slot->isPlaybackSink) slot->sinkResetPending.store(true, std::memory_order_release);
-                                else slot->ring.clear();
+                                else slot->micResetPending.store(true, std::memory_order_release);
                             } else if (slot->isPlaybackSink) {
                                 slot->lastIsoOutTickMs.store(GetTickCount64(), std::memory_order_relaxed);
                                 if (oldAlt == 0) notifySinkStateChanged();

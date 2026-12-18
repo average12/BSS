@@ -332,14 +332,14 @@ extern "C" {
 
 pub fn enum_devices() -> Vec<AudioDeviceInfo> {
     let mut raw = vec![BssAudioDeviceInfoRaw::default(); 64];
-    let n = unsafe { bss_enum_devices(raw.as_mut_ptr(), raw.len() as i32) };
-    (0..(n.max(0) as usize)).map(|i| AudioDeviceInfo::from(&raw[i])).collect()
+    let n = (unsafe { bss_enum_devices(raw.as_mut_ptr(), raw.len() as i32) }.max(0) as usize).min(raw.len());
+    (0..n).map(|i| AudioDeviceInfo::from(&raw[i])).collect()
 }
 
 pub fn enum_sessions() -> Vec<AudioSessionInfo> {
     let mut raw = vec![BssAudioSessionInfoRaw::default(); 128];
-    let n = unsafe { bss_enum_sessions(raw.as_mut_ptr(), raw.len() as i32) };
-    (0..(n.max(0) as usize)).map(|i| AudioSessionInfo::from(&raw[i])).collect()
+    let n = (unsafe { bss_enum_sessions(raw.as_mut_ptr(), raw.len() as i32) }.max(0) as usize).min(raw.len());
+    (0..n).map(|i| AudioSessionInfo::from(&raw[i])).collect()
 }
 
 pub fn rename_audio_endpoint(dev_id: &str, desc: &str, iface_brand: &str) -> bool {
@@ -377,9 +377,12 @@ pub fn vst3_add(ch_id: i32, slot: i32, path: &str, cid: &str) -> bool {
 
 pub fn vst3_get_state(ch_id: i32, slot: i32) -> String {
     let mut buf = vec![0u8; 512 * 1024];
-    let n = unsafe { bss_vst3_get_state(ch_id, slot, buf.as_mut_ptr(), buf.len() as i32) };
+    let n = (unsafe { bss_vst3_get_state(ch_id, slot, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize).min(buf.len());
     if n > 0 {
-        buf.truncate(n as usize);
+        buf.truncate(n);
+        if let Some(nul) = buf.iter().position(|&b| b == 0) {
+            buf.truncate(nul);
+        }
         String::from_utf8(buf).unwrap_or_default()
     } else {
         String::new()

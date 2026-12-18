@@ -357,6 +357,7 @@ impl DfTract {
             self.rolling_spec_buf_y
                 .push_back(tensor0(0f32).broadcast_scalar_to_shape(&spec_shape)?);
         }
+        self.rolling_spec_buf_x.clear();
         for _ in 0..self.df_order.max(self.lookahead) {
             self.rolling_spec_buf_x
                 .push_back(tensor0(0f32).broadcast_scalar_to_shape(&spec_shape)?);
@@ -378,6 +379,16 @@ impl DfTract {
         self.erb_buf = TValue::from(Tensor::zero::<f32>(&[ch, 1, 1, self.nb_erb])?);
         self.cplx_buf = TValue::from(Tensor::zero::<f32>(&[ch, 2, 1, self.nb_df])?);
 
+        Ok(())
+    }
+
+    pub fn reset_state(&mut self) -> Result<()> {
+        self.skip_counter = 0;
+        for st in &mut self.df_states {
+            st.reset();
+            st.init_norm_states(self.nb_df);
+        }
+        self.init()?;
         Ok(())
     }
 

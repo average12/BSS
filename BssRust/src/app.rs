@@ -12,8 +12,8 @@ use crate::views::settings::{render_settings_view, SettingsViewState};
 use crate::views::soundboard::{render_soundboard_view, SoundboardViewState};
 use crate::views::TextureCache;
 use crate::win32::{self, HostEvent, SingleInstanceGuard, TrayAndHotkeyHost};
-use egui::{pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Stroke, ViewportBuilder, ViewportCommand, ViewportId};
-use std::sync::mpsc::Receiver;
+use egui::{pos2, vec2, Color32, CornerRadius, IconData, Rect, RichText, Sense, Stroke, ViewportBuilder, ViewportCommand, ViewportId};
+use std::sync::{mpsc::Receiver, Arc};
 use std::time::Duration;
 
 /// Compensates for egui 0.31's `delay.saturating_sub(predicted_dt)` (~16.67 ms) so
@@ -37,15 +37,16 @@ pub struct BssDesktopApp {
     tray_host: TrayAndHotkeyHost,
     ctrl: AudioController,
     tex_cache: TextureCache,
+    app_icon: Option<Arc<IconData>>,
 
     page: NavPage,
     sidebar_collapsed: bool,
     window_visible: bool,
-    dark_titlebar_applied: bool,
+    dark_titlebar_frames: u8,
     really_closing: bool,
     shutdown_done: bool,
     compact_window_open: bool,
-    compact_dark_applied: bool,
+    compact_dark_frames: u8,
     last_compact_horiz: bool,
 
     mixer_state: MixerViewState,
@@ -67,6 +68,7 @@ impl BssDesktopApp {
         bg_rx: Receiver<BgInitResult>,
         start_visible: bool,
         open_mini: bool,
+        app_icon: Option<Arc<IconData>>,
     ) -> Self {
         setup_wave_theme(&cc.egui_ctx);
 
@@ -76,8 +78,10 @@ impl BssDesktopApp {
         let mut ctrl = AudioController::new(cfg, bg_rx);
         win32::set_restore_routes_on_exit(ctrl.config.settings.restore_app_routing_on_exit);
         let init_horiz = ctrl.config.settings.compact_window_horizontal;
+        let init_collapsed = ctrl.config.settings.sidebar_collapsed;
         // Register global hotkeys immediately (so they work at boot even while hidden in tray!)
         tray_host.update_hotkeys(ctrl.collect_hotkey_specs());
+        ctrl.failed_hotkeys = tray_host.failed_hotkey_combos();
         ctrl.hotkeys_dirty = false;
 
         let mut init_page = NavPage::Mixer;
@@ -104,14 +108,15 @@ impl BssDesktopApp {
             tray_host,
             ctrl,
             tex_cache: TextureCache::default(),
+            app_icon,
             page: init_page,
-            sidebar_collapsed: false,
+            sidebar_collapsed: init_collapsed,
             window_visible: start_visible,
-            dark_titlebar_applied: false,
+            dark_titlebar_frames: 2,
             really_closing: false,
             shutdown_done: false,
             compact_window_open: open_mini,
-            compact_dark_applied: false,
+            compact_dark_frames: 2,
             last_compact_horiz: init_horiz,
             mixer_state: MixerViewState::default(),
             flow_state: AudioFlowState::default(),
@@ -124,9 +129,16 @@ impl BssDesktopApp {
         }
     }
 
+    fn close_all_modals(&mut self) {
+        self.inspector_state = None;
+        self.fx_rack_state = None;
+        self.mix_editor_state = None;
+        self.smart_switch_open = false;
+    }
+
     fn show_main_window(&mut self, ctx: &egui::Context) {
         self.window_visible = true;
-        self.dark_titlebar_applied = false;
+        self.dark_titlebar_frames = 2;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -135,6 +147,7 @@ impl BssDesktopApp {
     }
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.ctrl.save_now();
         self.window_visible = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         win32::trim_working_set();
@@ -154,10 +167,10 @@ impl BssDesktopApp {
 
 impl eframe::App for BssDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Apply native Windows 11 dark titlebar once visible
-        if self.window_visible && !self.dark_titlebar_applied {
+        // Apply native Windows 11 dark titlebar once visible (run on first 2 frames to catch newly shown HWNDs)
+        if self.window_visible && self.dark_titlebar_frames > 0 {
             win32::apply_dark_titlebars_for_pid();
-            self.dark_titlebar_applied = true;
+            self.dark_titlebar_frames = self.dark_titlebar_frames.saturating_sub(1);
         }
 
         // Keep tray-exit restore flag in sync with settings
@@ -190,6 +203,11 @@ impl eframe::App for BssDesktopApp {
             self.ctrl.hotkeys_dirty = false;
             let specs = self.ctrl.collect_hotkey_specs();
             self.tray_host.update_hotkeys(specs);
+        }
+        // Keep failed hotkey conflict feedback in sync with tray thread
+        let latest_failed = self.tray_host.failed_hotkey_combos();
+        if latest_failed != self.ctrl.failed_hotkeys {
+            self.ctrl.failed_hotkeys = latest_failed;
         }
 
         // Intercept Window Close -> Minimize to Tray if configured
@@ -254,6 +272,8 @@ impl eframe::App for BssDesktopApp {
                     }
                     if mresp.on_hover_text("Toggle Sidebar").clicked() {
                         self.sidebar_collapsed = !self.sidebar_collapsed;
+                        self.ctrl.config.settings.sidebar_collapsed = self.sidebar_collapsed;
+                        self.ctrl.mark_dirty();
                     }
                     if !self.sidebar_collapsed {
                         let (ir, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
@@ -310,6 +330,11 @@ impl eframe::App for BssDesktopApp {
                             );
                         }
                     }
+                    let resp = if self.sidebar_collapsed {
+                        resp.on_hover_text(label)
+                    } else {
+                        resp
+                    };
                     if resp.clicked() {
                         self.page = p;
                     }
@@ -375,10 +400,12 @@ impl eframe::App for BssDesktopApp {
                     ) {
                         match act {
                             MixerAction::OpenChannelInspector(id) => {
+                                self.close_all_modals();
                                 self.ctrl.ensure_installed_apps_scanned();
                                 self.inspector_state = Some(ChannelInspectorState::new(id));
                             }
                             MixerAction::CreateChannel => {
+                                self.close_all_modals();
                                 self.ctrl.ensure_installed_apps_scanned();
                                 let id = self.ctrl.add_channel(ChannelModel {
                                     id: 0,
@@ -398,22 +425,26 @@ impl eframe::App for BssDesktopApp {
                                 self.inspector_state = Some(ChannelInspectorState::new(id));
                             }
                             MixerAction::OpenFxRack(id) => {
+                                self.close_all_modals();
                                 self.fx_rack_state = Some(FxRackState::new(id));
                             }
                             MixerAction::OpenMixEditor(id) => {
+                                self.close_all_modals();
                                 self.mix_editor_state = Some(MixEditorState::new(id));
                             }
                             MixerAction::CreateMix => {
+                                self.close_all_modals();
                                 let n = self.ctrl.config.mixes.len() + 1;
                                 let id = self.ctrl.add_mix(format!("Custom Mix {}", n), "Broadcast".into());
                                 self.mix_editor_state = Some(MixEditorState::new(id));
                             }
                             MixerAction::OpenSmartSwitch => {
+                                self.close_all_modals();
                                 self.smart_switch_open = true;
                             }
                             MixerAction::ToggleCompactWindow => {
                                 self.compact_window_open = !self.compact_window_open;
-                                self.compact_dark_applied = false;
+                                self.compact_dark_frames = 2;
                                 self.last_compact_horiz = self.ctrl.config.settings.compact_window_horizontal;
                             }
                         }
@@ -424,13 +455,34 @@ impl eframe::App for BssDesktopApp {
                 NavPage::Settings => render_settings_view(ui, &mut self.ctrl, &mut self.settings_state),
             });
 
-        // --- Modal Windows ---
+        // --- Modal Windows (with dimmed backdrop scrim + Esc dismissal when not recording a hotkey) ---
+        let any_modal = self.inspector_state.is_some()
+            || self.fx_rack_state.is_some()
+            || self.mix_editor_state.is_some()
+            || self.smart_switch_open;
+        let esc_pressed = any_modal
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        if any_modal {
+            draw_modal_backdrop(ctx);
+        }
+
         if let Some(mut st) = self.inspector_state.take() {
             let mut open = true;
-            if let Some(InspectorAction::OpenFullFxRack(ch_id)) =
-                render_channel_inspector_modal(ctx, &mut self.ctrl, &mut st, &mut self.tex_cache, &mut open)
-            {
-                self.fx_rack_state = Some(FxRackState::new(ch_id));
+            if esc_pressed && !st.recording_hotkey {
+                if st.app_picker_open {
+                    st.app_picker_open = false;
+                } else {
+                    open = false;
+                }
+            }
+            if open {
+                if let Some(InspectorAction::OpenFullFxRack(ch_id)) =
+                    render_channel_inspector_modal(ctx, &mut self.ctrl, &mut st, &mut self.tex_cache, &mut open)
+                {
+                    self.fx_rack_state = Some(FxRackState::new(ch_id));
+                }
             }
             if open {
                 self.inspector_state = Some(st);
@@ -438,7 +490,7 @@ impl eframe::App for BssDesktopApp {
         }
 
         if let Some(mut st) = self.fx_rack_state.take() {
-            let mut open = true;
+            let mut open = !esc_pressed;
             render_fx_rack_modal(ctx, &mut self.ctrl, &mut st, &mut open);
             if open {
                 self.fx_rack_state = Some(st);
@@ -446,16 +498,20 @@ impl eframe::App for BssDesktopApp {
         }
 
         if let Some(mut st) = self.mix_editor_state.take() {
-            let mut open = true;
-            render_mix_editor_modal(ctx, &mut self.ctrl, &mut st, &mut open);
+            let mut open = !(esc_pressed && !st.recording_hotkey);
+            if open {
+                render_mix_editor_modal(ctx, &mut self.ctrl, &mut st, &mut open);
+            }
             if open {
                 self.mix_editor_state = Some(st);
             }
         }
 
         if self.smart_switch_open {
-            let mut open = true;
-            render_smart_switch_modal(ctx, &mut self.ctrl, &mut open);
+            let mut open = !esc_pressed;
+            if open {
+                render_smart_switch_modal(ctx, &mut self.ctrl, &mut open);
+            }
             self.smart_switch_open = open;
         }
 
@@ -465,12 +521,15 @@ impl eframe::App for BssDesktopApp {
         }
 
         // --- Adaptive Reactive Repaint Scheduling (smooth active meters, instant pointer input, ~0% idle!) ---
-        if !self.ctrl.engine_ready || self.fx_rack_state.is_some() {
-            // Smooth ~28 FPS during startup or FX Studio live RTA (pointer drags repaint immediately via OS events!)
+        if !self.ctrl.engine_ready || (self.fx_rack_state.is_some() && (self.ctrl.any_meter_active || focused)) {
+            // Smooth ~28 FPS during startup or active FX Studio live RTA (pointer drags repaint immediately via OS events!)
             schedule_paced_repaint(ctx, 36.0);
         } else if self.ctrl.any_meter_active {
             // Focused window: ~28 FPS silky meters. Unfocused (e.g. sitting on 2nd monitor): 15 FPS (cuts UI+GL CPU in half!).
             schedule_paced_repaint(ctx, if focused { 36.0 } else { 66.0 });
+        } else if self.fx_rack_state.is_some() {
+            // FX Studio open but unfocused & silent: light 120ms cadence
+            schedule_paced_repaint(ctx, 120.0);
         } else {
             // Idle silence (all visible meters silent): wake every 250ms (4 Hz) -> ~0.01% UI CPU & ~0% GPU!
             schedule_paced_repaint(ctx, 250.0);
@@ -494,22 +553,47 @@ impl BssDesktopApp {
             self.last_compact_horiz = horiz;
         }
 
+        let mut vb = ViewportBuilder::default()
+            .with_title("Bettter Sound System — Mini")
+            .with_inner_size(sz)
+            .with_min_inner_size(min_sz)
+            .with_always_on_top()
+            .with_resizable(true);
+        if self.ctrl.config.settings.compact_window_left >= 0.0
+            && self.ctrl.config.settings.compact_window_top >= 0.0
+        {
+            vb = vb.with_position(pos2(
+                self.ctrl.config.settings.compact_window_left as f32,
+                self.ctrl.config.settings.compact_window_top as f32,
+            ));
+        }
+        if let Some(ic) = &self.app_icon {
+            vb = vb.with_icon(ic.clone());
+        }
+
         ctx.show_viewport_immediate(
             vid,
-            ViewportBuilder::default()
-                .with_title("Bettter Sound System — Mini")
-                .with_inner_size(sz)
-                .with_min_inner_size(min_sz)
-                .with_always_on_top()
-                .with_resizable(true),
+            vb,
             |ctx, _class| {
-                if !self.compact_dark_applied {
+                if self.compact_dark_frames > 0 {
                     win32::apply_dark_titlebars_for_pid();
-                    self.compact_dark_applied = true;
+                    self.compact_dark_frames = self.compact_dark_frames.saturating_sub(1);
                 }
                 if orientation_changed {
                     ctx.send_viewport_cmd(ViewportCommand::InnerSize(sz));
                     ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min_sz));
+                }
+                if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                    let nx = outer.min.x as f64;
+                    let ny = outer.min.y as f64;
+                    if nx >= 0.0 && ny >= 0.0
+                        && ((nx - self.ctrl.config.settings.compact_window_left).abs() > 4.0
+                            || (ny - self.ctrl.config.settings.compact_window_top).abs() > 4.0)
+                    {
+                        self.ctrl.config.settings.compact_window_left = nx;
+                        self.ctrl.config.settings.compact_window_top = ny;
+                        self.ctrl.mark_dirty();
+                    }
                 }
                 if ctx.input(|i| i.viewport().close_requested()) {
                     close_req = true;

@@ -1,13 +1,16 @@
 use crate::config::{export_profile, import_profile};
-use crate::controller::{sync_config_to_engine, AudioController};
-use crate::ffi;
+use crate::controller::AudioController;
+use crate::icons::{draw_icon, Icon};
 use crate::theme::*;
+use crate::views::hotkey_recorder_row;
 use crate::win32;
-use egui::{vec2, Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Stroke, Ui};
+use egui::{vec2, Align, CornerRadius, Layout, RichText, ScrollArea, Stroke, Ui};
 
 #[derive(Default)]
 pub struct SettingsViewState {
     pub status_banner: String,
+    pub recording_stop_hotkey: bool,
+    pub recording_cycle_hotkey: bool,
 }
 
 pub fn render_settings_view(
@@ -28,19 +31,23 @@ pub fn render_settings_view(
         // --- 1. Unlimited Virtual Outputs Manager ---
         settings_card(ui, "Virtual Audio Devices (Outputs & Microphones)", |ui| {
             let usb_ok = ctrl.usb_mic_driver_available;
-            let active_mics = unsafe { ffi::bss_usb_mic_active_count() };
-            let active_ch_sinks = unsafe { ffi::bss_usb_ch_active_count() };
+            let active_mics = ctrl.active_usb_mics;
+            let active_ch_sinks = ctrl.active_usb_ch_sinks;
             let total_virt = ctrl.virtual_pairs.len() as i32 + active_mics + active_ch_sinks;
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if !usb_ok {
+                    let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                    draw_icon(ui.painter(), Icon::Alert, ir.center(), 15.0, ACCENT_AMBER);
+                }
                 ui.label(
                     RichText::new(if usb_ok {
                         format!(
-                            "● BSS Virtual Audio Engine READY (WHQL USB/IP UDE + usbaudio.sys) — {} virtual mics + {} channel outputs active ({} total)",
+                            "BSS Virtual Audio Engine READY (WHQL USB/IP UDE + usbaudio.sys) — {} virtual mics + {} channel outputs active ({} total)",
                             active_mics, active_ch_sinks, total_virt
                         )
                     } else {
-                        "⚠ USB/IP UDE driver not detected — click Install Driver below for native BSS Virtual Audio devices.".to_string()
+                        "USB/IP UDE driver not detected — click Install Driver below for native BSS Virtual Audio devices.".to_string()
                     })
                     .size(12.5)
                     .color(if usb_ok { ACCENT_TEAL } else { ACCENT_AMBER }),
@@ -48,7 +55,7 @@ pub fn render_settings_view(
             });
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mut auto_ren = ctrl.config.settings.auto_rename_virtual_mics;
                 if toggle_switch(ui, &mut auto_ren).changed() {
                     ctrl.config.settings.auto_rename_virtual_mics = auto_ren;
@@ -67,10 +74,10 @@ pub fn render_settings_view(
             ui.add_space(6.0);
             for ch in &ctrl.config.channels {
                 if usb_ok && crate::controller::channel_uses_virtual_playback(ch.source_type) {
-                    let ep = ffi::usb_ch_get_endpoint(ch.id);
+                    let ep = ctrl.cached_usb_ch_endpoint(ch.id);
                     ui.label(
                         RichText::new(format!(
-                            "  • {} (BSS Virtual Audio)  →  Channel Output Device (48 kHz Stereo, {})",
+                            "  • {} (BSS Virtual Audio)  ->  Channel Output Device (48 kHz Stereo, {})",
                             ch.name,
                             if ep.is_empty() { "Attaching..." } else { "Online" }
                         ))
@@ -81,10 +88,10 @@ pub fn render_settings_view(
             }
             for m in &ctrl.config.mixes {
                 if m.use_usb_virtual_mic {
-                    let ep = ffi::usb_mic_get_endpoint(m.id);
+                    let ep = ctrl.cached_usb_mic_endpoint(m.id);
                     ui.label(
                         RichText::new(format!(
-                            "  • {} (BSS Virtual Audio)  →  Virtual Microphone (48 kHz Stereo, {})",
+                            "  • {} (BSS Virtual Audio)  ->  Virtual Microphone (48 kHz Stereo, {})",
                             m.name,
                             if ep.is_empty() { "Attaching..." } else { "Online" }
                         ))
@@ -95,7 +102,7 @@ pub fn render_settings_view(
             }
             for vp in &ctrl.virtual_pairs {
                 ui.label(
-                    RichText::new(format!("  • {}  ↔  {} ({})", vp.capture_name, vp.render_name, vp.driver_tag))
+                    RichText::new(format!("  • {}  <->  {} ({})", vp.capture_name, vp.render_name, vp.driver_tag))
                         .size(12.0)
                         .color(TEXT_SECONDARY),
                 );
@@ -107,7 +114,7 @@ pub fn render_settings_view(
         // --- 2. Audio Engine & Performance ---
         settings_card(ui, "Native C++20 AVX2 Audio Engine", |ui| {
             let mut engine_dirty = false;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Sample Rate:");
                 let cur_sr = ctrl.config.settings.sample_rate;
                 egui::ComboBox::from_id_salt("set_sr_combo").selected_text(format!("{} Hz", cur_sr)).width(120.0).show_ui(ui, |ui| {
@@ -119,7 +126,7 @@ pub fn render_settings_view(
                     }
                 });
 
-                ui.add_space(16.0);
+                ui.add_space(12.0);
                 ui.label("Buffer Size:");
                 let cur_bf = ctrl.config.settings.buffer_frames;
                 let lat_ms = cur_bf as f32 * 1000.0 / cur_sr.max(1) as f32;
@@ -158,7 +165,7 @@ pub fn render_settings_view(
                 .color(TEXT_MUTED),
             );
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let drv_ok = ctrl.usb_mic_driver_available;
                 ui.label(RichText::new("Virtual Audio Driver:").size(12.5).strong());
                 ui.label(
@@ -236,21 +243,36 @@ pub fn render_settings_view(
 
         // --- 4. Global Hotkeys & VST3 Folders ---
         settings_card(ui, "Global Hotkeys & VST3 Plugin Paths", |ui| {
-            ui.horizontal(|ui| {
+            let failed = ctrl.failed_hotkeys.clone();
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Stop All Soundboard Pads:");
-                if ui.add(egui::TextEdit::singleline(&mut ctrl.config.settings.stop_all_sounds_hotkey).desired_width(150.0).hint_text("Ctrl+Alt+S")).changed() {
+                let mut stop_hk = ctrl.config.settings.stop_all_sounds_hotkey.clone();
+                if hotkey_recorder_row(ui, &mut stop_hk, &mut state.recording_stop_hotkey, &failed) {
+                    state.recording_cycle_hotkey = false;
+                    ctrl.config.settings.stop_all_sounds_hotkey = stop_hk;
                     ctrl.rebuild_hotkey_map();
                     ctrl.mark_dirty();
                 }
-                ui.add_space(16.0);
+                if state.recording_stop_hotkey {
+                    state.recording_cycle_hotkey = false;
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Cycle Monitored Mix:");
-                if ui.add(egui::TextEdit::singleline(&mut ctrl.config.settings.toggle_monitor_mix_hotkey).desired_width(150.0).hint_text("Ctrl+Alt+M")).changed() {
+                let mut cyc_hk = ctrl.config.settings.toggle_monitor_mix_hotkey.clone();
+                if hotkey_recorder_row(ui, &mut cyc_hk, &mut state.recording_cycle_hotkey, &failed) {
+                    state.recording_stop_hotkey = false;
+                    ctrl.config.settings.toggle_monitor_mix_hotkey = cyc_hk;
                     ctrl.rebuild_hotkey_map();
                     ctrl.mark_dirty();
+                }
+                if state.recording_cycle_hotkey {
+                    state.recording_stop_hotkey = false;
                 }
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Extra VST3 Directories (; separated):");
                 if ui.add(egui::TextEdit::singleline(&mut ctrl.config.settings.extra_vst3_dirs).desired_width(340.0).hint_text(r"D:\Audio\VST3")).changed() {
                     ctrl.mark_dirty();
@@ -262,8 +284,9 @@ pub fn render_settings_view(
 
         // --- 5. Profiles Export / Import ---
         settings_card(ui, "Profiles & Backup", |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Export Profile (.json)...").clicked() {
+                    ctrl.snapshot_vst3_states();
                     if let Some(p) = win32::save_file_dialog("Export Mixer Profile", "JSON Profile (*.json)", "*.json", "bss-profile.json") {
                         match export_profile(&ctrl.config, &p) {
                             Ok(()) => state.status_banner = format!("Exported profile to {}", p.display()),
@@ -275,9 +298,7 @@ pub fn render_settings_view(
                     if let Some(p) = win32::open_file_dialog("Import Mixer Profile", "JSON Profile (*.json)", "*.json") {
                         match import_profile(&p) {
                             Ok(new_cfg) => {
-                                ctrl.config = new_cfg;
-                                sync_config_to_engine(&ctrl.config, &ctrl.devices, ctrl.usb_mic_driver_available);
-                                ctrl.rebuild_hotkey_map();
+                                ctrl.import_profile_config(new_cfg);
                                 ctrl.save_now();
                                 state.status_banner = format!("Imported profile from {}", p.display());
                             }
@@ -293,7 +314,7 @@ pub fn render_settings_view(
 fn settings_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(BG_CARD)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(9))
         .inner_margin(14.0)
         .show(ui, |ui| {

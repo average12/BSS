@@ -36,7 +36,7 @@ pub fn setup_wave_theme(ctx: &egui::Context) {
     let mut vis = Visuals::dark();
     vis.panel_fill = BG_CANVAS;
     vis.window_fill = Color32::from_rgb(0x1C, 0x1C, 0x1C);
-    vis.window_stroke = Stroke::new(1.0, Color32::from_rgb(0x36, 0x36, 0x36));
+    vis.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x36, 0x36, 0x36));
     vis.window_corner_radius = CornerRadius::same(12);
     vis.popup_shadow = egui::epaint::Shadow {
         offset: [0, 6],
@@ -47,29 +47,29 @@ pub fn setup_wave_theme(ctx: &egui::Context) {
     vis.extreme_bg_color = Color32::from_rgb(0x15, 0x15, 0x15);
     vis.faint_bg_color = BG_CARD;
     vis.selection.bg_fill = ACCENT_TEAL_DIM;
-    vis.selection.stroke = Stroke::new(1.0, ACCENT_TEAL);
+    vis.selection.stroke = Stroke::new(1.0_f32, ACCENT_TEAL);
 
     vis.widgets.noninteractive.bg_fill = BG_CARD;
-    vis.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    vis.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    vis.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    vis.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     vis.widgets.noninteractive.corner_radius = CornerRadius::same(7);
 
     vis.widgets.inactive.bg_fill = Color32::from_rgb(0x26, 0x26, 0x26);
     vis.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x26, 0x26, 0x26);
-    vis.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    vis.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x34));
+    vis.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    vis.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x34, 0x34, 0x34));
     vis.widgets.inactive.corner_radius = CornerRadius::same(7);
 
     vis.widgets.hovered.bg_fill = Color32::from_rgb(0x30, 0x30, 0x30);
     vis.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x30, 0x30, 0x30);
-    vis.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    vis.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x46, 0x46, 0x46));
+    vis.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    vis.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x46, 0x46, 0x46));
     vis.widgets.hovered.corner_radius = CornerRadius::same(7);
 
     vis.widgets.active.bg_fill = Color32::from_rgb(0x38, 0x38, 0x38);
     vis.widgets.active.weak_bg_fill = Color32::from_rgb(0x38, 0x38, 0x38);
-    vis.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    vis.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_TEAL);
+    vis.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    vis.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_TEAL);
     vis.widgets.active.corner_radius = CornerRadius::same(7);
 
     ctx.set_visuals(vis);
@@ -116,8 +116,10 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
 }
 
 /// Custom Wave Link 3.5 MeterSlider:
-/// Rounded pill track with real-time audio meter gradient (green -> amber -> red) embedded inside,
-/// mint-teal thumb, drag & click support, scroll-wheel fine adjustment, and double-click reset!
+/// Rounded pill track with real-time 3-zone audio meter (green -> amber -> red) embedded inside,
+/// mint-teal thumb, Shift-drag fine precision, live floating drag readout, scroll-wheel fine adjustment,
+/// and double-click reset to default!
+#[allow(dead_code)]
 pub fn meter_slider(
     ui: &mut Ui,
     value: &mut f32,
@@ -126,13 +128,40 @@ pub fn meter_slider(
     muted: bool,
     width: f32,
 ) -> bool {
-    meter_slider_sized(ui, value, max_val, peak, muted, width, 9.0, 7.2)
+    meter_slider_full(ui, value, max_val, 0.85, peak, muted, width, 9.0, 7.2)
 }
 
+pub fn meter_slider_with_default(
+    ui: &mut Ui,
+    value: &mut f32,
+    max_val: f32,
+    default_val: f32,
+    peak: f32,
+    muted: bool,
+    width: f32,
+) -> bool {
+    meter_slider_full(ui, value, max_val, default_val, peak, muted, width, 9.0, 7.2)
+}
+
+#[allow(dead_code)]
 pub fn meter_slider_sized(
     ui: &mut Ui,
     value: &mut f32,
     max_val: f32,
+    peak: f32,
+    muted: bool,
+    width: f32,
+    track_h: f32,
+    base_thumb_r: f32,
+) -> bool {
+    meter_slider_full(ui, value, max_val, 0.85, peak, muted, width, track_h, base_thumb_r)
+}
+
+pub fn meter_slider_full(
+    ui: &mut Ui,
+    value: &mut f32,
+    max_val: f32,
+    default_val: f32,
     peak: f32,
     muted: bool,
     width: f32,
@@ -147,11 +176,32 @@ pub fn meter_slider_sized(
     let track_l = rect.left() + pad_x;
     let track_r = (rect.right() - pad_x).max(track_l + 4.0);
     let track_w = track_r - track_l;
+    let shift_held = ui.input(|i| i.modifiers.shift);
 
     if resp.double_clicked() {
-        *value = 0.85f32.min(max_val);
+        *value = default_val.clamp(0.0, max_val);
         changed = true;
-    } else if resp.dragged() || resp.clicked() {
+    } else if resp.dragged() {
+        if shift_held {
+            // Fine 0.25x precision dragging when Shift is held
+            let dx = resp.drag_delta().x;
+            if dx.abs() > 0.01 {
+                let delta_v = (dx / track_w) * max_val * 0.25;
+                let new_v = ((*value + delta_v).clamp(0.0, max_val) * 1000.0).round() / 1000.0;
+                if (new_v - *value).abs() > 0.0005 {
+                    *value = new_v;
+                    changed = true;
+                }
+            }
+        } else if let Some(pos) = resp.interact_pointer_pos() {
+            let norm = ((pos.x - track_l) / track_w).clamp(0.0, 1.0);
+            let new_v = (norm * max_val * 1000.0).round() / 1000.0;
+            if (new_v - *value).abs() > 0.0005 {
+                *value = new_v;
+                changed = true;
+            }
+        }
+    } else if resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
             let norm = ((pos.x - track_l) / track_w).clamp(0.0, 1.0);
             let new_v = (norm * max_val * 1000.0).round() / 1000.0;
@@ -163,12 +213,15 @@ pub fn meter_slider_sized(
     } else if resp.hovered() {
         let scroll = ui.input(|i| i.raw_scroll_delta.y);
         if scroll.abs() > 0.1 {
-            let step = if scroll > 0.0 { 0.03 } else { -0.03 };
+            let step_mag = if shift_held { 0.01 } else { 0.03 };
+            let step = if scroll > 0.0 { step_mag } else { -step_mag };
             let new_v = (*value + step).clamp(0.0, max_val);
             if (new_v - *value).abs() > 0.0005 {
                 *value = new_v;
                 changed = true;
             }
+            // Consume vertical scroll so mouse-wheel volume tweaks never jerk the parent ScrollArea!
+            ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
         }
     }
 
@@ -180,20 +233,50 @@ pub fn meter_slider_sized(
         let track_bg = if muted { Color32::from_rgb(0x3B, 0x25, 0x27) } else { Color32::from_rgb(0x31, 0x31, 0x34) };
         p.rect_filled(track_rect, CornerRadius::same(radius), track_bg);
 
-        // Live meter fill (expects pre-smoothed perceptual level 0.0..=1.0!)
+        // Subtle 100% unity tick mark when volume boost (150%) is enabled
+        if max_val > 1.05 {
+            let ux = track_l + (1.0 / max_val) * track_w;
+            p.line_segment(
+                [pos2(ux, track_rect.top() - 2.0), pos2(ux, track_rect.bottom() + 2.0)],
+                Stroke::new(1.0_f32, Color32::from_rgb(0x52, 0x52, 0x5B)),
+            );
+        }
+
+        // Studio 3-zone segmented live meter fill (green 0..72% -> amber 72..90% -> red 90..100%)
         if !muted && peak > 0.003 {
             let level = peak.clamp(0.0, 1.0);
-            let meter_w = track_w * level;
-            if meter_w > 1.5 {
-                let mrect = Rect::from_min_max(track_rect.min, pos2(track_l + meter_w, track_rect.max.y));
-                let col = if level > 0.90 {
-                    ACCENT_RED
-                } else if level > 0.72 {
-                    ACCENT_AMBER
-                } else {
-                    Color32::from_rgb(0x22, 0xC5, 0x5E)
-                };
-                p.rect_filled(mrect, CornerRadius::same(radius), col);
+            let green_end = level.min(0.72);
+            let green_w = track_w * green_end;
+            if green_w > 1.5 {
+                let r_right = if level <= 0.72 { radius } else { 0 };
+                p.rect_filled(
+                    Rect::from_min_max(track_rect.min, pos2(track_l + green_w, track_rect.max.y)),
+                    CornerRadius { nw: radius, sw: radius, ne: r_right, se: r_right },
+                    Color32::from_rgb(0x22, 0xC5, 0x5E),
+                );
+            }
+            if level > 0.72 {
+                let amb_start = track_l + track_w * 0.72;
+                let amb_end = track_l + track_w * level.min(0.90);
+                if amb_end > amb_start + 0.5 {
+                    let r_right = if level <= 0.90 { radius } else { 0 };
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(amb_start, track_rect.min.y), pos2(amb_end, track_rect.max.y)),
+                        CornerRadius { nw: 0, sw: 0, ne: r_right, se: r_right },
+                        ACCENT_AMBER,
+                    );
+                }
+            }
+            if level > 0.90 {
+                let red_start = track_l + track_w * 0.90;
+                let red_end = track_l + track_w * level;
+                if red_end > red_start + 0.5 {
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(red_start, track_rect.min.y), pos2(red_end, track_rect.max.y)),
+                        CornerRadius { nw: 0, sw: 0, ne: radius, se: radius },
+                        ACCENT_RED,
+                    );
+                }
             }
         }
 
@@ -209,13 +292,58 @@ pub fn meter_slider_sized(
         };
         let thumb_r = if resp.hovered() || resp.dragged() { base_thumb_r + 1.1 } else { base_thumb_r };
         p.circle_filled(pos2(tx, cy), thumb_r, thumb_col);
-        p.circle_stroke(pos2(tx, cy), thumb_r, Stroke::new(1.2, Color32::from_rgba_unmultiplied(0, 0, 0, 115)));
+        p.circle_stroke(pos2(tx, cy), thumb_r, Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 115)));
+
+        // Instant floating percentage pill directly above thumb while dragging (zero tooltip delay!)
+        if resp.dragged() {
+            let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("bss_drag_pill")));
+            let txt = format!("{:.0}%", (*value) * 100.0);
+            let pill_rect = Rect::from_center_size(pos2(tx, rect.top() - 12.0), vec2(40.0, 18.0));
+            fg.rect_filled(pill_rect, CornerRadius::same(5), Color32::from_rgb(0x14, 0x16, 0x19));
+            fg.rect_stroke(pill_rect, CornerRadius::same(5), Stroke::new(1.0_f32, ACCENT_TEAL.linear_multiply(0.75)), StrokeKind::Inside);
+            fg.text(pill_rect.center(), egui::Align2::CENTER_CENTER, txt, egui::FontId::proportional(10.5), TEXT_PRIMARY);
+        }
     }
 
-    if resp.hovered() || resp.dragged() {
-        resp.on_hover_text(format!("{:.0}%", (*value) * 100.0));
+    if resp.hovered() && !resp.dragged() {
+        resp.on_hover_text(format!("{:.0}%  (Shift+Drag: fine · Double-click: reset)", (*value) * 100.0));
     }
     changed
+}
+
+/// Crisp red clipping LED indicator (shown whenever channel DSP reports >= -0.04 dBFS peak)
+pub fn draw_clip_led(ui: &mut Ui, clipping: bool) {
+    if !clipping {
+        return;
+    }
+    let (rect, resp) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.circle_filled(rect.center(), 4.5, Color32::from_rgba_unmultiplied(0xE5, 0x53, 0x53, 80));
+        p.circle_filled(rect.center(), 3.0, ACCENT_RED);
+    }
+    resp.on_hover_text("Clipping detected! Lower input trim or enable Clipguard in FX Studio.");
+}
+
+/// Dimmed backdrop scrim drawn behind open modals (blocks stray clicks on mixer faders behind modal)
+pub fn draw_modal_backdrop(ctx: &egui::Context) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("bss_modal_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 130));
+        });
+}
+
+/// Computes an adaptive modal size clamped to the viewport so footers never clip off-screen at 960x580 or 150% DPI.
+pub fn clamp_modal_size(ctx: &egui::Context, ideal: egui::Vec2) -> egui::Vec2 {
+    let scr = ctx.screen_rect().size();
+    vec2(
+        ideal.x.min((scr.x - 36.0).max(320.0)),
+        ideal.y.min((scr.y - 36.0).max(260.0)),
+    )
 }
 
 /// Custom Wave Link Mute Speaker Button
@@ -225,7 +353,7 @@ pub fn mute_button(ui: &mut Ui, muted: bool, size: f32) -> Response {
         let p = ui.painter();
         if muted {
             p.rect_filled(rect, CornerRadius::same(7), Color32::from_rgb(0x47, 0x21, 0x24));
-            p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, Color32::from_rgb(0x9E, 0x3B, 0x41)), StrokeKind::Inside);
+            p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0_f32, Color32::from_rgb(0x9E, 0x3B, 0x41)), StrokeKind::Inside);
         } else if resp.hovered() {
             p.rect_filled(rect, CornerRadius::same(7), Color32::from_rgb(0x30, 0x30, 0x34));
         }
@@ -266,7 +394,7 @@ pub fn draw_category_icon(p: &Painter, kind: &str, c: Pos2, sz: f32, col: Color3
 pub fn draw_badge(p: &Painter, rect: Rect, color: Color32, icon_kind: &str, tex: Option<&egui::TextureHandle>, rounding: u8) {
     if let Some(t) = tex {
         p.image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        p.rect_stroke(rect, CornerRadius::same(rounding), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), StrokeKind::Inside);
+        p.rect_stroke(rect, CornerRadius::same(rounding), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), StrokeKind::Inside);
     } else {
         p.rect_filled(rect, CornerRadius::same(rounding), color);
         draw_category_icon(p, icon_kind, rect.center(), rect.width() * 0.62, Color32::from_rgba_unmultiplied(255, 255, 255, 240));

@@ -6,10 +6,11 @@
 
 namespace {
 std::mutex g_engineMutex;
-std::unique_ptr<bss::AudioEngine> g_engine;
+std::shared_ptr<bss::AudioEngine> g_engine;
 
-bss::AudioEngine* getEngine() {
-    return g_engine.get();
+std::shared_ptr<bss::AudioEngine> getEngine() {
+    std::lock_guard<std::mutex> lk(g_engineMutex);
+    return g_engine;
 }
 
 std::wstring safeWStr(const wchar_t* s) {
@@ -24,29 +25,37 @@ std::string safeCStr(const char* s) {
 extern "C" {
 
 BSS_API int32_t bss_engine_init(int32_t sampleRate, int32_t bufferFrames) {
-    std::lock_guard<std::mutex> lk(g_engineMutex);
-    if (!g_engine) {
-        g_engine = std::make_unique<bss::AudioEngine>();
+    std::shared_ptr<bss::AudioEngine> eng;
+    {
+        std::lock_guard<std::mutex> lk(g_engineMutex);
+        if (!g_engine) {
+            g_engine = std::make_shared<bss::AudioEngine>();
+        }
+        eng = g_engine;
     }
-    return g_engine->init(sampleRate, bufferFrames) ? 1 : 0;
+    return eng->init(sampleRate, bufferFrames) ? 1 : 0;
 }
 
 BSS_API void bss_engine_shutdown() {
-    std::lock_guard<std::mutex> lk(g_engineMutex);
-    if (g_engine) {
-        g_engine->shutdown();
-        g_engine.reset();
+    std::shared_ptr<bss::AudioEngine> old;
+    {
+        std::lock_guard<std::mutex> lk(g_engineMutex);
+        old = std::move(g_engine);
+    }
+    if (old) {
+        old->shutdown();
     }
 }
 
 BSS_API int32_t bss_engine_get_telemetry(BssEngineTelemetry* outTelemetry) {
     if (!outTelemetry) return 0;
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->getTelemetry(*outTelemetry) ? 1 : 0;
 }
 
 BSS_API int32_t bss_enum_devices(BssAudioDeviceInfo* outDevices, int32_t maxDevices) {
-    auto* eng = getEngine();
+    if (!outDevices || maxDevices <= 0) return 0;
+    auto eng = getEngine();
     if (!eng) {
         bss::SessionRouter sr;
         auto devs = sr.enumerateDevices();
@@ -59,43 +68,43 @@ BSS_API int32_t bss_enum_devices(BssAudioDeviceInfo* outDevices, int32_t maxDevi
 }
 
 BSS_API int32_t bss_enum_sessions(BssAudioSessionInfo* outSessions, int32_t maxSessions) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng ? eng->enumSessions(outSessions, maxSessions) : 0;
 }
 
 BSS_API int32_t bss_set_silent_sink_device(const wchar_t* deviceId) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->setSilentSinkDevice(safeWStr(deviceId)) ? 1 : 0;
 }
 
 BSS_API int32_t bss_route_app_to_device(uint32_t processId, const wchar_t* deviceId) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->routeAppToDevice(processId, safeWStr(deviceId)) ? 1 : 0;
 }
 
 BSS_API int32_t bss_restore_all_app_routes() {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     if (!eng) return 0;
     eng->restoreAllAppRoutes();
     return 1;
 }
 
 BSS_API int32_t bss_test_policy_config() {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     if (eng) return eng->testPolicyConfig() ? 1 : 0;
     bss::SessionRouter sr;
     return sr.testPolicyConfigAvailable() ? 1 : 0;
 }
 
 BSS_API int32_t bss_rename_audio_endpoint(const wchar_t* deviceId, const wchar_t* newDeviceDesc, const wchar_t* newInterfaceName) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     if (eng) return eng->renameAudioEndpoint(safeWStr(deviceId), safeWStr(newDeviceDesc), safeWStr(newInterfaceName)) ? 1 : 0;
     bss::SessionRouter sr;
     return sr.renameAudioEndpoint(safeWStr(deviceId), safeWStr(newDeviceDesc), safeWStr(newInterfaceName)) ? 1 : 0;
 }
 
 BSS_API uint64_t bss_get_device_change_seq() {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng ? eng->deviceChangeSeq() : 0;
 }
 
@@ -104,22 +113,22 @@ BSS_API int32_t bss_usb_mic_driver_available() {
 }
 
 BSS_API int32_t bss_usb_mic_enable_for_mix(int32_t mixId, const wchar_t* mixName) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->enableUsbMicForMix(mixId, safeWStr(mixName)) ? 1 : 0;
 }
 
 BSS_API int32_t bss_usb_mic_disable_for_mix(int32_t mixId) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->disableUsbMicForMix(mixId) ? 1 : 0;
 }
 
 BSS_API int32_t bss_usb_mic_rename_for_mix(int32_t mixId, const wchar_t* mixName) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->renameUsbMicForMix(mixId, safeWStr(mixName)) ? 1 : 0;
 }
 
 BSS_API int32_t bss_usb_mic_get_endpoint_id(int32_t mixId, wchar_t* outId, int32_t maxLen) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     if (!eng || !outId || maxLen <= 0) return 0;
     std::wstring ep = eng->getUsbMicEndpointId(mixId);
     if (ep.empty()) {
@@ -134,27 +143,27 @@ BSS_API int32_t bss_usb_mic_get_endpoint_id(int32_t mixId, wchar_t* outId, int32
 }
 
 BSS_API int32_t bss_usb_mic_active_count() {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng ? eng->activeUsbMicCount() : 0;
 }
 
 BSS_API int32_t bss_usb_ch_enable(int32_t channelId, const wchar_t* channelName) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->enableUsbChannelSink(channelId, safeWStr(channelName)) ? 1 : 0;
 }
 
 BSS_API int32_t bss_usb_ch_disable(int32_t channelId) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->disableUsbChannelSink(channelId) ? 1 : 0;
 }
 
 BSS_API int32_t bss_usb_ch_rename(int32_t channelId, const wchar_t* channelName) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->renameUsbChannelSink(channelId, safeWStr(channelName)) ? 1 : 0;
 }
 
 BSS_API int32_t bss_usb_ch_get_endpoint_id(int32_t channelId, wchar_t* outId, int32_t maxLen) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     if (!eng || !outId || maxLen <= 0) return 0;
     std::wstring ep = eng->getUsbChannelSinkEndpointId(channelId);
     if (ep.empty()) {
@@ -169,7 +178,7 @@ BSS_API int32_t bss_usb_ch_get_endpoint_id(int32_t channelId, wchar_t* outId, in
 }
 
 BSS_API int32_t bss_usb_ch_active_count() {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng ? eng->activeUsbChannelSinkCount() : 0;
 }
 
@@ -180,7 +189,7 @@ BSS_API int32_t bss_channel_upsert(
     const wchar_t* processNamesSemicolonSep,
     float masterVolume,
     int32_t muted) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->upsertChannel(
         channelId,
         static_cast<BssChannelSourceType>(sourceType),
@@ -191,17 +200,17 @@ BSS_API int32_t bss_channel_upsert(
 }
 
 BSS_API int32_t bss_channel_remove(int32_t channelId) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->removeChannel(channelId) ? 1 : 0;
 }
 
 BSS_API int32_t bss_channel_set_volume(int32_t channelId, float volume, int32_t muted) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->setChannelVolume(channelId, volume, muted != 0) ? 1 : 0;
 }
 
 BSS_API int32_t bss_channel_set_dsp(int32_t channelId, const BssDspParams* params) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     if (!eng || !params) return 0;
     return eng->setChannelDsp(channelId, *params) ? 1 : 0;
 }
@@ -211,83 +220,83 @@ BSS_API int32_t bss_mix_upsert(
     float masterVolume,
     int32_t muted,
     const wchar_t* outputDeviceIdsSemicolonSep) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->upsertMix(mixId, masterVolume, muted != 0, safeWStr(outputDeviceIdsSemicolonSep)) ? 1 : 0;
 }
 
 BSS_API int32_t bss_mix_remove(int32_t mixId) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->removeMix(mixId) ? 1 : 0;
 }
 
 BSS_API int32_t bss_set_monitor_routing(int32_t monitorMixId, const wchar_t* monitorDeviceId, float monitorVolume, int32_t monitorMuted) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->setMonitorRouting(monitorMixId, safeWStr(monitorDeviceId), monitorVolume, monitorMuted != 0) ? 1 : 0;
 }
 
 BSS_API int32_t bss_matrix_set_cell(int32_t channelId, int32_t mixId, int32_t routed, float volume, int32_t muted) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->setMatrixCell(channelId, mixId, routed != 0, volume, muted != 0) ? 1 : 0;
 }
 
 BSS_API int32_t bss_get_channel_meters(BssChannelMeters* outMeters, int32_t maxCount) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng ? eng->getChannelMeters(outMeters, maxCount) : 0;
 }
 
 BSS_API int32_t bss_get_mix_meters(BssMixMeters* outMeters, int32_t maxCount) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng ? eng->getMixMeters(outMeters, maxCount) : 0;
 }
 
 BSS_API int32_t bss_channel_get_spectrum(int32_t channelId, float* outBinsDb, int32_t binCount) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng ? eng->getChannelSpectrum(channelId, outBinsDb, binCount) : 0;
 }
 
 BSS_API int32_t bss_soundboard_load_pad(int32_t padId, const wchar_t* filePath, float volume, int32_t playMode) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->loadSoundPad(padId, safeWStr(filePath), volume, playMode) ? 1 : 0;
 }
 
 BSS_API int32_t bss_soundboard_load_pad_ex(
     int32_t padId, const wchar_t* filePath, float volume, int32_t playMode,
     float trimStartSec, float trimEndSec, float fadeInSec, float fadeOutSec) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->loadSoundPad(padId, safeWStr(filePath), volume, playMode, trimStartSec, trimEndSec, fadeInSec, fadeOutSec) ? 1 : 0;
 }
 
 BSS_API int32_t bss_soundboard_get_waveform(int32_t padId, float* outPeaks, int32_t peakCount, float* outDurationSec) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng ? eng->getSoundPadWaveform(padId, outPeaks, peakCount, outDurationSec) : 0;
 }
 
 BSS_API int32_t bss_soundboard_unload_pad(int32_t padId) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     if (!eng) return 0;
     eng->unloadSoundPad(padId);
     return 1;
 }
 
 BSS_API int32_t bss_soundboard_trigger(int32_t padId) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->triggerSoundPad(padId) ? 1 : 0;
 }
 
 BSS_API int32_t bss_soundboard_stop_pad(int32_t padId) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     if (!eng) return 0;
     eng->stopSoundPad(padId);
     return 1;
 }
 
 BSS_API void bss_soundboard_stop_all() {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     if (eng) eng->stopAllSoundPads();
 }
 
 BSS_API int32_t bss_soundboard_get_states(BssSoundPadState* outStates, int32_t maxCount) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng ? eng->getSoundPadStates(outStates, maxCount) : 0;
 }
 
@@ -301,32 +310,32 @@ BSS_API int32_t bss_vst3_scan(const wchar_t* extraDirsSemicolonSep, BssVstPlugin
 }
 
 BSS_API int32_t bss_vst3_add_to_channel(int32_t channelId, int32_t slotIndex, const wchar_t* pluginPath, const char* classIdHex) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->addVst3ToChannel(channelId, slotIndex, safeWStr(pluginPath), safeCStr(classIdHex)) ? 1 : 0;
 }
 
 BSS_API int32_t bss_vst3_remove_from_channel(int32_t channelId, int32_t slotIndex) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->removeVst3FromChannel(channelId, slotIndex) ? 1 : 0;
 }
 
 BSS_API int32_t bss_vst3_set_bypass(int32_t channelId, int32_t slotIndex, int32_t bypassed) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->setVst3Bypass(channelId, slotIndex, bypassed != 0) ? 1 : 0;
 }
 
 BSS_API int32_t bss_vst3_open_editor(int32_t channelId, int32_t slotIndex, const wchar_t* windowTitle) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->openVst3Editor(channelId, slotIndex, safeWStr(windowTitle)) ? 1 : 0;
 }
 
 BSS_API int32_t bss_vst3_close_editor(int32_t channelId, int32_t slotIndex) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->closeVst3Editor(channelId, slotIndex) ? 1 : 0;
 }
 
 BSS_API int32_t bss_vst3_get_state(int32_t channelId, int32_t slotIndex, char* outBase64, int32_t maxLen) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     if (!eng || !outBase64 || maxLen <= 0) return 0;
     std::string b64 = eng->getVst3StateBase64(channelId, slotIndex);
     if (b64.empty()) {
@@ -340,7 +349,7 @@ BSS_API int32_t bss_vst3_get_state(int32_t channelId, int32_t slotIndex, char* o
 }
 
 BSS_API int32_t bss_vst3_set_state(int32_t channelId, int32_t slotIndex, const char* stateBase64) {
-    auto* eng = getEngine();
+    auto eng = getEngine();
     return eng && eng->setVst3StateBase64(channelId, slotIndex, safeCStr(stateBase64)) ? 1 : 0;
 }
 

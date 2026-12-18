@@ -3,6 +3,7 @@
 #include "bss_engine_api.h"
 #include "neural_denoiser.h"
 #include <atomic>
+#include <cmath>
 #include <mutex>
 
 namespace bss {
@@ -32,12 +33,16 @@ struct BiquadFilter {
     void setNotch(float sr, float freq, float q);
 
     inline void processMono(float& x) {
-        const double xL = static_cast<double>(x);
-        const double outL = b0 * xL + z1L;
+        const double xL = std::isfinite(x) ? static_cast<double>(x) : 0.0;
+        double outL = b0 * xL + z1L;
         z1L = b1 * xL - a1 * outL + z2L;
         z2L = b2 * xL - a2 * outL;
-        if (std::abs(z1L) < 1e-24) z1L = 0.0;
-        if (std::abs(z2L) < 1e-24) z2L = 0.0;
+        if (!std::isfinite(outL) || !std::isfinite(z1L) || !std::isfinite(z2L)) {
+            outL = z1L = z2L = 0.0;
+        } else {
+            if (std::abs(z1L) < 1e-24) z1L = 0.0;
+            if (std::abs(z2L) < 1e-24) z2L = 0.0;
+        }
         x = static_cast<float>(outL);
     }
 
@@ -47,20 +52,28 @@ struct BiquadFilter {
     }
 
     inline void processStereo(float& l, float& r) {
-        const double xL = static_cast<double>(l);
-        const double outL = b0 * xL + z1L;
+        const double xL = std::isfinite(l) ? static_cast<double>(l) : 0.0;
+        double outL = b0 * xL + z1L;
         z1L = b1 * xL - a1 * outL + z2L;
         z2L = b2 * xL - a2 * outL;
-        if (std::abs(z1L) < 1e-24) z1L = 0.0;
-        if (std::abs(z2L) < 1e-24) z2L = 0.0;
+        if (!std::isfinite(outL) || !std::isfinite(z1L) || !std::isfinite(z2L)) {
+            outL = z1L = z2L = 0.0;
+        } else {
+            if (std::abs(z1L) < 1e-24) z1L = 0.0;
+            if (std::abs(z2L) < 1e-24) z2L = 0.0;
+        }
         l = static_cast<float>(outL);
 
-        const double xR = static_cast<double>(r);
-        const double outR = b0 * xR + z1R;
+        const double xR = std::isfinite(r) ? static_cast<double>(r) : 0.0;
+        double outR = b0 * xR + z1R;
         z1R = b1 * xR - a1 * outR + z2R;
         z2R = b2 * xR - a2 * outR;
-        if (std::abs(z1R) < 1e-24) z1R = 0.0;
-        if (std::abs(z2R) < 1e-24) z2R = 0.0;
+        if (!std::isfinite(outR) || !std::isfinite(z1R) || !std::isfinite(z2R)) {
+            outR = z1R = z2R = 0.0;
+        } else {
+            if (std::abs(z1R) < 1e-24) z1R = 0.0;
+            if (std::abs(z2R) < 1e-24) z2R = 0.0;
+        }
         r = static_cast<float>(outR);
     }
 };
@@ -150,6 +163,7 @@ private:
     float compDelayL_[kMaxLookaheadSamples]{};
     float compDelayR_[kMaxLookaheadSamples]{};
     int compDelayWriteIdx_ = 0;
+    bool wasCompActive_ = false;
 
     // Pro Relative-Sibilance Split-Band De-Esser constants & state
     float deEssThreshLin_ = 0.063f;
@@ -170,6 +184,7 @@ private:
     float deEssGrDb_ = 0.0f;
     float deEssLastFilterDb_ = 0.0f;
     int deEssUpdateCounter_ = 0;
+    bool wasDeEssActive_ = false;
 
     // True Transparent Lookahead Brickwall Limiter (Clipguard — 1.5 ms lookahead + O(1) peak deque)
     float limCeiling_ = 0.944f;

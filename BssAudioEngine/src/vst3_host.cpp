@@ -766,7 +766,8 @@ static LRESULT CALLBACK vst3EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         return TRUE;
     }
     if (msg == WM_CLOSE) {
-        DestroyWindow(hwnd);
+        // Quit the message loop BEFORE destroying HWND so IPlugView::removed() runs with a valid HWND (VST3 spec!)
+        PostQuitMessage(0);
         return 0;
     }
     if (msg == WM_DESTROY) {
@@ -795,8 +796,14 @@ public:
         if (c == 0) delete this;
         return c;
     }
+    void detach() {
+        std::lock_guard<std::mutex> lk(mu_);
+        hwnd_ = nullptr;
+        state_ = nullptr;
+    }
     TResult __stdcall resizeView(IPlugView* view, ViewRect* newSize) override {
-        if (!hwnd_ || !newSize) return kResultFalse;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!hwnd_ || !newSize || !IsWindow(hwnd_)) return kResultFalse;
         const int w = std::max<int>(120, newSize->right - newSize->left);
         const int h = std::max<int>(80, newSize->bottom - newSize->top);
         DWORD style = state_ ? state_->style : WS_OVERLAPPEDWINDOW;
@@ -809,6 +816,7 @@ public:
         return kResultOk;
     }
 private:
+    std::mutex mu_;
     HWND hwnd_ = nullptr;
     EditorWindowState* state_ = nullptr;
     std::atomic<int32> ref_{1};
@@ -901,6 +909,43 @@ bool sehInitDll(InitDllFn fn) {
 }
 void sehExitDll(ExitDllFn fn) {
     __try { if (fn) fn(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// Per-HMODULE InitDll/ExitDll refcount so loading/unloading 2+ instances of the same VST3 DLL
+// never calls ExitDll() while another instance is still active in the audio thread!
+std::mutex g_vst3ModuleMutex;
+std::unordered_map<HMODULE, int> g_vst3ModuleRefs;
+
+void vst3AcquireModuleInit(HMODULE mod, InitDllFn initDll) {
+    if (!mod) return;
+    bool callInit = false;
+    {
+        std::lock_guard<std::mutex> lk(g_vst3ModuleMutex);
+        int& ref = g_vst3ModuleRefs[mod];
+        if (ref == 0) callInit = true;
+        ++ref;
+    }
+    if (callInit && initDll) {
+        sehInitDll(initDll);
+    }
+}
+
+void vst3ReleaseModuleExit(HMODULE mod, ExitDllFn exitDll) {
+    if (!mod) return;
+    bool callExit = false;
+    {
+        std::lock_guard<std::mutex> lk(g_vst3ModuleMutex);
+        auto it = g_vst3ModuleRefs.find(mod);
+        if (it != g_vst3ModuleRefs.end()) {
+            if (--(it->second) <= 0) {
+                g_vst3ModuleRefs.erase(it);
+                callExit = true;
+            }
+        }
+    }
+    if (callExit && exitDll) {
+        sehExitDll(exitDll);
+    }
 }
 IPluginFactory* sehGetFactory(GetPluginFactoryFn fn) {
     __try { return fn ? fn() : nullptr; } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
@@ -1054,9 +1099,12 @@ struct Vst3PluginInstance::Impl {
     vst3abi::SimpleParameterChanges outParamChanges;
     vst3abi::ProcessContext processCtx{};
 
-    // Editor window state
+    // Editor window state (serialized by editorMutex_ + editorStateMutex_ for zero deadlock/UAF!)
+    std::mutex editorMutex_;
+    std::mutex editorStateMutex_;
     std::atomic<bool> editorOpen{false};
-    std::atomic<HWND> editorHwnd{nullptr};
+    std::atomic<bool> editorCloseRequested{false};
+    HWND editorHwnd = nullptr;
     std::thread editorThread;
 };
 
@@ -1071,26 +1119,31 @@ bool Vst3PluginInstance::isEditorOpen() const {
 }
 
 int32_t Vst3PluginInstance::inputChannelCount() const {
-    if (!impl_ || impl_->inBusData.empty()) return 0;
+    std::lock_guard<std::mutex> lk(audioMutex_);
+    if (!loaded_.load(std::memory_order_acquire) || !impl_ || impl_->inBusData.empty()) return 0;
     return impl_->inBusData[0].numChannels;
 }
 
 int32_t Vst3PluginInstance::outputChannelCount() const {
-    if (!impl_ || impl_->outBusData.empty()) return 0;
+    std::lock_guard<std::mutex> lk(audioMutex_);
+    if (!loaded_.load(std::memory_order_acquire) || !impl_ || impl_->outBusData.empty()) return 0;
     return impl_->outBusData[0].numChannels;
 }
 
 uint32_t Vst3PluginInstance::latencySamples() const {
+    std::lock_guard<std::mutex> lk(audioMutex_);
     if (!loaded_.load(std::memory_order_acquire) || !impl_ || !impl_->processor) return 0;
     return vst3abi::sehGetLatency(impl_->processor);
 }
 
 int32_t Vst3PluginInstance::getParameterCount() const {
+    std::lock_guard<std::mutex> lk(audioMutex_);
     if (!loaded_.load(std::memory_order_acquire) || !impl_ || !impl_->controller) return 0;
     return vst3abi::sehGetParamCount(impl_->controller);
 }
 
 bool Vst3PluginInstance::setParameterNormalized(uint32_t paramId, double valueNormalized) {
+    std::lock_guard<std::mutex> lk(audioMutex_);
     if (!loaded_.load(std::memory_order_acquire) || !impl_ || !impl_->compHandler) return false;
     const double clamped = std::clamp(valueNormalized, 0.0, 1.0);
     if (impl_->controller) {
@@ -1118,11 +1171,11 @@ bool Vst3PluginInstance::load(const std::wstring& path, const std::string& class
         FreeLibrary(mod);
         return false;
     }
-    if (initDll) vst3abi::sehInitDll(initDll);
+    vst3abi::vst3AcquireModuleInit(mod, initDll);
 
     auto* factory = vst3abi::sehGetFactory(getFactory);
     if (!factory) {
-        if (exitDll) vst3abi::sehExitDll(exitDll);
+        vst3abi::vst3ReleaseModuleExit(mod, exitDll);
         FreeLibrary(mod);
         return false;
     }
@@ -1145,7 +1198,7 @@ bool Vst3PluginInstance::load(const std::wstring& path, const std::string& class
 
     if (!hasCid) {
         factory->release();
-        if (exitDll) vst3abi::sehExitDll(exitDll);
+        vst3abi::vst3ReleaseModuleExit(mod, exitDll);
         FreeLibrary(mod);
         return false;
     }
@@ -1153,7 +1206,7 @@ bool Vst3PluginInstance::load(const std::wstring& path, const std::string& class
     vst3abi::IComponent* comp = nullptr;
     if (factory->createInstance(cid, reinterpret_cast<const char*>(vst3abi::kIComponentIID), reinterpret_cast<void**>(&comp)) != vst3abi::kResultOk || !comp) {
         factory->release();
-        if (exitDll) vst3abi::sehExitDll(exitDll);
+        vst3abi::vst3ReleaseModuleExit(mod, exitDll);
         FreeLibrary(mod);
         return false;
     }
@@ -1163,7 +1216,7 @@ bool Vst3PluginInstance::load(const std::wstring& path, const std::string& class
         comp->release();
         hostCtx->release();
         factory->release();
-        if (exitDll) vst3abi::sehExitDll(exitDll);
+        vst3abi::vst3ReleaseModuleExit(mod, exitDll);
         FreeLibrary(mod);
         return false;
     }
@@ -1174,7 +1227,7 @@ bool Vst3PluginInstance::load(const std::wstring& path, const std::string& class
         comp->release();
         hostCtx->release();
         factory->release();
-        if (exitDll) vst3abi::sehExitDll(exitDll);
+        vst3abi::vst3ReleaseModuleExit(mod, exitDll);
         FreeLibrary(mod);
         return false;
     }
@@ -1336,9 +1389,11 @@ bool Vst3PluginInstance::load(const std::wstring& path, const std::string& class
 }
 
 void Vst3PluginInstance::unload() {
+    // Mark unloaded BEFORE closing editor so concurrent openEditor() cannot start a new thread!
+    loaded_.store(false, std::memory_order_release);
     closeEditor();
 
-    loaded_.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> edLk(impl_->editorMutex_);
     std::lock_guard<std::mutex> lk(audioMutex_);
 
     if (impl_->processor) {
@@ -1387,13 +1442,13 @@ void Vst3PluginInstance::unload() {
         impl_->hostCtx->release();
         impl_->hostCtx = nullptr;
     }
-    if (impl_->exitDll) {
-        vst3abi::sehExitDll(impl_->exitDll);
-        impl_->exitDll = nullptr;
-    }
     if (impl_->mod) {
+        vst3abi::vst3ReleaseModuleExit(impl_->mod, impl_->exitDll);
+        impl_->exitDll = nullptr;
         FreeLibrary(impl_->mod);
         impl_->mod = nullptr;
+    } else {
+        impl_->exitDll = nullptr;
     }
     impl_->inBusData.clear();
     impl_->outBusData.clear();
@@ -1590,9 +1645,14 @@ void Vst3PluginInstance::processInterleavedStereo(float* interleavedStereo, int3
 }
 
 bool Vst3PluginInstance::openEditor(const std::wstring& title) {
+    std::lock_guard<std::mutex> edLk(impl_->editorMutex_);
     if (!loaded_.load(std::memory_order_acquire) || !impl_->controller) return false;
     if (impl_->editorOpen.load(std::memory_order_acquire)) {
-        HWND hw = impl_->editorHwnd.load(std::memory_order_acquire);
+        HWND hw = nullptr;
+        {
+            std::lock_guard<std::mutex> slk(impl_->editorStateMutex_);
+            hw = impl_->editorHwnd;
+        }
         if (hw && IsWindow(hw)) {
             ShowWindow(hw, SW_RESTORE);
             SetForegroundWindow(hw);
@@ -1600,7 +1660,19 @@ bool Vst3PluginInstance::openEditor(const std::wstring& title) {
         }
     }
 
-    closeEditor();
+    // Join any finished previous editor thread cleanly
+    if (impl_->editorThread.joinable()) {
+        impl_->editorCloseRequested.store(true, std::memory_order_release);
+        HWND hw = nullptr;
+        {
+            std::lock_guard<std::mutex> slk(impl_->editorStateMutex_);
+            hw = impl_->editorHwnd;
+        }
+        if (hw && IsWindow(hw)) PostMessageW(hw, WM_CLOSE, 0, 0);
+        impl_->editorThread.join();
+    }
+
+    impl_->editorCloseRequested.store(false, std::memory_order_release);
     impl_->editorOpen.store(true, std::memory_order_release);
     std::wstring winTitle = title.empty() ? L"VST3 Plugin Editor" : title;
 
@@ -1608,7 +1680,9 @@ bool Vst3PluginInstance::openEditor(const std::wstring& title) {
         OleInitialize(nullptr);
         vst3abi::ensureEditorClassRegistered();
 
-        vst3abi::IPlugView* view = vst3abi::sehCreateView(impl_->controller);
+        vst3abi::IPlugView* view = (!impl_->editorCloseRequested.load(std::memory_order_acquire) && impl_->controller)
+            ? vst3abi::sehCreateView(impl_->controller)
+            : nullptr;
         if (!view) {
             impl_->editorOpen.store(false, std::memory_order_release);
             OleUninitialize();
@@ -1648,25 +1722,42 @@ bool Vst3PluginInstance::openEditor(const std::wstring& title) {
 
         if (hwnd) {
             vst3abi::applyDarkTitlebar(hwnd);
-            impl_->editorHwnd.store(hwnd, std::memory_order_release);
-            auto* frame = new vst3abi::SimplePlugFrame(hwnd, &winState);
-            view->setFrame(frame);
-
-            if (vst3abi::sehAttachView(view, hwnd)) {
-                MSG msg{};
-                while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                    if (!IsWindow(hwnd)) break;
-                }
-                vst3abi::sehRemoveView(view);
-            } else {
-                DestroyWindow(hwnd);
+            bool abortBeforeLoop = false;
+            {
+                std::lock_guard<std::mutex> slk(impl_->editorStateMutex_);
+                impl_->editorHwnd = hwnd;
+                abortBeforeLoop = impl_->editorCloseRequested.load(std::memory_order_acquire);
             }
 
-            view->setFrame(nullptr);
-            frame->release();
-            impl_->editorHwnd.store(nullptr, std::memory_order_release);
+            if (!abortBeforeLoop) {
+                auto* frame = new vst3abi::SimplePlugFrame(hwnd, &winState);
+                view->setFrame(frame);
+
+                if (vst3abi::sehAttachView(view, hwnd)) {
+                    MSG msg{};
+                    while (!impl_->editorCloseRequested.load(std::memory_order_acquire) &&
+                           GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                        if (!IsWindow(hwnd)) break;
+                    }
+                    // VST3 ABI contract: detach plug-in view BEFORE destroying parent HWND!
+                    vst3abi::sehRemoveView(view);
+                }
+
+                view->setFrame(nullptr);
+                frame->detach();
+                frame->release();
+            }
+
+            {
+                std::lock_guard<std::mutex> slk(impl_->editorStateMutex_);
+                impl_->editorHwnd = nullptr;
+            }
+            if (IsWindow(hwnd)) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(hwnd);
+            }
         }
 
         view->release();
@@ -1678,9 +1769,13 @@ bool Vst3PluginInstance::openEditor(const std::wstring& title) {
 }
 
 void Vst3PluginInstance::closeEditor() {
-    HWND hw = impl_->editorHwnd.load(std::memory_order_acquire);
-    if (hw && IsWindow(hw)) {
-        PostMessageW(hw, WM_CLOSE, 0, 0);
+    std::lock_guard<std::mutex> edLk(impl_->editorMutex_);
+    impl_->editorCloseRequested.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> slk(impl_->editorStateMutex_);
+        if (impl_->editorHwnd && IsWindow(impl_->editorHwnd)) {
+            PostMessageW(impl_->editorHwnd, WM_CLOSE, 0, 0);
+        }
     }
     if (impl_->editorThread.joinable()) {
         impl_->editorThread.join();

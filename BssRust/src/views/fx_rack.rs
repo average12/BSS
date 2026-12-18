@@ -75,6 +75,8 @@ pub fn render_fx_rack_modal(
 
     let ch_name = ctrl.config.channels[ch_idx].name.clone();
     let meters = ctrl.channel_meters.get(&ch_id).copied().unwrap_or_default();
+    let sample_rate = (ctrl.config.settings.sample_rate as f32).clamp(44100.0, 192000.0);
+    let modal_sz = clamp_modal_size(ctx, vec2(960.0, 740.0));
 
     let mut close_clicked = false;
     let mut dsp_changed = false;
@@ -83,14 +85,18 @@ pub fn render_fx_rack_modal(
         .id(egui::Id::new("bss_fx_rack_modal"))
         .collapsible(false)
         .resizable(true)
-        .default_size(vec2(960.0, 740.0))
+        .default_size(modal_sz)
+        .max_size(ctx.screen_rect().size() - vec2(24.0, 24.0))
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .open(open)
         .show(ctx, |ui| {
             // --- Header Bar ---
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(format!("{} — Audio Effects", ch_name)).size(18.0).strong());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{} — Audio Effects", ch_name)).size(18.0).strong());
+                        draw_clip_led(ui, meters.is_clipping != 0);
+                    });
                     let gate_txt = if !ctrl.config.channels[ch_idx].dsp.gate_enabled {
                         "Off"
                     } else if meters.gate_open != 0 {
@@ -100,7 +106,7 @@ pub fn render_fx_rack_modal(
                     };
                     egui::Frame::new()
                         .fill(Color32::from_rgb(0x16, 0x26, 0x22))
-                        .stroke(Stroke::new(1.0, ACCENT_TEAL.linear_multiply(0.3)))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_TEAL.linear_multiply(0.3)))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(vec2(10.0, 3.0))
                         .show(ui, |ui| {
@@ -161,14 +167,15 @@ pub fn render_fx_rack_modal(
 
             ui.add_space(10.0);
 
-            ScrollArea::vertical().max_height(615.0).show(ui, |ui| {
+            let scroll_h = (modal_sz.y - 125.0).max(200.0);
+            ScrollArea::vertical().max_height(scroll_h).show(ui, |ui| {
                 // =========================================================================
                 // 1. THIRD-PARTY VST3 PLUGIN RACK (TOP OF PANEL — 4 slots)
                 // =========================================================================
                 let vst_count = ctrl.config.channels[ch_idx].vst_slots.len();
                 egui::Frame::new()
                     .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0, if vst_count > 0 { ACCENT_TEAL.linear_multiply(0.42) } else { BORDER_SUBTLE }))
+                    .stroke(Stroke::new(1.0_f32, if vst_count > 0 { ACCENT_TEAL.linear_multiply(0.42) } else { BORDER_SUBTLE }))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(12.0)
                     .show(ui, |ui| {
@@ -258,7 +265,7 @@ pub fn render_fx_rack_modal(
                         if slots.is_empty() {
                             egui::Frame::new()
                                 .fill(Color32::from_rgb(0x18, 0x18, 0x1B))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(0x28, 0x28, 0x2E)))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x28, 0x28, 0x2E)))
                                 .corner_radius(CornerRadius::same(7))
                                 .inner_margin(vec2(12.0, 8.0))
                                 .show(ui, |ui| {
@@ -274,7 +281,7 @@ pub fn render_fx_rack_modal(
                             for (idx, slot) in slots.iter().enumerate() {
                                 egui::Frame::new()
                                     .fill(Color32::from_rgb(0x1B, 0x1B, 0x1E))
-                                    .stroke(Stroke::new(1.0, if !slot.bypassed { ACCENT_TEAL.linear_multiply(0.35) } else { BORDER_SUBTLE }))
+                                    .stroke(Stroke::new(1.0_f32, if !slot.bypassed { ACCENT_TEAL.linear_multiply(0.35) } else { BORDER_SUBTLE }))
                                     .corner_radius(CornerRadius::same(7))
                                     .inner_margin(vec2(10.0, 6.0))
                                     .show(ui, |ui| {
@@ -297,7 +304,7 @@ pub fn render_fx_rack_modal(
                                                     .add(
                                                         egui::Button::new(RichText::new("Remove").size(11.5).color(ACCENT_RED))
                                                             .fill(Color32::from_rgb(0x2B, 0x19, 0x1C))
-                                                            .stroke(Stroke::new(1.0, Color32::from_rgb(0x52, 0x26, 0x2A)))
+                                                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x52, 0x26, 0x2A)))
                                                             .corner_radius(CornerRadius::same(5)),
                                                     )
                                                     .clicked()
@@ -337,22 +344,39 @@ pub fn render_fx_rack_modal(
                                     bss_vst3_remove_from_channel(ch_id, sa.slot_index);
                                     bss_vst3_remove_from_channel(ch_id, sb.slot_index);
                                 }
-                                if ffi::vst3_add(ch_id, sb.slot_index, &sa.path, &sa.class_id_hex) {
+                                let a_ok = ffi::vst3_add(ch_id, sb.slot_index, &sa.path, &sa.class_id_hex);
+                                if a_ok {
                                     if !sa.state_b64.is_empty() { ffi::vst3_set_state(ch_id, sb.slot_index, &sa.state_b64); }
                                     unsafe { bss_vst3_set_bypass(ch_id, sb.slot_index, sa.bypassed as i32) };
                                 }
-                                if ffi::vst3_add(ch_id, sa.slot_index, &sb.path, &sb.class_id_hex) {
+                                let b_ok = ffi::vst3_add(ch_id, sa.slot_index, &sb.path, &sb.class_id_hex);
+                                if b_ok {
                                     if !sb.state_b64.is_empty() { ffi::vst3_set_state(ch_id, sa.slot_index, &sb.state_b64); }
                                     unsafe { bss_vst3_set_bypass(ch_id, sa.slot_index, sb.bypassed as i32) };
                                 }
+                                // Reconcile config strictly with slots that successfully re-initialized
+                                let old_a_slot = sa.slot_index;
+                                let old_b_slot = sb.slot_index;
+                                ctrl.config.channels[ch_idx].vst_slots.retain(|x| {
+                                    if x.slot_index == old_a_slot {
+                                        a_ok
+                                    } else if x.slot_index == old_b_slot {
+                                        b_ok
+                                    } else {
+                                        true
+                                    }
+                                });
                                 for x in &mut ctrl.config.channels[ch_idx].vst_slots {
-                                    if x.slot_index == sa.slot_index {
-                                        x.slot_index = sb.slot_index;
+                                    if x.slot_index == old_a_slot && a_ok {
+                                        x.slot_index = old_b_slot;
                                         x.state_b64 = sa.state_b64.clone();
-                                    } else if x.slot_index == sb.slot_index {
-                                        x.slot_index = sa.slot_index;
+                                    } else if x.slot_index == old_b_slot && b_ok {
+                                        x.slot_index = old_a_slot;
                                         x.state_b64 = sb.state_b64.clone();
                                     }
+                                }
+                                if !a_ok || !b_ok {
+                                    state.status_msg = "A VST3 plugin failed to reload during reorder and was unloaded.".into();
                                 }
                                 ctrl.mark_dirty();
                             }
@@ -367,7 +391,7 @@ pub fn render_fx_rack_modal(
                 let eq_on = ctrl.config.channels[ch_idx].dsp.eq_enabled;
                 egui::Frame::new()
                     .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0, if eq_on { ACCENT_TEAL.linear_multiply(0.45) } else { BORDER_SUBTLE }))
+                    .stroke(Stroke::new(1.0_f32, if eq_on { ACCENT_TEAL.linear_multiply(0.45) } else { BORDER_SUBTLE }))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(12.0)
                     .show(ui, |ui| {
@@ -408,6 +432,7 @@ pub fn render_fx_rack_modal(
                             ui,
                             &mut d.eq_bands,
                             &state.spectrum_bins,
+                            sample_rate,
                             active,
                             &mut state.selected_band,
                             &mut state.dragging_band,
@@ -426,12 +451,12 @@ pub fn render_fx_rack_modal(
                         let band_col = BAND_COLORS[sel % BAND_COLORS.len()];
                         egui::Frame::new()
                             .fill(Color32::from_rgb(0x16, 0x16, 0x19))
-                            .stroke(Stroke::new(1.0, band_col.linear_multiply(0.45)))
+                            .stroke(Stroke::new(1.0_f32, band_col.linear_multiply(0.45)))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(vec2(10.0, 7.0))
                             .show(ui, |ui| {
-                                // Band selector pills 1..8
-                                ui.horizontal(|ui| {
+                                // Band selector pills 1..8 (wraps cleanly on narrow windows)
+                                ui.horizontal_wrapped(|ui| {
                                     for i in 0..d.eq_bands.len() {
                                         let bc = BAND_COLORS[i % BAND_COLORS.len()];
                                         let is_sel = i == sel;
@@ -449,7 +474,7 @@ pub fn render_fx_rack_modal(
                                             .add(
                                                 egui::Button::new(RichText::new(format!("{}", i + 1)).size(11.0).strong().color(fg))
                                                     .fill(fill)
-                                                    .stroke(Stroke::new(1.0, brd))
+                                                    .stroke(Stroke::new(1.0_f32, brd))
                                                     .corner_radius(CornerRadius::same(5))
                                                     .min_size(vec2(24.0, 22.0)),
                                             )
@@ -555,7 +580,7 @@ pub fn render_fx_rack_modal(
                     let comp_on = ctrl.config.channels[ch_idx].dsp.comp_enabled;
                     egui::Frame::new()
                         .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0, if comp_on { ACCENT_TEAL.linear_multiply(0.45) } else { BORDER_SUBTLE }))
+                        .stroke(Stroke::new(1.0_f32, if comp_on { ACCENT_TEAL.linear_multiply(0.45) } else { BORDER_SUBTLE }))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(12.0)
                         .show(&mut cols[0], |ui| {
@@ -626,7 +651,7 @@ pub fn render_fx_rack_modal(
                     let de_on = ctrl.config.channels[ch_idx].dsp.de_esser_enabled;
                     egui::Frame::new()
                         .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0, if de_on { ACCENT_TEAL.linear_multiply(0.45) } else { BORDER_SUBTLE }))
+                        .stroke(Stroke::new(1.0_f32, if de_on { ACCENT_TEAL.linear_multiply(0.45) } else { BORDER_SUBTLE }))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(12.0)
                         .show(&mut cols[1], |ui| {
@@ -670,6 +695,7 @@ pub fn render_fx_rack_modal(
                                 d.de_esser_bandwidth_q,
                                 d.de_esser_range_db,
                                 meters.de_esser_gain_red_db,
+                                sample_rate,
                                 d.de_esser_enabled && !d.master_bypass,
                                 d.de_esser_listen,
                             );
@@ -693,7 +719,7 @@ pub fn render_fx_rack_modal(
                                         .add(
                                             egui::Button::new(RichText::new(if d.de_esser_listen { "Listening (S-Band)" } else { "Listen Sibilance" }).size(11.0).color(listen_fg))
                                                 .fill(listen_fill)
-                                                .stroke(Stroke::new(1.0, listen_brd))
+                                                .stroke(Stroke::new(1.0_f32, listen_brd))
                                                 .corner_radius(CornerRadius::same(6)),
                                         )
                                         .on_hover_text("Audition ONLY the detected sibilance band while sweeping Center Frequency")
@@ -724,7 +750,7 @@ pub fn render_fx_rack_modal(
                     let ns_on = ctrl.config.channels[ch_idx].dsp.noise_supp_enabled;
                     egui::Frame::new()
                         .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0, if ns_on { ACCENT_TEAL.linear_multiply(0.45) } else { BORDER_SUBTLE }))
+                        .stroke(Stroke::new(1.0_f32, if ns_on { ACCENT_TEAL.linear_multiply(0.45) } else { BORDER_SUBTLE }))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(12.0)
                         .show(&mut cols[0], |ui| {
@@ -765,7 +791,7 @@ pub fn render_fx_rack_modal(
                     // Right: Noise Gate + Clipguard Limiter + Input Trim
                     egui::Frame::new()
                         .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(12.0)
                         .show(&mut cols[1], |ui| {
@@ -819,8 +845,8 @@ pub fn render_fx_rack_modal(
     if dsp_changed {
         ctrl.sync_channel_dsp(ch_id);
     }
-    if close_clicked {
-        // Auto-turn off De-Esser Listen audition on close so user never accidentally leaves solo active!
+    // Always run close cleanup whether closed via Done button, titlebar X, or Esc key!
+    if close_clicked || !*open {
         if ctrl.config.channels[ch_idx].dsp.de_esser_listen {
             ctrl.config.channels[ch_idx].dsp.de_esser_listen = false;
             ctrl.sync_channel_dsp(ch_id);
@@ -850,7 +876,7 @@ fn chip_btn(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
                 .color(if active { ACCENT_TEAL } else { TEXT_SECONDARY }),
         )
         .fill(if active { Color32::from_rgb(0x17, 0x32, 0x2B) } else { BG_ELEVATED })
-        .stroke(Stroke::new(1.0, if active { ACCENT_TEAL.linear_multiply(0.6) } else { BORDER_SUBTLE }))
+        .stroke(Stroke::new(1.0_f32, if active { ACCENT_TEAL.linear_multiply(0.6) } else { BORDER_SUBTLE }))
         .corner_radius(CornerRadius::same(5)),
     )
 }
@@ -959,6 +985,7 @@ fn draw_pro_eq_curve(
     ui: &mut Ui,
     bands: &mut [EqBandModel],
     rta_bins_db: &[f32; BSS_SPECTRUM_BINS],
+    sample_rate: f32,
     active: bool,
     selected_band: &mut usize,
     dragging: &mut Option<usize>,
@@ -1065,20 +1092,20 @@ fn draw_pro_eq_curve(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::same(9), Color32::from_rgb(0x11, 0x12, 0x15));
-        p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, Color32::from_rgb(0x28, 0x29, 0x30)), StrokeKind::Inside);
+        p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0_f32, Color32::from_rgb(0x28, 0x29, 0x30)), StrokeKind::Inside);
 
         // Horizontal dB grid
         for &(db, lbl) in &[(12.0, "+12"), (6.0, "+6"), (0.0, "0"), (-6.0, "-6"), (-12.0, "-12")] {
             let y = db_to_y(db);
             let col = if db == 0.0 { Color32::from_rgb(0x3B, 0x3D, 0x46) } else { Color32::from_rgb(0x1E, 0x1F, 0x24) };
-            p.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], Stroke::new(1.0, col));
+            p.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], Stroke::new(1.0_f32, col));
             p.text(pos2(rect.left() + 6.0, y), egui::Align2::LEFT_CENTER, lbl, egui::FontId::proportional(9.5), TEXT_MUTED);
         }
 
         // Vertical log-freq grid
         for &(f, lbl) in &[(50.0, "50"), (100.0, "100"), (250.0, "250"), (500.0, "500"), (1000.0, "1k"), (2500.0, "2.5k"), (5000.0, "5k"), (10000.0, "10k"), (16000.0, "16k")] {
             let x = freq_to_x(f);
-            p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, Color32::from_rgb(0x1E, 0x1F, 0x24)));
+            p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x1F, 0x24)));
             p.text(pos2(x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(9.5), TEXT_MUTED);
         }
 
@@ -1096,7 +1123,7 @@ fn draw_pro_eq_curve(
         for w in rta_pts.windows(2) {
             let quad = vec![pos2(w[0].x, plot.bottom()), w[0], w[1], pos2(w[1].x, plot.bottom())];
             p.add(egui::Shape::convex_polygon(quad, rta_fill, Stroke::NONE));
-            p.line_segment([w[0], w[1]], Stroke::new(1.1, rta_line));
+            p.line_segment([w[0], w[1]], Stroke::new(1.1_f32, rta_line));
         }
 
         // 2. Selected band individual translucent response preview
@@ -1110,7 +1137,7 @@ fn draw_pro_eq_curve(
             for i in 0..n_pts {
                 let t = i as f32 / (n_pts - 1) as f32;
                 let f = 10.0f32.powf(min_log + t * (max_log - min_log));
-                let db_b = eval_biquad_db(&bands[sel_idx], f, 48000.0);
+                let db_b = eval_biquad_db(&bands[sel_idx], f, sample_rate);
                 spts.push(pos2(plot.left() + t * plot.width(), db_to_y(db_b)));
             }
             for w in spts.windows(2) {
@@ -1127,7 +1154,7 @@ fn draw_pro_eq_curve(
             let mut db_tot = 0.0f32;
             for b in bands.iter() {
                 if b.enabled {
-                    db_tot += eval_biquad_db(b, f, 48000.0);
+                    db_tot += eval_biquad_db(b, f, sample_rate);
                 }
             }
             pts.push(pos2(plot.left() + t * plot.width(), db_to_y(db_tot)));
@@ -1138,7 +1165,7 @@ fn draw_pro_eq_curve(
         for w in pts.windows(2) {
             let quad = vec![pos2(w[0].x, y0), w[0], w[1], pos2(w[1].x, y0)];
             p.add(egui::Shape::convex_polygon(quad, fill_col, Stroke::NONE));
-            p.line_segment([w[0], w[1]], Stroke::new(2.2, curve_col));
+            p.line_segment([w[0], w[1]], Stroke::new(2.2_f32, curve_col));
         }
 
         // 4. Color-coded 8 Band Nodes
@@ -1151,7 +1178,7 @@ fn draw_pro_eq_curve(
             let r = if is_drag { 10.5 } else if is_sel { 9.5 } else { 8.0 };
 
             if is_sel {
-                p.circle_stroke(c, r + 3.0, Stroke::new(1.5, bc.linear_multiply(0.7)));
+                p.circle_stroke(c, r + 3.0, Stroke::new(1.5_f32, bc.linear_multiply(0.7)));
             }
             let node_fill = if !b.enabled {
                 Color32::from_rgb(0x2F, 0x30, 0x36)
@@ -1161,7 +1188,7 @@ fn draw_pro_eq_curve(
                 Color32::from_rgb(0x52, 0x52, 0x5B)
             };
             p.circle_filled(c, r, node_fill);
-            p.circle_stroke(c, r, Stroke::new(1.4, Color32::from_rgb(0x10, 0x11, 0x14)));
+            p.circle_stroke(c, r, Stroke::new(1.4_f32, Color32::from_rgb(0x10, 0x11, 0x14)));
             p.text(
                 c,
                 egui::Align2::CENTER_CENTER,
@@ -1192,7 +1219,7 @@ fn draw_compressor_visual(
     }
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x11, 0x12, 0x15));
-    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, Color32::from_rgb(0x28, 0x29, 0x30)), StrokeKind::Inside);
+    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, Color32::from_rgb(0x28, 0x29, 0x30)), StrokeKind::Inside);
 
     // Split rect: Transfer Curve on left, Vertical GR Meter bar on right
     let gr_panel_w = 56.0;
@@ -1207,19 +1234,19 @@ fn draw_compressor_visual(
     for db in [-48.0, -36.0, -24.0, -12.0] {
         let gx = db_to_x(db);
         let gy = db_to_y(db);
-        p.line_segment([pos2(gx, curve_rect.top()), pos2(gx, curve_rect.bottom())], Stroke::new(1.0, Color32::from_rgb(0x1E, 0x1F, 0x24)));
-        p.line_segment([pos2(curve_rect.left(), gy), pos2(curve_rect.right(), gy)], Stroke::new(1.0, Color32::from_rgb(0x1E, 0x1F, 0x24)));
+        p.line_segment([pos2(gx, curve_rect.top()), pos2(gx, curve_rect.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x1F, 0x24)));
+        p.line_segment([pos2(curve_rect.left(), gy), pos2(curve_rect.right(), gy)], Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x1F, 0x24)));
     }
 
     // 1:1 unity diagonal reference
     p.line_segment(
         [pos2(curve_rect.left(), curve_rect.bottom()), pos2(curve_rect.right(), curve_rect.top())],
-        Stroke::new(1.0, Color32::from_rgb(0x36, 0x38, 0x42)),
+        Stroke::new(1.0_f32, Color32::from_rgb(0x36, 0x38, 0x42)),
     );
 
     // Threshold dashed guide
     let tx = db_to_x(thresh_db);
-    p.line_segment([pos2(tx, curve_rect.top()), pos2(tx, curve_rect.bottom())], Stroke::new(1.0, ACCENT_TEAL.linear_multiply(0.35)));
+    p.line_segment([pos2(tx, curve_rect.top()), pos2(tx, curve_rect.bottom())], Stroke::new(1.0_f32, ACCENT_TEAL.linear_multiply(0.35)));
 
     let slope = 1.0 - (1.0 / ratio.max(1.0));
     let half_k = knee_db * 0.5;
@@ -1244,7 +1271,7 @@ fn draw_compressor_visual(
     }
     let col = if active { ACCENT_TEAL } else { Color32::from_rgb(0x6B, 0x72, 0x80) };
     for w in pts.windows(2) {
-        p.line_segment([w[0], w[1]], Stroke::new(2.0, col));
+        p.line_segment([w[0], w[1]], Stroke::new(2.0_f32, col));
     }
 
     // Live operating dot on curve!
@@ -1257,7 +1284,7 @@ fn draw_compressor_visual(
 
     // Right: Vertical Gain Reduction Meter (0 dB top -> -24 dB bottom)
     let gr_x = rect.right() - gr_panel_w;
-    p.line_segment([pos2(gr_x, rect.top() + 8.0), pos2(gr_x, rect.bottom() - 8.0)], Stroke::new(1.0, Color32::from_rgb(0x28, 0x29, 0x30)));
+    p.line_segment([pos2(gr_x, rect.top() + 8.0), pos2(gr_x, rect.bottom() - 8.0)], Stroke::new(1.0_f32, Color32::from_rgb(0x28, 0x29, 0x30)));
 
     let bar_rect = Rect::from_min_max(pos2(gr_x + 14.0, rect.top() + 20.0), pos2(gr_x + 28.0, rect.bottom() - 22.0));
     p.rect_filled(bar_rect, CornerRadius::same(4), Color32::from_rgb(0x1E, 0x1F, 0x25));
@@ -1285,6 +1312,7 @@ fn draw_deesser_visual(
     q: f32,
     range_db: f32,
     live_gr_db: f32,
+    sample_rate: f32,
     active: bool,
     listen: bool,
 ) {
@@ -1295,7 +1323,7 @@ fn draw_deesser_visual(
     }
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x11, 0x12, 0x15));
-    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, if listen { ACCENT_AMBER } else { Color32::from_rgb(0x28, 0x29, 0x30) }), StrokeKind::Inside);
+    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, if listen { ACCENT_AMBER } else { Color32::from_rgb(0x28, 0x29, 0x30) }), StrokeKind::Inside);
 
     let gr_panel_w = 56.0;
     let plot = Rect::from_min_max(pos2(rect.left() + 10.0, rect.top() + 10.0), pos2(rect.right() - gr_panel_w - 8.0, rect.bottom() - 16.0));
@@ -1306,10 +1334,10 @@ fn draw_deesser_visual(
 
     for &(f, lbl) in &[(3000.0, "3k"), (5000.0, "5k"), (7000.0, "7k"), (10000.0, "10k"), (14000.0, "14k")] {
         let x = freq_to_x(f);
-        p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, Color32::from_rgb(0x1E, 0x1F, 0x24)));
+        p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x1F, 0x24)));
         p.text(pos2(x, rect.bottom() - 7.0), egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(9.0), TEXT_MUTED);
     }
-    p.line_segment([pos2(plot.left(), plot.top()), pos2(plot.right(), plot.top())], Stroke::new(1.0, Color32::from_rgb(0x36, 0x38, 0x42)));
+    p.line_segment([pos2(plot.left(), plot.top()), pos2(plot.right(), plot.top())], Stroke::new(1.0_f32, Color32::from_rgb(0x36, 0x38, 0x42)));
 
     // Max range guide bell (ghost outline showing where sibilance will dip)
     let ghost_band = EqBandModel { enabled: true, filter_type: 1, frequency_hz: freq_hz, gain_db: -range_db, q };
@@ -1321,12 +1349,12 @@ fn draw_deesser_visual(
         let t = i as f32 / (n - 1) as f32;
         let f = 10.0f32.powf(min_log + t * (max_log - min_log));
         let x = plot.left() + t * plot.width();
-        ghost_pts.push(pos2(x, db_to_y(eval_biquad_db(&ghost_band, f, 48000.0))));
-        live_pts.push(pos2(x, db_to_y(eval_biquad_db(&live_band, f, 48000.0))));
+        ghost_pts.push(pos2(x, db_to_y(eval_biquad_db(&ghost_band, f, sample_rate))));
+        live_pts.push(pos2(x, db_to_y(eval_biquad_db(&live_band, f, sample_rate))));
     }
 
     for w in ghost_pts.windows(2) {
-        p.line_segment([w[0], w[1]], Stroke::new(1.2, Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 85)));
+        p.line_segment([w[0], w[1]], Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 85)));
     }
     let live_col = if listen { ACCENT_AMBER } else if active { ACCENT_TEAL } else { Color32::from_rgb(0x6B, 0x72, 0x80) };
     let live_fill = if listen {
@@ -1337,16 +1365,16 @@ fn draw_deesser_visual(
     for w in live_pts.windows(2) {
         let quad = vec![pos2(w[0].x, plot.top()), w[0], w[1], pos2(w[1].x, plot.top())];
         p.add(egui::Shape::convex_polygon(quad, live_fill, Stroke::NONE));
-        p.line_segment([w[0], w[1]], Stroke::new(2.0, live_col));
+        p.line_segment([w[0], w[1]], Stroke::new(2.0_f32, live_col));
     }
 
     // Center freq hairline
     let fx = freq_to_x(freq_hz);
-    p.line_segment([pos2(fx, plot.top()), pos2(fx, plot.bottom())], Stroke::new(1.0, live_col.linear_multiply(0.5)));
+    p.line_segment([pos2(fx, plot.top()), pos2(fx, plot.bottom())], Stroke::new(1.0_f32, live_col.linear_multiply(0.5)));
 
     // Right: Vertical Sibilance Attenuation Meter (0 -> -20 dB)
     let gr_x = rect.right() - gr_panel_w;
-    p.line_segment([pos2(gr_x, rect.top() + 8.0), pos2(gr_x, rect.bottom() - 8.0)], Stroke::new(1.0, Color32::from_rgb(0x28, 0x29, 0x30)));
+    p.line_segment([pos2(gr_x, rect.top() + 8.0), pos2(gr_x, rect.bottom() - 8.0)], Stroke::new(1.0_f32, Color32::from_rgb(0x28, 0x29, 0x30)));
 
     let bar_rect = Rect::from_min_max(pos2(gr_x + 14.0, rect.top() + 20.0), pos2(gr_x + 28.0, rect.bottom() - 22.0));
     p.rect_filled(bar_rect, CornerRadius::same(4), Color32::from_rgb(0x1E, 0x1F, 0x25));

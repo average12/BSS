@@ -120,8 +120,12 @@ void WasapiRenderStream::writeToDeviceFormat(
 }
 
 void WasapiRenderStream::threadMain() {
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool comInit = SUCCEEDED(hrCom);
+    // RAII COM lifetime guard declared FIRST so CoUninitialize() always runs AFTER all ComPtrs release!
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
 
     DWORD taskIdx = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
@@ -159,9 +163,13 @@ void WasapiRenderStream::threadMain() {
             bufDur = std::max<REFERENCE_TIME>(300000, defPeriod * 3);
         }
         hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, bufDur, 0, mixFmt, nullptr);
-        if (FAILED(hr)) {
+        if (FAILED(hr) && device) {
+            // Must re-activate a fresh IAudioClient before retrying Initialize (reusing returns AUDCLNT_E_ALREADY_INITIALIZED!)
+            audioClient.Reset();
             useEvent = false;
-            hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, bufDur, 0, mixFmt, nullptr);
+            if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audioClient.GetAddressOf()))) && audioClient) {
+                hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mixFmt, nullptr);
+            }
         }
         if (SUCCEEDED(hr) && useEvent) {
             hr = audioClient->SetEventHandle(readyEvent);
@@ -179,7 +187,6 @@ void WasapiRenderStream::threadMain() {
         if (mixFmt) CoTaskMemFree(mixFmt);
         if (readyEvent) CloseHandle(readyEvent);
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
-        if (comInit) CoUninitialize();
         return;
     }
 
@@ -203,7 +210,6 @@ void WasapiRenderStream::threadMain() {
         if (mixFmt) CoTaskMemFree(mixFmt);
         if (readyEvent) CloseHandle(readyEvent);
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
-        if (comInit) CoUninitialize();
         return;
     }
 
@@ -225,6 +231,13 @@ void WasapiRenderStream::threadMain() {
     const size_t extremeTrimThresh = static_cast<size_t>(engineSampleRate_ * 120 / 1000);
     bool wasSilent = true;
     bool driftActive = false;
+    int consecutiveErrors = 0;
+    auto isFatalWasapiHr = [](HRESULT code) {
+        return code == AUDCLNT_E_DEVICE_INVALIDATED ||
+               code == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+               code == AUDCLNT_E_RESOURCES_INVALIDATED ||
+               code == AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+    };
 
     while (!stopRequested_.load(std::memory_order_acquire)) {
         if (useEvent) {
@@ -236,11 +249,15 @@ void WasapiRenderStream::threadMain() {
 
         UINT32 padding = 0;
         hr = audioClient->GetCurrentPadding(&padding);
-        if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
-            failed_.store(true, std::memory_order_release);
-            break;
+        if (FAILED(hr)) {
+            if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                failed_.store(true, std::memory_order_release);
+                break;
+            }
+            continue;
         }
-        if (FAILED(hr)) continue;
+        consecutiveErrors = 0;
+        if (padding >= bufferFrameCount) continue;
 
         const UINT32 availFrames = bufferFrameCount - padding;
         if (availFrames == 0) continue;
@@ -341,18 +358,21 @@ void WasapiRenderStream::threadMain() {
             continue;
         }
 
-        // Pull enough engine frames to satisfy availFrames at dstRate (resampling / ASRC path)
-        const size_t needEngine =
-            static_cast<size_t>(std::ceil(static_cast<double>(availFrames) * resampler_.ratio())) + 6;
-
+        // Pull exact engine frames needed to satisfy the deficit (availFrames - queuedFrames)
+        // without over-pulling or inflating resampledQueue!
         size_t queuedFrames = resampledQueue.size() / 2;
         if (queuedFrames < availFrames) {
-            const size_t pull = std::min(ring_.availableRead(), std::max(needEngine, static_cast<size_t>(256)));
+            const size_t needOut = static_cast<size_t>(availFrames) - queuedFrames;
+            const size_t needEngine = resampler_.isBypass()
+                ? needOut
+                : (static_cast<size_t>(std::ceil(static_cast<double>(needOut) * resampler_.ratio())) + 4);
+            const size_t pull = std::min(ring_.availableRead(), needEngine);
             if (pull > 0) {
                 engineTmp.resize(pull * 2);
                 const size_t got = ring_.read(engineTmp.data(), pull);
                 if (resampler_.isBypass()) {
                     resampledQueue.insert(resampledQueue.end(), engineTmp.begin(), engineTmp.begin() + got * 2);
+                    resampler_.seedHistory(engineTmp.data(), got);
                 } else {
                     const size_t rf = resampler_.process(engineTmp.data(), got, resampledChunk);
                     if (rf > 0) {
@@ -365,7 +385,13 @@ void WasapiRenderStream::threadMain() {
 
         BYTE* dstBuf = nullptr;
         hr = renderClient->GetBuffer(availFrames, &dstBuf);
-        if (FAILED(hr)) continue;
+        if (FAILED(hr)) {
+            if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                failed_.store(true, std::memory_order_release);
+                break;
+            }
+            continue;
+        }
 
         if (queuedFrames == 0) {
             if (!wasSilent) {
@@ -414,7 +440,6 @@ void WasapiRenderStream::threadMain() {
     if (mixFmt) CoTaskMemFree(mixFmt);
     if (readyEvent) CloseHandle(readyEvent);
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
-    if (comInit) CoUninitialize();
 }
 
 } // namespace bss

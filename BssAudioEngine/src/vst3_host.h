@@ -48,7 +48,7 @@ private:
     std::unique_ptr<Impl> impl_;
     std::atomic<bool> loaded_{false};
     std::atomic<bool> bypassed_{false};
-    std::mutex audioMutex_;
+    mutable std::mutex audioMutex_;
 };
 
 // Scan standard Windows VST3 directories (+ %LOCALAPPDATA%\Programs\Common\VST3 + optional extra dirs)

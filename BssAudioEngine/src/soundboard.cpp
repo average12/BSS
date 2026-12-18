@@ -32,13 +32,16 @@ bool SoundboardEngine::decodeAudioFile(const std::wstring& path, std::vector<flo
     outStereo.clear();
     if (path.empty()) return false;
 
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool comInit = SUCCEEDED(hrCom);
+    // RAII COM guard declared FIRST so CoUninitialize() runs strictly AFTER all ComPtrs release!
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
 
     ComPtr<IMFSourceReader> reader;
     HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader);
     if (FAILED(hr) || !reader) {
-        if (comInit) CoUninitialize();
         return false;
     }
 
@@ -65,7 +68,6 @@ bool SoundboardEngine::decodeAudioFile(const std::wstring& path, std::vector<flo
         hr = reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), &actualType);
     }
     if (FAILED(hr) || !actualType) {
-        if (comInit) CoUninitialize();
         return false;
     }
 
@@ -80,7 +82,6 @@ bool SoundboardEngine::decodeAudioFile(const std::wstring& path, std::vector<flo
     const bool isFloat = (subtype == MFAudioFormat_Float);
 
     if (channels == 0 || sampleRate == 0) {
-        if (comInit) CoUninitialize();
         return false;
     }
 
@@ -141,6 +142,10 @@ bool SoundboardEngine::decodeAudioFile(const std::wstring& path, std::vector<flo
                 } else if (channels == 2) {
                     l = rd(fp);
                     r = rd(fp + bps);
+                } else if (channels == 4) {
+                    // Quadraphonic (FL, FR, RL, RR) downmix
+                    l = std::clamp((rd(fp) + rd(fp + 2 * bps) * 0.5f) * 0.7071f, -1.0f, 1.0f);
+                    r = std::clamp((rd(fp + bps) + rd(fp + 3 * bps) * 0.5f) * 0.7071f, -1.0f, 1.0f);
                 } else {
                     // Clean surround downmix (5.1/7.1) with headroom scaling
                     l = rd(fp);
@@ -167,8 +172,6 @@ bool SoundboardEngine::decodeAudioFile(const std::wstring& path, std::vector<flo
             buffer->Unlock();
         }
     }
-
-    if (comInit) CoUninitialize();
 
     if (srcStereo.empty()) return false;
 
@@ -235,14 +238,19 @@ bool SoundboardEngine::loadPad(int32_t padId, const std::wstring& filePath, floa
 
 int32_t SoundboardEngine::getWaveform(int32_t padId, float* outPeaks, int32_t peakCount, float* outDurationSec) {
     if (!outPeaks || peakCount <= 0) return 0;
-    std::lock_guard<std::mutex> lk(mutex_);
-    auto it = pads_.find(padId);
-    if (it == pads_.end() || !it->second || it->second->totalFrames == 0) {
+    std::shared_ptr<const DecodedSoundPad> padPtr;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        auto it = pads_.find(padId);
+        if (it != pads_.end()) padPtr = it->second;
+    }
+    if (!padPtr || padPtr->totalFrames == 0) {
         if (outDurationSec) *outDurationSec = 0.0f;
         return 0;
     }
 
-    const auto& pad = *it->second;
+    // Lock-free waveform peak scan so real-time renderAdd() never drops a soundboard block!
+    const auto& pad = *padPtr;
     if (outDurationSec) {
         *outDurationSec = engineSampleRate_ > 0
             ? static_cast<float>(pad.totalFrames) / static_cast<float>(engineSampleRate_)

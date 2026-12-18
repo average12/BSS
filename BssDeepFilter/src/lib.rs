@@ -236,7 +236,7 @@ pub fn band_unit_norm(xs: &mut [Complex32], state: &mut [f32], alpha: f32) {
     debug_assert_eq!(xs.len(), state.len());
     for (x, s) in xs.iter_mut().zip(state.iter_mut()) {
         *s = x.norm() * (1. - alpha) + *s * alpha;
-        *x /= s.sqrt();
+        *x /= s.max(1e-12).sqrt();
     }
 }
 
@@ -254,7 +254,7 @@ pub fn band_unit_norm_t(xs: &[Complex32], state: &mut [f32], alpha: f32, out: &m
         o_im.iter_mut(),
     ) {
         *s = x.norm() * (1. - alpha) + *s * alpha;
-        let inv_sqrt = 1.0 / s.sqrt();
+        let inv_sqrt = 1.0 / s.max(1e-12).sqrt();
         *o_re = x.re * inv_sqrt;
         *o_im = x.im * inv_sqrt;
     }

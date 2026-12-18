@@ -56,6 +56,9 @@ pub struct AudioController {
     pub usb_mic_driver_available: bool,
     pub active_usb_mics: i32,
     pub active_usb_ch_sinks: i32,
+    pub usb_mic_endpoints: HashMap<i32, String>,
+    pub usb_ch_endpoints: HashMap<i32, String>,
+    pub failed_hotkeys: Vec<String>,
     pub process_memory_mb: f64,
     pub process_cpu_percent: f32,
     cpu_monitor: win32::ProcessCpuMonitor,
@@ -76,6 +79,7 @@ pub struct AudioController {
     // Background init & app scanner receivers
     init_rx: Option<Receiver<BgInitResult>>,
     apps_rx: Option<Receiver<Vec<InstalledApp>>>,
+    sessions_rx: Option<Receiver<Vec<AudioSessionInfo>>>,
     dev_refresh_rx: Option<Receiver<(Vec<AudioDeviceInfo>, Vec<AudioSessionInfo>)>>,
     pending_dev_refresh_at: Option<Instant>,
     driver_install_rx: Option<Receiver<bool>>,
@@ -90,6 +94,8 @@ pub struct AudioController {
     last_dirty_at: Instant,
     pending_ch_usb_renames: HashMap<i32, String>,
     last_ch_rename_at: Instant,
+    pending_mix_renames: HashMap<i32, String>,
+    last_mix_rename_at: Instant,
     pub any_meter_active: bool,
 }
 
@@ -189,6 +195,9 @@ impl AudioController {
             usb_mic_driver_available: false,
             active_usb_mics: 0,
             active_usb_ch_sinks: 0,
+            usb_mic_endpoints: HashMap::new(),
+            usb_ch_endpoints: HashMap::new(),
+            failed_hotkeys: Vec::new(),
             process_memory_mb: win32::get_process_memory_mb(),
             process_cpu_percent: 0.0,
             cpu_monitor: win32::ProcessCpuMonitor::new(),
@@ -201,6 +210,7 @@ impl AudioController {
             hotkeys_dirty: true,
             init_rx: Some(init_rx),
             apps_rx: None,
+            sessions_rx: None,
             dev_refresh_rx: None,
             pending_dev_refresh_at: None,
             driver_install_rx: None,
@@ -214,6 +224,8 @@ impl AudioController {
             last_dirty_at: now,
             pending_ch_usb_renames: HashMap::new(),
             last_ch_rename_at: now,
+            pending_mix_renames: HashMap::new(),
+            last_mix_rename_at: now,
             any_meter_active: false,
         };
         ctrl.rebuild_hotkey_map();
@@ -223,6 +235,32 @@ impl AudioController {
     pub fn refresh_usb_counts(&mut self) {
         self.active_usb_mics = unsafe { bss_usb_mic_active_count() };
         self.active_usb_ch_sinks = unsafe { bss_usb_ch_active_count() };
+        self.usb_mic_endpoints.clear();
+        for m in &self.config.mixes {
+            if m.use_usb_virtual_mic {
+                let ep = ffi::usb_mic_get_endpoint(m.id);
+                if !ep.is_empty() {
+                    self.usb_mic_endpoints.insert(m.id, ep);
+                }
+            }
+        }
+        self.usb_ch_endpoints.clear();
+        for ch in &self.config.channels {
+            if channel_uses_virtual_playback(ch.source_type) {
+                let ep = ffi::usb_ch_get_endpoint(ch.id);
+                if !ep.is_empty() {
+                    self.usb_ch_endpoints.insert(ch.id, ep);
+                }
+            }
+        }
+    }
+
+    pub fn cached_usb_mic_endpoint(&self, mix_id: i32) -> &str {
+        self.usb_mic_endpoints.get(&mix_id).map(|s| s.as_str()).unwrap_or("")
+    }
+
+    pub fn cached_usb_ch_endpoint(&self, ch_id: i32) -> &str {
+        self.usb_ch_endpoints.get(&ch_id).map(|s| s.as_str()).unwrap_or("")
     }
 
     pub fn tick(&mut self, ui_visible: bool, need_sessions: bool, fx_rack_open: bool, poll_meters: bool) {
@@ -412,7 +450,13 @@ impl AudioController {
             }
         }
 
-        // 5. Periodic session/RAM telemetry (throttled aggressively when only Mixer is open!)
+        // 5. Async session polling & lightweight telemetry (zero synchronous COM stutters on UI thread!)
+        if let Some(rx) = &self.sessions_rx {
+            if let Ok(sessions) = rx.try_recv() {
+                self.sessions = sessions;
+                self.sessions_rx = None;
+            }
+        }
         let session_interval = if need_sessions {
             Duration::from_millis(1800)
         } else {
@@ -420,8 +464,15 @@ impl AudioController {
         };
         if ui_visible && now.duration_since(self.last_session_poll) >= session_interval {
             self.last_session_poll = now;
-            if need_sessions {
-                self.sessions = ffi::enum_sessions();
+            if need_sessions && self.sessions_rx.is_none() {
+                let (tx, rx) = mpsc::channel();
+                self.sessions_rx = Some(rx);
+                std::thread::Builder::new()
+                    .name("bss-sess-poll".into())
+                    .spawn(move || {
+                        let _ = tx.send(ffi::enum_sessions());
+                    })
+                    .ok();
             }
             let mut tel = BssEngineTelemetry::default();
             if unsafe { bss_engine_get_telemetry(&mut tel) != 0 } {
@@ -455,7 +506,7 @@ impl AudioController {
             };
 
             let mut ch_buf = [BssChannelMeters::default(); 32];
-            let cn = unsafe { bss_get_channel_meters(ch_buf.as_mut_ptr(), 32) }.max(0) as usize;
+            let cn = (unsafe { bss_get_channel_meters(ch_buf.as_mut_ptr(), 32) }.max(0) as usize).min(ch_buf.len());
             let mut active = false;
             self.channel_meters.clear();
             for m in &ch_buf[..cn] {
@@ -480,7 +531,7 @@ impl AudioController {
             }
 
             let mut mx_buf = [BssMixMeters::default(); 16];
-            let mn = unsafe { bss_get_mix_meters(mx_buf.as_mut_ptr(), 16) }.max(0) as usize;
+            let mn = (unsafe { bss_get_mix_meters(mx_buf.as_mut_ptr(), 16) }.max(0) as usize).min(mx_buf.len());
             self.mix_meters.clear();
             for m in &mx_buf[..mn] {
                 let raw_peak = m.peak_l.max(m.peak_r);
@@ -501,7 +552,7 @@ impl AudioController {
             }
 
             let mut pad_buf = [BssSoundPadState::default(); 64];
-            let pn = unsafe { bss_soundboard_get_states(pad_buf.as_mut_ptr(), 64) }.max(0) as usize;
+            let pn = (unsafe { bss_soundboard_get_states(pad_buf.as_mut_ptr(), 64) }.max(0) as usize).min(pad_buf.len());
             self.pad_states.clear();
             for p in &pad_buf[..pn] {
                 if p.is_playing != 0 {
@@ -514,7 +565,7 @@ impl AudioController {
             self.any_meter_active = false;
         }
 
-        // 7. Debounced channel USB endpoint renames (400ms after last keystroke -> zero COM stutter while typing!)
+        // 7. Debounced channel & mix USB endpoint renames (400ms after last keystroke -> zero COM stutter while typing!)
         if !self.pending_ch_usb_renames.is_empty() && now.duration_since(self.last_ch_rename_at) >= Duration::from_millis(400) {
             let pending: Vec<(i32, String)> = self.pending_ch_usb_renames.drain().collect();
             for (cid, name) in pending {
@@ -522,10 +573,19 @@ impl AudioController {
                 unsafe { bss_usb_ch_rename(cid, wn.as_ptr()) };
             }
         }
+        if !self.pending_mix_renames.is_empty() && now.duration_since(self.last_mix_rename_at) >= Duration::from_millis(400) {
+            let pending: Vec<(i32, String)> = self.pending_mix_renames.drain().collect();
+            for (mid, _name) in pending {
+                self.sync_mix_to_engine(mid);
+            }
+        }
 
-        // 8. Debounced auto-save (600ms after last edit)
+        // 8. Debounced auto-save (600ms after last edit; also captures any live VST3 state tweaks!)
         if self.save_pending && now.duration_since(self.last_dirty_at) >= Duration::from_millis(600) {
             self.save_pending = false;
+            if self.engine_ready && self.config.channels.iter().any(|c| !c.vst_slots.is_empty()) {
+                self.snapshot_vst3_states();
+            }
             save_config(&self.config);
         }
     }
@@ -735,16 +795,26 @@ impl AudioController {
     }
 
     pub fn rename_channel(&mut self, ch_id: i32, new_name: String) {
-        let clean = if new_name.trim().is_empty() { "Channel".to_string() } else { new_name };
         let mut should_rename_usb = false;
+        let usb_label = if new_name.trim().is_empty() { "Channel".to_string() } else { new_name.clone() };
         if let Some(ch) = self.config.channels.iter_mut().find(|c| c.id == ch_id) {
-            ch.name = clean.clone();
+            ch.name = new_name;
             should_rename_usb = self.usb_mic_driver_available && channel_uses_virtual_playback(ch.source_type);
         }
         if should_rename_usb {
-            self.pending_ch_usb_renames.insert(ch_id, clean);
+            self.pending_ch_usb_renames.insert(ch_id, usb_label);
             self.last_ch_rename_at = Instant::now();
         }
+        self.mark_dirty();
+    }
+
+    pub fn rename_mix(&mut self, mix_id: i32, new_name: String) {
+        let usb_label = if new_name.trim().is_empty() { "Mix".to_string() } else { new_name.clone() };
+        if let Some(m) = self.config.mixes.iter_mut().find(|m| m.id == mix_id) {
+            m.name = new_name;
+        }
+        self.pending_mix_renames.insert(mix_id, usb_label);
+        self.last_mix_rename_at = Instant::now();
         self.mark_dirty();
     }
 
@@ -771,10 +841,15 @@ impl AudioController {
         ch.id = id;
         self.config.channels.push(ch);
 
-        // Route into Personal Mix by default
+        // Route into active monitor mix (or first mix) by default instead of hardcoded mix ID 1
+        let default_mid = if self.config.mixes.iter().any(|m| m.id == self.config.monitor_mix_id) {
+            self.config.monitor_mix_id
+        } else {
+            self.config.mixes.first().map(|m| m.id).unwrap_or(1)
+        };
         let mix_ids: Vec<i32> = self.config.mixes.iter().map(|m| m.id).collect();
         for mid in mix_ids {
-            let routed = mid == 1;
+            let routed = mid == default_mid;
             self.config.cells.push(MatrixCellModel {
                 channel_id: id,
                 mix_id: mid,
@@ -799,14 +874,21 @@ impl AudioController {
     }
 
     pub fn assign_process_to_channel(&mut self, proc_name: &str, ch_id: i32) {
+        let mut affected: Vec<i32> = Vec::new();
         for ch in &mut self.config.channels {
+            let before = ch.process_names.len();
             ch.process_names.retain(|p| !p.eq_ignore_ascii_case(proc_name));
+            if ch.process_names.len() != before {
+                affected.push(ch.id);
+            }
         }
         if let Some(ch) = self.config.channels.iter_mut().find(|c| c.id == ch_id) {
             ch.process_names.push(proc_name.to_string());
+            if !affected.contains(&ch.id) {
+                affected.push(ch.id);
+            }
         }
-        let ids: Vec<i32> = self.config.channels.iter().map(|c| c.id).collect();
-        for id in ids {
+        for id in affected {
             self.sync_channel_to_engine(id);
         }
     }
@@ -1031,7 +1113,8 @@ impl AudioController {
             .spawn(move || {
                 let mut found = Vec::new();
                 if let Ok(exe) = std::env::current_exe() {
-                    let scanner = exe.parent().unwrap().join("BssVstScanner.exe");
+                    if let Some(parent) = exe.parent() {
+                    let scanner = parent.join("BssVstScanner.exe");
                     if scanner.exists() {
                         let mut cmd = Command::new(&scanner);
                         if !extra.trim().is_empty() {
@@ -1052,6 +1135,7 @@ impl AudioController {
                                 }
                             }
                         }
+                    }
                     }
                 }
                 let _ = tx.send(found);
@@ -1088,6 +1172,31 @@ impl AudioController {
             bss_engine_init(sr, bf);
         }
         sync_config_to_engine(&self.config, &self.devices, self.usb_mic_driver_available);
+        self.refresh_usb_counts();
+        self.mark_dirty();
+    }
+
+    /// Cleanly replaces the active profile: tears down stale engine channels/mixes/VSTs/pads,
+    /// reinitializes the audio engine with the imported sample rate & buffer size, and syncs hotkeys!
+    pub fn import_profile_config(&mut self, mut new_cfg: MixerConfig) {
+        new_cfg.sanitize();
+        self.pending_ch_usb_renames.clear();
+        self.pending_mix_renames.clear();
+        self.channel_meters.clear();
+        self.mix_meters.clear();
+        self.channel_smooth_levels.clear();
+        self.mix_smooth_levels.clear();
+        self.pad_states.clear();
+        self.config = new_cfg;
+        let sr = self.config.settings.sample_rate;
+        let bf = self.config.settings.buffer_frames;
+        unsafe {
+            bss_engine_shutdown();
+            bss_engine_init(sr, bf);
+        }
+        sync_config_to_engine(&self.config, &self.devices, self.usb_mic_driver_available);
+        self.refresh_usb_counts();
+        self.rebuild_hotkey_map();
         self.mark_dirty();
     }
 

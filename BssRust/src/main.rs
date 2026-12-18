@@ -16,7 +16,7 @@ use win32::SingleInstanceGuard;
 
 const APP_ICO_BYTES: &[u8] = include_bytes!("../../assets/app.ico");
 
-fn load_embedded_icon() -> Option<Arc<IconData>> {
+pub fn load_embedded_icon() -> Option<Arc<IconData>> {
     let img = image::load_from_memory(APP_ICO_BYTES).ok()?.to_rgba8();
     Some(Arc::new(IconData {
         rgba: img.to_vec(),
@@ -77,16 +77,17 @@ fn main() {
         };
 
         let boot_slot = shared_boot.clone();
+        let app_icon = icon.clone();
         let res = eframe::run_native(
             "Bettter Sound System",
             options,
             Box::new(move |cc| {
                 let (guard, cfg, bg_rx) = boot_slot
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .take()
                     .expect("boot state already consumed");
-                Ok(Box::new(BssDesktopApp::new(cc, guard, cfg, bg_rx, !start_hidden, open_mini_arg)))
+                Ok(Box::new(BssDesktopApp::new(cc, guard, cfg, bg_rx, !start_hidden, open_mini_arg, app_icon)))
             }),
         );
 
@@ -95,7 +96,7 @@ fn main() {
             Err(e) => {
                 win32::log_startup_note(&format!("eframe attempt {} failed: {}", attempt + 1, e));
                 // If closure wasn't consumed (OpenGL/WGL init failed before app creator ran), retry cleanly!
-                if shared_boot.lock().unwrap().is_some() && attempt < 3 {
+                if shared_boot.lock().unwrap_or_else(|e| e.into_inner()).is_some() && attempt < 3 {
                     std::thread::sleep(std::time::Duration::from_millis(800));
                     continue;
                 }

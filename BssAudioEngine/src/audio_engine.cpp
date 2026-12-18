@@ -178,7 +178,6 @@ bool AudioEngine::init(int32_t sampleRate, int32_t bufferFrames) {
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
-    sessionRouter_.startDeviceWatcher();
     policyConfigSupported_ = sessionRouter_.testPolicyConfigAvailable();
     mixerThread_ = std::thread(&AudioEngine::mixerThreadMain, this);
     discoveryThread_ = std::thread(&AudioEngine::discoveryThreadMain, this);
@@ -226,7 +225,6 @@ void AudioEngine::shutdown() {
     sessionRouter_.restoreAllRoutedProcesses();
 
     usbMicServer_.stop();
-    sessionRouter_.stopDeviceWatcher();
     soundboard_.stopAll();
 
     {
@@ -326,12 +324,17 @@ int32_t AudioEngine::enumSessions(BssAudioSessionInfo* out, int32_t maxCount) {
 }
 
 bool AudioEngine::setSilentSinkDevice(const std::wstring& deviceId) {
-    std::lock_guard<std::mutex> lk(stateMutex_);
-    if (silentSinkDeviceId_ != deviceId) {
-        if (deviceId.empty()) {
-            sessionRouter_.restoreAllRoutedProcesses();
+    bool shouldRestore = false;
+    {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        if (silentSinkDeviceId_ != deviceId) {
+            shouldRestore = deviceId.empty();
+            silentSinkDeviceId_ = deviceId;
         }
-        silentSinkDeviceId_ = deviceId;
+    }
+    // Never hold stateMutex_ across synchronous WinRT COM RPCs (prevents audio dropouts!)
+    if (shouldRestore) {
+        sessionRouter_.restoreAllRoutedProcesses();
     }
     return true;
 }
@@ -605,9 +608,10 @@ bool AudioEngine::setMatrixCell(int32_t channelId, int32_t mixId, bool routed, f
         cell.routed = routed;
         cell.targetVolume = std::clamp(volume, 0.0f, 2.0f);
         cell.muted = muted;
-        cell.targetGain = muted ? 0.0f : sliderToGain(cell.targetVolume);
+        cell.targetGain = (routed && !muted) ? sliderToGain(cell.targetVolume) : 0.0f;
         if (!wasRouted && routed) {
-            cell.currentGain = cell.targetGain;
+            // Start newly routed cell at 0.0 so processAudioBlock smoothly ramps up (~2.5ms, zero click!)
+            cell.currentGain = 0.0f;
         }
     }
     wakeDiscovery();
@@ -670,7 +674,22 @@ void AudioEngine::discoveryThreadMain() {
         }
     }
 
+    // Own COM device watcher strictly inside MTA discoveryThreadMain (same apartment for init & teardown!)
+    sessionRouter_.startDeviceWatcher();
+    uint64_t lastDevSeq = sessionRouter_.deviceChangeSeq();
+    std::unordered_map<int32_t, std::pair<uint64_t, uint64_t>> capRetryBackoff; // chId -> (nextMs, delayMs)
+    uint64_t renderRetryNextMs = 0;
+    uint64_t renderRetryDelayMs = 1000;
+
     while (!stopRequested_.load(std::memory_order_acquire)) {
+        const uint64_t curDevSeq = sessionRouter_.deviceChangeSeq();
+        if (curDevSeq != lastDevSeq) {
+            lastDevSeq = curDevSeq;
+            capRetryBackoff.clear();
+            renderRetryNextMs = 0;
+            renderRetryDelayMs = 1000;
+        }
+        const uint64_t loopNowMs = GetTickCount64();
         std::wstring silentSinkCopy;
         {
             std::lock_guard<std::mutex> lk(stateMutex_);
@@ -763,14 +782,18 @@ void AudioEngine::discoveryThreadMain() {
                         }
                     }
                 }
-                // If an app was unassigned from all BSS_SRC_APPS channels while still running, restore to Windows Default
+                // If an app was unassigned from all BSS_SRC_APPS channels while still running, restore to Windows Default;
+                // also prune exited PIDs so Windows PID reuse never confuses routing state!
                 for (auto it = autoRoutedPidTargets_.begin(); it != autoRoutedPidTargets_.end();) {
                     const uint32_t pid = it->first;
                     bool stillInSessions = false;
                     for (const auto& s : sessions) {
                         if (s.pid == pid) { stillInSessions = true; break; }
                     }
-                    if (stillInSessions && desiredRoutedPids.count(pid) == 0) {
+                    if (!stillInSessions) {
+                        lastRerouteTickMs_.erase(pid);
+                        it = autoRoutedPidTargets_.erase(it);
+                    } else if (desiredRoutedPids.count(pid) == 0) {
                         routeCmds.emplace_back(pid, L"");
                         lastRerouteTickMs_.erase(pid);
                         it = autoRoutedPidTargets_.erase(it);
@@ -815,14 +838,24 @@ void AudioEngine::discoveryThreadMain() {
             for (auto& [chId, ch] : channels_) {
                 if (!ch) continue;
 
-                // Restart failed hardware/loopback capture streams automatically (device hot-plug resilience)
+                // Restart failed hardware/loopback capture streams with exponential backoff (1s->5s, reset on hot-plug)
+                // so an unplugged mic never causes a thread-spawn storm while dragging sliders!
                 if ((ch->sourceType == BSS_SRC_CAPTURE_DEVICE || ch->sourceType == BSS_SRC_RENDER_LOOPBACK) &&
-                    !ch->deviceId.empty() && (!ch->deviceCapture || ch->deviceCapture->hasFailed())) {
-                    if (ch->deviceCapture) staleCaps.push_back(std::move(ch->deviceCapture));
-                    ch->deviceCapture = std::make_unique<WasapiCaptureStream>(
-                        ch->sourceType == BSS_SRC_CAPTURE_DEVICE ? CaptureKind::PhysicalCapture : CaptureKind::EndpointLoopback,
-                        ch->deviceId, 0, sampleRate_);
-                    ch->deviceCapture->start();
+                    !ch->deviceId.empty()) {
+                    if (!ch->deviceCapture || ch->deviceCapture->hasFailed()) {
+                        auto& bo = capRetryBackoff[chId];
+                        if (loopNowMs >= bo.first) {
+                            if (ch->deviceCapture) staleCaps.push_back(std::move(ch->deviceCapture));
+                            ch->deviceCapture = std::make_unique<WasapiCaptureStream>(
+                                ch->sourceType == BSS_SRC_CAPTURE_DEVICE ? CaptureKind::PhysicalCapture : CaptureKind::EndpointLoopback,
+                                ch->deviceId, 0, sampleRate_);
+                            ch->deviceCapture->start();
+                            uint64_t nextDelay = bo.second == 0 ? 1000 : std::min<uint64_t>(bo.second * 2, 5000);
+                            bo = { loopNowMs + nextDelay, nextDelay };
+                        }
+                    } else {
+                        capRetryBackoff.erase(chId);
+                    }
                 }
 
                 if (ch->sourceType != BSS_SRC_APPS && ch->sourceType != BSS_SRC_SYSTEM_OTHER) {
@@ -997,12 +1030,21 @@ void AudioEngine::discoveryThreadMain() {
                 }
             }
 
-            // Re-check any failed render streams (device hot-plug recovery)
+            // Re-check any failed render streams with exponential backoff (reset immediately on hot-plug!)
             bool anyRenderFailed = false;
             for (const auto& [_, rs] : renderStreams_) {
                 if (rs && rs->hasFailed()) { anyRenderFailed = true; break; }
             }
-            if (anyRenderFailed) syncRenderStreamsLocked(staleRenders);
+            if (anyRenderFailed) {
+                if (loopNowMs >= renderRetryNextMs) {
+                    syncRenderStreamsLocked(staleRenders);
+                    renderRetryNextMs = loopNowMs + renderRetryDelayMs;
+                    renderRetryDelayMs = std::min<uint64_t>(renderRetryDelayMs * 2, 5000);
+                }
+            } else {
+                renderRetryNextMs = 0;
+                renderRetryDelayMs = 1000;
+            }
         }
 
         // Stop stale capture/render streams strictly OUTSIDE stateMutex_ so mixerThreadMain()
@@ -1033,6 +1075,7 @@ void AudioEngine::discoveryThreadMain() {
         }
     }
 
+    sessionRouter_.stopDeviceWatcher();
     if (comInit) CoUninitialize();
 }
 
@@ -1093,14 +1136,16 @@ void AudioEngine::mixerThreadMain() {
             if (wait100ns > 1000) {
                 LARGE_INTEGER relDue{};
                 relDue.QuadPart = -std::min(wait100ns, period100ns * 2);
+                const DWORD waitTimeoutMs = static_cast<DWORD>(std::ceil(blockDurationUs / 1000.0) * 2.0) + 15;
                 SetWaitableTimer(timer, &relDue, 0, nullptr, nullptr, FALSE);
-                WaitForSingleObject(timer, 25);
+                WaitForSingleObject(timer, waitTimeoutMs);
             }
         }
     }
 
     if (timer) CloseHandle(timer);
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+    sessionRouter_.stopDeviceWatcher();
     if (comInit) CoUninitialize();
 }
 
@@ -1269,11 +1314,15 @@ void AudioEngine::processAudioBlock(size_t frames) {
         for (auto& [chId, ch] : channels_) {
             if (!ch) continue;
             auto cit = matrix_.find(cellKey(chId, mixId));
-            if (cit == matrix_.end() || !cit->second.routed) continue;
+            if (cit == matrix_.end()) continue;
 
             auto& cell = cit->second;
-            const float tgtCellGain = cell.targetGain;
+            const float tgtCellGain = cell.routed ? cell.targetGain : 0.0f;
             float cg = cell.currentGain;
+            if (!cell.routed && cg < 1e-5f) {
+                cell.currentGain = 0.0f;
+                continue;
+            }
 
             if (cell.skipEcho || !ch->hasSignal) {
                 cell.currentGain = tgtCellGain;

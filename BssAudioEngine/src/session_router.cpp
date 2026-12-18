@@ -334,8 +334,11 @@ void SessionRouter::clearVolumeCache() {
 
 std::vector<BssAudioDeviceInfo> SessionRouter::enumerateDevices() {
     std::vector<BssAudioDeviceInfo> result;
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool comInit = SUCCEEDED(hrCom);
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
 
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
@@ -425,14 +428,16 @@ std::vector<BssAudioDeviceInfo> SessionRouter::enumerateDevices() {
         }
     }
 
-    if (comInit) CoUninitialize();
     return result;
 }
 
 std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstring& silentSinkId, bool needUiMetadata) {
     std::vector<DiscoveredSession> result;
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool comInit = SUCCEEDED(hrCom);
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
 
     const DWORD selfPid = GetCurrentProcessId();
     std::lock_guard<std::mutex> cacheLk(sessionCacheMutex_);
@@ -479,10 +484,7 @@ std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstri
         }
     }
 
-    // Prevent unbounded PID cache growth over days of uptime
-    if (pidInfoCache_.size() > 128) {
-        pidInfoCache_.clear();
-    }
+    std::unordered_set<uint32_t> seenPids;
 
     for (const auto& entry : cachedSessionMgrs_) {
         auto* mgr = static_cast<IAudioSessionManager2*>(entry.mgr);
@@ -522,6 +524,7 @@ std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstri
                 ds.processName = L"system sounds";
                 ds.displayName = L"System Sounds";
             } else {
+                seenPids.insert(pid);
                 auto pit = pidInfoCache_.find(pid);
                 if (pit == pidInfoCache_.end()) {
                     CachedPidInfo info;
@@ -565,7 +568,15 @@ std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstri
         }
     }
 
-    if (comInit) CoUninitialize();
+    // Prune exited PIDs immediately so Windows PID reuse never misidentifies a newly launched app!
+    for (auto it = pidInfoCache_.begin(); it != pidInfoCache_.end();) {
+        if (seenPids.count(it->first) == 0) {
+            it = pidInfoCache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     return result;
 }
 
@@ -580,12 +591,15 @@ void SessionRouter::applySessionVolume(uint32_t pid, const std::wstring& endpoin
         if (it != volCache_.end() && std::fabs(it->second.vol - volume) < 0.004f && it->second.muted == muted) {
             return;
         }
-        volCache_[key] = { volume, muted };
     }
 
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool comInit = SUCCEEDED(hrCom);
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
 
+    bool appliedOk = false;
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
         ComPtr<IMMDevice> dev;
@@ -617,11 +631,15 @@ void SessionRouter::applySessionVolume(uint32_t pid, const std::wstring& endpoin
                             BOOL curMute = FALSE;
                             sav->GetMasterVolume(&curVol);
                             sav->GetMute(&curMute);
+                            HRESULT hrV = S_OK, hrM = S_OK;
                             if (std::fabs(curVol - volume) > 0.005f) {
-                                sav->SetMasterVolume(volume, nullptr);
+                                hrV = sav->SetMasterVolume(volume, nullptr);
                             }
                             if ((curMute != FALSE) != muted) {
-                                sav->SetMute(muted ? TRUE : FALSE, nullptr);
+                                hrM = sav->SetMute(muted ? TRUE : FALSE, nullptr);
+                            }
+                            if (SUCCEEDED(hrV) && SUCCEEDED(hrM)) {
+                                appliedOk = true;
                             }
                         }
                     }
@@ -630,7 +648,11 @@ void SessionRouter::applySessionVolume(uint32_t pid, const std::wstring& endpoin
         }
     }
 
-    if (comInit) CoUninitialize();
+    if (appliedOk) {
+        std::lock_guard<std::mutex> lk(volCacheMutex_);
+        if (volCache_.size() > 128) volCache_.clear();
+        volCache_[key] = { volume, muted };
+    }
 }
 
 bool SessionRouter::setPersistedEndpointInternal(uint32_t pid, const std::wstring& endpointId) {
@@ -733,8 +755,11 @@ bool SessionRouter::testPolicyConfigAvailable() {
 
 bool SessionRouter::renameAudioEndpoint(const std::wstring& deviceId, const std::wstring& newDesc, const std::wstring& newInterfaceName) {
     if (deviceId.empty()) return false;
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool comInit = SUCCEEDED(hrCom);
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
 
     bool ok = false;
     ComPtr<IPolicyConfigBss> pc;
@@ -759,13 +784,15 @@ bool SessionRouter::renameAudioEndpoint(const std::wstring& deviceId, const std:
         }
     }
 
-    if (comInit) CoUninitialize();
     return ok;
 }
 
 std::wstring SessionRouter::getDefaultCaptureEndpointId() {
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool comInit = SUCCEEDED(hrCom);
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
     std::wstring res;
 
     ComPtr<IMMDeviceEnumerator> en;
@@ -779,14 +806,16 @@ std::wstring SessionRouter::getDefaultCaptureEndpointId() {
             }
         }
     }
-    if (comInit) CoUninitialize();
     return res;
 }
 
 bool SessionRouter::setDefaultCaptureEndpoint(const std::wstring& deviceId) {
     if (deviceId.empty()) return false;
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool comInit = SUCCEEDED(hrCom);
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
     bool ok = false;
 
     ComPtr<IPolicyConfigBss> pc;
@@ -796,13 +825,15 @@ bool SessionRouter::setDefaultCaptureEndpoint(const std::wstring& deviceId) {
         HRESULT hr3 = pc->SetDefaultEndpoint(deviceId.c_str(), eCommunications);
         ok = SUCCEEDED(hr1) || SUCCEEDED(hr2) || SUCCEEDED(hr3);
     }
-    if (comInit) CoUninitialize();
     return ok;
 }
 
 std::wstring SessionRouter::getDefaultRenderEndpointId() {
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool comInit = SUCCEEDED(hrCom);
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
     std::wstring res;
 
     ComPtr<IMMDeviceEnumerator> en;
@@ -816,14 +847,16 @@ std::wstring SessionRouter::getDefaultRenderEndpointId() {
             }
         }
     }
-    if (comInit) CoUninitialize();
     return res;
 }
 
 bool SessionRouter::setDefaultRenderEndpoint(const std::wstring& deviceId) {
     if (deviceId.empty()) return false;
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool comInit = SUCCEEDED(hrCom);
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
     bool ok = false;
 
     ComPtr<IPolicyConfigBss> pc;
@@ -833,7 +866,6 @@ bool SessionRouter::setDefaultRenderEndpoint(const std::wstring& deviceId) {
         HRESULT hr3 = pc->SetDefaultEndpoint(deviceId.c_str(), eCommunications);
         ok = SUCCEEDED(hr1) || SUCCEEDED(hr2) || SUCCEEDED(hr3);
     }
-    if (comInit) CoUninitialize();
     return ok;
 }
 

@@ -2,9 +2,9 @@ use crate::controller::AudioController;
 use crate::ffi::{bss_vst3_open_editor, bss_vst3_set_bypass, to_wide_null};
 use crate::icons::{draw_icon, Icon};
 use crate::theme::*;
-use crate::views::TextureCache;
+use crate::views::{hotkey_recorder_row, TextureCache};
 use crate::win32;
-use egui::{pos2, vec2, Align, Color32, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui};
+use egui::{pos2, vec2, Align, Color32, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use std::collections::HashSet;
 
 const SUGGESTED_APPS: &[(&str, &str)] = &[
@@ -27,7 +27,8 @@ pub struct ChannelInspectorState {
     pub app_picker_open: bool,
     pub app_search: String,
     pub editing_hotkey: bool,
-    pub hotkey_buf: String,
+    pub recording_hotkey: bool,
+    pub confirm_delete: bool,
 }
 
 impl ChannelInspectorState {
@@ -38,7 +39,8 @@ impl ChannelInspectorState {
             app_picker_open: false,
             app_search: String::new(),
             editing_hotkey: false,
-            hotkey_buf: String::new(),
+            recording_hotkey: false,
+            confirm_delete: false,
         }
     }
 }
@@ -68,12 +70,14 @@ pub fn render_channel_inspector_modal(
 
     let meters = ctrl.channel_meters.get(&ch_id).copied().unwrap_or_default();
 
+    let modal_sz = clamp_modal_size(ctx, vec2(690.0, 535.0));
+
     egui::Window::new("Channel Inspector")
         .id(egui::Id::new("bss_channel_inspector_modal"))
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .fixed_size(vec2(690.0, 520.0))
+        .fixed_size(modal_sz)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             // Top bar: Editable Name + Close X
@@ -87,9 +91,22 @@ pub fn render_channel_inspector_modal(
                 if resp.changed() {
                     ctrl.rename_channel(ch_id, name);
                 }
+                if resp.lost_focus() && ctrl.config.channels[ch_idx].name.trim().is_empty() {
+                    ctrl.rename_channel(ch_id, "Channel".to_string());
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(RichText::new("✕").size(15.0)).clicked() {
+                    let (xrect, xresp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                    if ui.is_rect_visible(xrect) {
+                        if xresp.hovered() {
+                            ui.painter().rect_filled(xrect, CornerRadius::same(6), BG_ELEVATED);
+                        }
+                        let c = xrect.center();
+                        let col = if xresp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                        ui.painter().line_segment([pos2(c.x - 5.0, c.y - 5.0), pos2(c.x + 5.0, c.y + 5.0)], Stroke::new(1.6_f32, col));
+                        ui.painter().line_segment([pos2(c.x + 5.0, c.y - 5.0), pos2(c.x - 5.0, c.y + 5.0)], Stroke::new(1.6_f32, col));
+                    }
+                    if xresp.on_hover_text("Close (Esc)").clicked() {
                         should_close = true;
                     }
                 });
@@ -172,8 +189,8 @@ pub fn render_channel_inspector_modal(
                                 }
                                 ui.separator();
                                 if ui.button("Set Mute Hotkey...").clicked() {
-                                    state.hotkey_buf = ctrl.config.channels[ch_idx].mute_hotkey.clone();
                                     state.editing_hotkey = true;
+                                    state.recording_hotkey = true;
                                     ui.close_menu();
                                 }
                             });
@@ -194,32 +211,35 @@ pub fn render_channel_inspector_modal(
 
                     ui.add_space(22.0);
 
-                    // Live Stereo Meter Bars (L & R)
+                    // Live Stereo Meter Bars (L & R) + Clip LED
                     let draw_bar = |ui: &mut Ui, peak: f32| {
-                        let (r, _) = ui.allocate_exact_size(vec2(250.0, 5.0), Sense::hover());
+                        let (r, _) = ui.allocate_exact_size(vec2(236.0, 5.0), Sense::hover());
                         let p = ui.painter();
                         p.rect_filled(r, CornerRadius::same(3), Color32::from_rgb(0x2B, 0x2B, 0x2E));
                         if peak > 0.002 {
                             let l = ((20.0 * peak.min(1.2).log10() + 54.0) / 54.0).clamp(0.0, 1.0);
-                            p.rect_filled(Rect::from_min_size(r.min, vec2(r.width() * l, r.height())), CornerRadius::same(3), ACCENT_TEAL);
+                            let col = if l > 0.88 { ACCENT_RED } else if l > 0.72 { ACCENT_AMBER } else { ACCENT_TEAL };
+                            p.rect_filled(Rect::from_min_size(r.min, vec2(r.width() * l, r.height())), CornerRadius::same(3), col);
                         }
                     };
-                    ui.horizontal(|ui| { ui.add_space(14.0); draw_bar(ui, meters.post_peak_l); });
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        draw_bar(ui, meters.post_peak_l);
+                        draw_clip_led(ui, meters.is_clipping != 0);
+                    });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| { ui.add_space(14.0); draw_bar(ui, meters.post_peak_r); });
 
-                    if state.editing_hotkey {
+                    if state.editing_hotkey || !ctrl.config.channels[ch_idx].mute_hotkey.is_empty() {
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Mute key:").size(11.5));
-                            ui.add(egui::TextEdit::singleline(&mut state.hotkey_buf).desired_width(120.0).hint_text("Ctrl+Alt+M"));
-                            if ui.button("Save").clicked() {
-                                ctrl.config.channels[ch_idx].mute_hotkey = state.hotkey_buf.trim().to_string();
-                                ctrl.rebuild_hotkey_map();
-                                ctrl.mark_dirty();
-                                state.editing_hotkey = false;
-                            }
-                        });
+                        ui.label(RichText::new("MUTE HOTKEY").size(10.0).strong().color(TEXT_MUTED));
+                        let mut combo = ctrl.config.channels[ch_idx].mute_hotkey.clone();
+                        let failed = ctrl.failed_hotkeys.clone();
+                        if hotkey_recorder_row(ui, &mut combo, &mut state.recording_hotkey, &failed) {
+                            ctrl.config.channels[ch_idx].mute_hotkey = combo;
+                            ctrl.rebuild_hotkey_map();
+                            ctrl.mark_dirty();
+                        }
                     }
                 });
 
@@ -242,7 +262,7 @@ pub fn render_channel_inspector_modal(
 
                     egui::Frame::new()
                         .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .corner_radius(CornerRadius::same(9))
                         .inner_margin(10.0)
                         .show(ui, |ui| {
@@ -251,10 +271,10 @@ pub fn render_channel_inspector_modal(
                                 let src_type = ctrl.config.channels[ch_idx].source_type;
                                 let ch_name_now = ctrl.config.channels[ch_idx].name.clone();
                                 if crate::controller::channel_uses_virtual_playback(src_type) && ctrl.usb_mic_driver_available {
-                                    let ep_ready = !crate::ffi::usb_ch_get_endpoint(ch_id).is_empty();
+                                    let ep_ready = ctrl.usb_ch_endpoints.get(&ch_id).map(|s| !s.is_empty()).unwrap_or(false);
                                     egui::Frame::new()
                                         .fill(Color32::from_rgb(0x10, 0x1A, 0x18))
-                                        .stroke(Stroke::new(1.0, ACCENT_TEAL.linear_multiply(0.28)))
+                                        .stroke(Stroke::new(1.0_f32, ACCENT_TEAL.linear_multiply(0.28)))
                                         .corner_radius(CornerRadius::same(7))
                                         .inner_margin(vec2(9.0, 6.0))
                                         .show(ui, |ui| {
@@ -322,7 +342,14 @@ pub fn render_channel_inspector_modal(
                                                         ui.label(RichText::new("(Unavailable)").size(11.5).color(TEXT_MUTED));
                                                     }
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        if ui.small_button("🗑").clicked() {
+                                                        let (trect, tresp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                                                        if ui.is_rect_visible(trect) {
+                                                            if tresp.hovered() {
+                                                                ui.painter().rect_filled(trect, CornerRadius::same(5), Color32::from_rgb(0x3B, 0x1D, 0x20));
+                                                            }
+                                                            draw_icon(ui.painter(), Icon::Trash, trect.center(), 13.5, if tresp.hovered() { ACCENT_RED } else { TEXT_MUTED });
+                                                        }
+                                                        if tresp.on_hover_text("Unassign app").clicked() {
                                                             to_remove_proc = Some(proc.clone());
                                                         }
                                                     });
@@ -350,20 +377,30 @@ pub fn render_channel_inspector_modal(
 
                                     if state.app_picker_open {
                                         let pop_pos = pos2(add_btn.rect.left(), (add_btn.rect.top() - 295.0).max(20.0));
-                                        egui::Area::new(egui::Id::new("bss_add_app_picker"))
+                                        let area_resp = egui::Area::new(egui::Id::new("bss_add_app_picker"))
                                             .fixed_pos(pop_pos)
                                             .order(egui::Order::Foreground)
                                             .show(ui.ctx(), |ui| {
                                                 egui::Frame::popup(ui.style())
                                                     .fill(Color32::from_rgb(0x1C, 0x1C, 0x1F))
-                                                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x3B, 0x3B, 0x40)))
+                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x3B, 0x3B, 0x40)))
                                                     .corner_radius(CornerRadius::same(9))
                                                     .inner_margin(10.0)
                                                     .show(ui, |ui| {
                                                         ui.set_width(330.0);
                                                         ui.horizontal(|ui| {
                                                             ui.add(egui::TextEdit::singleline(&mut state.app_search).hint_text("Search active or installed apps...").desired_width(290.0));
-                                                            if ui.small_button("✕").clicked() { state.app_picker_open = false; }
+                                                            let (xr, xre) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                                                            if ui.is_rect_visible(xr) {
+                                                                if xre.hovered() {
+                                                                    ui.painter().rect_filled(xr, CornerRadius::same(4), BG_ELEVATED);
+                                                                }
+                                                                let c = xr.center();
+                                                                let col = if xre.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                                                                ui.painter().line_segment([pos2(c.x - 4.0, c.y - 4.0), pos2(c.x + 4.0, c.y + 4.0)], Stroke::new(1.5_f32, col));
+                                                                ui.painter().line_segment([pos2(c.x + 4.0, c.y - 4.0), pos2(c.x - 4.0, c.y + 4.0)], Stroke::new(1.5_f32, col));
+                                                            }
+                                                            if xre.clicked() { state.app_picker_open = false; }
                                                         });
                                                         ui.add_space(6.0);
 
@@ -392,7 +429,7 @@ pub fn render_channel_inspector_modal(
 
                                                             // 2. Suggested apps
                                                             let sugg: Vec<_> = SUGGESTED_APPS.iter()
-                                                                .filter(|&&(n, e)| !assigned_set.contains(&e.to_ascii_lowercase()) && !shown.contains(&e.to_ascii_lowercase()))
+                                                                .filter(|&&(_n, e)| !assigned_set.contains(&e.to_ascii_lowercase()) && !shown.contains(&e.to_ascii_lowercase()))
                                                                 .filter(|&&(n, e)| filter.is_empty() || n.to_ascii_lowercase().contains(&filter) || e.to_ascii_lowercase().contains(&filter))
                                                                 .take(6)
                                                                 .collect();
@@ -439,6 +476,13 @@ pub fn render_channel_inspector_modal(
                                                         }
                                                     });
                                             });
+                                        if !add_btn.clicked() && ui.ctx().input(|i| i.pointer.any_pressed()) {
+                                            if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                                                if !area_resp.response.rect.contains(pos) && !add_btn.rect.contains(pos) {
+                                                    state.app_picker_open = false;
+                                                }
+                                            }
+                                        }
                                     }
                                 } else if src_type == 1 || src_type == 2 {
                                     // Hardware Mic or Virtual Render Loopback Picker
@@ -491,7 +535,7 @@ pub fn render_channel_inspector_modal(
                                             .color(TEXT_MUTED),
                                     );
                                     ui.add_space(8.0);
-                                    let sys_ep = crate::ffi::usb_ch_get_endpoint(ch_id);
+                                    let sys_ep = ctrl.usb_ch_endpoints.get(&ch_id).cloned().unwrap_or_default();
                                     let claimed: HashSet<String> = ctrl.config.channels.iter()
                                         .filter(|c| c.source_type == 0)
                                         .flat_map(|c| c.process_names.iter().map(|p| p.to_ascii_lowercase()))
@@ -574,7 +618,7 @@ pub fn render_channel_inspector_modal(
                                     if ctrl.config.channels[ch_idx].vst_slots.is_empty() {
                                         egui::Frame::new()
                                             .fill(Color32::from_rgb(0x18, 0x18, 0x1B))
-                                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                             .corner_radius(CornerRadius::same(7))
                                             .inner_margin(vec2(10.0, 7.0))
                                             .show(ui, |ui| {
@@ -591,7 +635,7 @@ pub fn render_channel_inspector_modal(
                                         for slot in &vst_slots {
                                             egui::Frame::new()
                                                 .fill(Color32::from_rgb(0x1B, 0x1B, 0x1E))
-                                                .stroke(Stroke::new(1.0, if !slot.bypassed { ACCENT_TEAL.linear_multiply(0.35) } else { BORDER_SUBTLE }))
+                                                .stroke(Stroke::new(1.0_f32, if !slot.bypassed { ACCENT_TEAL.linear_multiply(0.35) } else { BORDER_SUBTLE }))
                                                 .corner_radius(CornerRadius::same(7))
                                                 .inner_margin(vec2(10.0, 6.0))
                                                 .show(ui, |ui| {
@@ -655,18 +699,32 @@ pub fn render_channel_inspector_modal(
             });
 
             ui.add_space(12.0);
-            // Bottom Footer: Remove Channel | Close window
+            // Bottom Footer: Remove Channel (two-step confirmation) | Close window
             ui.horizontal(|ui| {
-                if ui
+                if state.confirm_delete {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Confirm Delete").color(Color32::WHITE).strong())
+                                .fill(ACCENT_RED)
+                                .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
+                    {
+                        should_remove = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        state.confirm_delete = false;
+                    }
+                } else if ui
                     .add(
                         egui::Button::new(RichText::new("Remove channel").color(ACCENT_RED))
                             .fill(Color32::from_rgb(0x2D, 0x1B, 0x1D))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(0x5A, 0x28, 0x2E)))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x5A, 0x28, 0x2E)))
                             .corner_radius(CornerRadius::same(7)),
                     )
                     .clicked()
                 {
-                    should_remove = true;
+                    state.confirm_delete = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -698,7 +756,7 @@ fn quick_fx_row(ui: &mut Ui, title: &str, desc: &str, on: &mut bool) -> bool {
     let mut changed = false;
     egui::Frame::new()
         .fill(Color32::from_rgb(0x1B, 0x1B, 0x1D))
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(vec2(10.0, 6.0))
         .show(ui, |ui| {

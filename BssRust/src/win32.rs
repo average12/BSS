@@ -41,6 +41,7 @@ const ID_TRAY_EXIT: usize = 1004;
 pub enum HostEvent {
     ShowWindow,
     ToggleMicMute,
+    #[allow(dead_code)]
     StopAllSounds,
     ExitApp,
     HotkeyPressed(i32),
@@ -119,14 +120,19 @@ pub fn apply_dark_titlebars_for_pid() {
         let target_pid = lparam as u32;
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == target_pid && IsWindowVisible(hwnd) != 0 {
-            let dark: BOOL = 1;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-                &dark as *const _ as *const _,
-                std::mem::size_of::<BOOL>() as u32,
-            );
+        if pid == target_pid {
+            let mut title = [0u16; 128];
+            let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            let is_bss_win = len > 0 && String::from_utf16_lossy(&title[..len as usize]).contains("Bettter Sound System");
+            if IsWindowVisible(hwnd) != 0 || is_bss_win {
+                let dark: BOOL = 1;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                    &dark as *const _ as *const _,
+                    std::mem::size_of::<BOOL>() as u32,
+                );
+            }
         }
         1
     }
@@ -144,7 +150,8 @@ pub fn bring_app_windows_to_front() {
             let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
             if len > 0 {
                 let s = String::from_utf16_lossy(&title[..len as usize]);
-                if s.contains("Bettter Sound System") {
+                // Only bring the main window to front — never accidentally resurrect a hidden Mini Mixer!
+                if s.contains("Bettter Sound System") && !s.contains("Mini") {
                     ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
                 }
@@ -683,6 +690,8 @@ struct HostSharedState {
     tx: Sender<HostEvent>,
     egui_ctx: Mutex<Option<egui::Context>>,
     hotkeys: Mutex<Vec<HotkeySpec>>,
+    registered_ids: Mutex<Vec<i32>>,
+    failed_combos: Mutex<Vec<String>>,
     wm_show_existing: u32,
     wm_taskbar_created: u32,
 }
@@ -728,6 +737,8 @@ impl TrayAndHotkeyHost {
             tx,
             egui_ctx: Mutex::new(None),
             hotkeys: Mutex::new(Vec::new()),
+            registered_ids: Mutex::new(Vec::new()),
+            failed_combos: Mutex::new(Vec::new()),
             wm_show_existing: wm_show,
             wm_taskbar_created: wm_taskbar,
         });
@@ -754,7 +765,10 @@ impl TrayAndHotkeyHost {
                     WS_OVERLAPPED, 0, 0, 0, 0,
                     std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
                 );
-                *hwnd_clone.lock().unwrap() = hwnd as usize;
+                if hwnd.is_null() {
+                    return;
+                }
+                *hwnd_clone.lock().unwrap_or_else(|e| e.into_inner()) = hwnd as usize;
 
                 // At Windows boot, explorer.exe's tray may not exist yet — retry every 1s until NIM_ADD succeeds!
                 if !try_add_tray_icon(hwnd) {
@@ -786,17 +800,25 @@ impl TrayAndHotkeyHost {
 
     pub fn set_egui_ctx(&self, ctx: egui::Context) {
         if let Some(st) = HOST_STATE.get() {
-            *st.egui_ctx.lock().unwrap() = Some(ctx);
+            *st.egui_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
         }
     }
 
     pub fn update_hotkeys(&self, specs: Vec<HotkeySpec>) {
         if let Some(st) = HOST_STATE.get() {
-            *st.hotkeys.lock().unwrap() = specs;
+            *st.hotkeys.lock().unwrap_or_else(|e| e.into_inner()) = specs;
         }
-        let h = *self.hwnd.lock().unwrap();
+        let h = *self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
         if h != 0 {
             unsafe { PostMessageW(h as HWND, WM_REBUILD_HOTKEYS, 0, 0) };
+        }
+    }
+
+    pub fn failed_hotkey_combos(&self) -> Vec<String> {
+        if let Some(st) = HOST_STATE.get() {
+            st.failed_combos.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            Vec::new()
         }
     }
 
@@ -809,7 +831,7 @@ impl TrayAndHotkeyHost {
     }
 
     pub fn shutdown(&self) {
-        let h = *self.hwnd.lock().unwrap();
+        let h = *self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
         if h != 0 {
             unsafe { PostMessageW(h as HWND, WM_SHUTDOWN_HOST, 0, 0) };
         }
@@ -819,19 +841,22 @@ impl TrayAndHotkeyHost {
 fn emit_event(ev: HostEvent) {
     if let Some(st) = HOST_STATE.get() {
         let _ = st.tx.send(ev);
-        if let Some(ctx) = st.egui_ctx.lock().unwrap().as_ref() {
+        if let Some(ctx) = st.egui_ctx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             ctx.request_repaint();
         }
     }
 }
 
 unsafe fn unregister_all_hotkeys(hwnd: HWND) {
-    for id in 1..=256 {
-        let _ = UnregisterHotKey(hwnd, id);
+    if let Some(st) = HOST_STATE.get() {
+        let mut ids = st.registered_ids.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids.drain(..) {
+            let _ = UnregisterHotKey(hwnd, id);
+        }
     }
 }
 
-fn parse_hotkey(combo: &str) -> Option<(u32, u32)> {
+pub fn parse_hotkey(combo: &str) -> Option<(u32, u32)> {
     let mut mods = MOD_NOREPEAT;
     let mut vk: Option<u32> = None;
     for raw in combo.split('+') {
@@ -853,19 +878,37 @@ fn parse_hotkey(combo: &str) -> Option<(u32, u32)> {
             "END" => vk = Some(0x23),
             "PGUP" | "PAGEUP" => vk = Some(0x21),
             "PGDN" | "PAGEDOWN" => vk = Some(0x22),
-            "UP" => vk = Some(0x26),
-            "DOWN" => vk = Some(0x28),
-            "LEFT" => vk = Some(0x25),
-            "RIGHT" => vk = Some(0x27),
+            "UP" | "ARROWUP" => vk = Some(0x26),
+            "DOWN" | "ARROWDOWN" => vk = Some(0x28),
+            "LEFT" | "ARROWLEFT" => vk = Some(0x25),
+            "RIGHT" | "ARROWRIGHT" => vk = Some(0x27),
+            "MINUS" | "-" => vk = Some(0xBD),       // VK_OEM_MINUS
+            "PLUS" | "EQUALS" | "=" => vk = Some(0xBB), // VK_OEM_PLUS
+            "COMMA" | "," => vk = Some(0xBC),       // VK_OEM_COMMA
+            "PERIOD" | "." => vk = Some(0xBE),      // VK_OEM_PERIOD
+            "SLASH" | "/" => vk = Some(0xBF),       // VK_OEM_2
+            "BACKSLASH" | "\\" => vk = Some(0xDC),  // VK_OEM_5
+            "SEMICOLON" | ";" => vk = Some(0xBA),   // VK_OEM_1
+            "QUOTE" | "'" => vk = Some(0xDE),       // VK_OEM_7
+            "OPENBRACKET" | "[" => vk = Some(0xDB), // VK_OEM_4
+            "CLOSEBRACKET" | "]" => vk = Some(0xDD),// VK_OEM_6
+            "BACKTICK" | "`" => vk = Some(0xC0),    // VK_OEM_3
             s if s.starts_with('F') && s.len() <= 3 => {
                 if let Ok(n) = s[1..].parse::<u32>() {
                     if (1..=24).contains(&n) { vk = Some(0x6F + n); }
                 }
             }
-            s if s.starts_with("NUMPAD") || s.starts_with("NUM") => {
-                let d = s.trim_start_matches("NUMPAD").trim_start_matches("NUM");
+            s if s.starts_with("NUMPAD") => {
+                let d = s.trim_start_matches("NUMPAD");
                 if let Ok(n) = d.parse::<u32>() {
                     if n <= 9 { vk = Some(0x60 + n); }
+                }
+            }
+            // egui Key::Num0..Num9 formats as "Num0".."Num9" — map to top-row digits 0x30..0x39!
+            s if s.starts_with("NUM") => {
+                let d = s.trim_start_matches("NUM");
+                if let Ok(n) = d.parse::<u32>() {
+                    if n <= 9 { vk = Some(0x30 + n); }
                 }
             }
             s if s.len() == 1 => {
@@ -906,10 +949,19 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_REBUILD_HOTKEYS => {
             unregister_all_hotkeys(hwnd);
             if let Some(st) = HOST_STATE.get() {
-                let specs = st.hotkeys.lock().unwrap().clone();
+                let specs = st.hotkeys.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut reg = st.registered_ids.lock().unwrap_or_else(|e| e.into_inner());
+                let mut failed = st.failed_combos.lock().unwrap_or_else(|e| e.into_inner());
+                failed.clear();
                 for s in specs {
                     if let Some((mods, vk)) = parse_hotkey(&s.combo) {
-                        let _ = RegisterHotKey(hwnd, s.id, mods, vk);
+                        if RegisterHotKey(hwnd, s.id, mods, vk) != 0 {
+                            reg.push(s.id);
+                        } else {
+                            failed.push(s.combo);
+                        }
+                    } else {
+                        failed.push(s.combo);
                     }
                 }
             }

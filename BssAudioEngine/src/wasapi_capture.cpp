@@ -60,11 +60,13 @@ public:
     HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override {
         HRESULT hrActivate = E_FAIL;
         ComPtr<IUnknown> unk;
+        HRESULT res = E_FAIL;
         if (op && SUCCEEDED(op->GetActivateResult(&hrActivate, &unk)) && SUCCEEDED(hrActivate) && unk) {
-            hrResult_ = unk.As(&audioClient_);
+            res = unk.As(&audioClient_);
         } else {
-            hrResult_ = FAILED(hrActivate) ? hrActivate : E_FAIL;
+            res = FAILED(hrActivate) ? hrActivate : E_FAIL;
         }
+        hrResult_.store(res, std::memory_order_release);
         if (doneEvent_) SetEvent(doneEvent_);
         return S_OK;
     }
@@ -81,13 +83,13 @@ public:
         return false;
     }
 
-    HRESULT resultHr() const { return hrResult_; }
+    HRESULT resultHr() const { return hrResult_.load(std::memory_order_acquire); }
     ComPtr<IAudioClient> client() const { return audioClient_; }
 
 private:
     std::atomic<long> refCount_{1};
     HANDLE doneEvent_ = nullptr;
-    HRESULT hrResult_ = E_FAIL;
+    std::atomic<HRESULT> hrResult_{E_FAIL};
     ComPtr<IAudioClient> audioClient_;
 };
 
@@ -249,6 +251,12 @@ void WasapiCaptureStream::convertToStereoFloat(
         } else if (channels == 2) {
             out[f * 2] = readSample(fp);
             out[f * 2 + 1] = readSample(fp + bytesPerSample);
+        } else if (channels == 4) {
+            // Quadraphonic (FL, FR, RL, RR) downmix
+            const float l = readSample(fp) + readSample(fp + 2 * bytesPerSample) * 0.5f;
+            const float r = readSample(fp + bytesPerSample) + readSample(fp + 3 * bytesPerSample) * 0.5f;
+            out[f * 2] = std::clamp(l * 0.7071f, -1.0f, 1.0f);
+            out[f * 2 + 1] = std::clamp(r * 0.7071f, -1.0f, 1.0f);
         } else {
             // Downmix surround (5.1/7.1) cleanly to stereo (L + 0.707*C + 0.5*SL/RL, R + 0.707*C + 0.5*SR/RR)
             float l = readSample(fp);
@@ -273,8 +281,12 @@ void WasapiCaptureStream::convertToStereoFloat(
 }
 
 void WasapiCaptureStream::threadMain() {
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool comInit = SUCCEEDED(hrCom);
+    // RAII COM guard declared FIRST so CoUninitialize() always runs strictly AFTER all ComPtrs release!
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
 
     DWORD taskIdx = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
@@ -310,7 +322,8 @@ void WasapiCaptureStream::threadMain() {
             handler.Get(),
             &asyncOp);
 
-        if (SUCCEEDED(hr) && handler->wait(3000, stopRequested_) && SUCCEEDED(handler->resultHr())) {
+        const bool waitedOk = SUCCEEDED(hr) && handler->wait(3000, stopRequested_);
+        if (waitedOk && SUCCEEDED(handler->resultHr())) {
             audioClient = handler->client();
             customFmt.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
             customFmt.nChannels = 2;
@@ -326,7 +339,7 @@ void WasapiCaptureStream::threadMain() {
                         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             hr = S_OK;
         } else {
-            hr = FAILED(hr) ? hr : handler->resultHr();
+            hr = FAILED(hr) ? hr : (waitedOk ? handler->resultHr() : E_FAIL);
         }
     } else {
         ComPtr<IMMDeviceEnumerator> enumerator;
@@ -408,7 +421,6 @@ void WasapiCaptureStream::threadMain() {
         if (freeMixFmt && mixFmt) CoTaskMemFree(mixFmt);
         if (sampleEvent) CloseHandle(sampleEvent);
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
-        if (comInit) CoUninitialize();
         return;
     }
 
@@ -424,7 +436,6 @@ void WasapiCaptureStream::threadMain() {
         if (freeMixFmt && mixFmt) CoTaskMemFree(mixFmt);
         if (sampleEvent) CloseHandle(sampleEvent);
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
-        if (comInit) CoUninitialize();
         return;
     }
 
@@ -432,6 +443,13 @@ void WasapiCaptureStream::threadMain() {
     std::vector<float> stereoTmp;
     std::vector<float> resampledTmp;
     const bool useEvent = (streamFlags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0;
+    int consecutiveErrors = 0;
+    auto isFatalWasapiHr = [](HRESULT code) {
+        return code == AUDCLNT_E_DEVICE_INVALIDATED ||
+               code == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+               code == AUDCLNT_E_RESOURCES_INVALIDATED ||
+               code == AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+    };
 
     while (!stopRequested_.load(std::memory_order_acquire)) {
         if (useEvent) {
@@ -443,16 +461,25 @@ void WasapiCaptureStream::threadMain() {
 
         UINT32 packetLength = 0;
         hr = captureClient->GetNextPacketSize(&packetLength);
-        if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
-            failed_.store(true, std::memory_order_release);
-            break;
+        if (FAILED(hr)) {
+            if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                failed_.store(true, std::memory_order_release);
+                break;
+            }
+            continue;
         }
+        consecutiveErrors = 0;
         while (SUCCEEDED(hr) && packetLength > 0) {
             BYTE* data = nullptr;
             UINT32 numFrames = 0;
             DWORD flags = 0;
             hr = captureClient->GetBuffer(&data, &numFrames, &flags, nullptr, nullptr);
-            if (FAILED(hr)) break;
+            if (FAILED(hr)) {
+                if (isFatalWasapiHr(hr)) {
+                    failed_.store(true, std::memory_order_release);
+                }
+                break;
+            }
 
             if (numFrames > 0) {
                 if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || data == nullptr) {
@@ -482,7 +509,6 @@ void WasapiCaptureStream::threadMain() {
     if (freeMixFmt && mixFmt) CoTaskMemFree(mixFmt);
     if (sampleEvent) CloseHandle(sampleEvent);
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
-    if (comInit) CoUninitialize();
 }
 
 } // namespace bss

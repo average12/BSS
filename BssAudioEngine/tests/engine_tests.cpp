@@ -7,8 +7,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <thread>
 #include <vector>
+#include <xmmintrin.h>
+#include <pmmintrin.h>
 
 namespace {
 constexpr float kPi = 3.14159265358979323846f;
@@ -718,6 +721,82 @@ int main() {
         CHECK(hissAttenDb > 18.0f, "DeepFilterNet 3 strongly suppresses steady broadband noise at 85%");
         std::printf("PASS: DeepFilterNet 3 Clean Speech & Noise Suppression (cleanGain=%+.2f dB, hissAtten=%.1f dB)\n",
                     gainDb, hissAttenDb);
+    }
+
+    // 20. DSP NaN/Inf Self-Healing & Bypass->Enable State Reset Regression Test
+    {
+        bss::ChannelDspChain dsp;
+        dsp.prepare(48000.0f);
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.eqEnabled = 1;
+        p.eqBands[2] = {1, 1, 1000.0f, 4.0f, 1.2f};
+        p.compEnabled = 1;
+        p.deEsserEnabled = 1;
+        p.limiterEnabled = 1;
+        dsp.setParams(p);
+
+        std::vector<float> poisoned(480 * 2, 0.25f);
+        poisoned[10] = std::numeric_limits<float>::quiet_NaN();
+        poisoned[11] = std::numeric_limits<float>::infinity();
+        dsp.process(poisoned.data(), 480);
+
+        // Next clean block must produce 100% finite, audible output (zero permanent biquad NaN latch!)
+        std::vector<float> clean(480 * 2);
+        for (size_t i = 0; i < 480; ++i) {
+            float s = 0.3f * std::sin(2.0f * kPi * 1000.0f * static_cast<float>(i) / 48000.0f);
+            clean[i * 2] = clean[i * 2 + 1] = s;
+        }
+        dsp.process(clean.data(), 480);
+        bool allFinite = true;
+        for (float v : clean) {
+            if (!std::isfinite(v)) allFinite = false;
+        }
+        CHECK(allFinite && rmsOf(clean, 40) > 0.15f, "DSP chain self-heals immediately after NaN/Inf input");
+        std::printf("PASS: DSP NaN/Inf Self-Healing & Finite Recovery (rms=%.4f)\n", rmsOf(clean, 40));
+    }
+
+    // 21. DeepFilterNet 3 FTZ/DAZ Stability + Non-48kHz (44.1kHz & 96kHz) Resampled Denoiser Test
+    {
+        const unsigned int oldFtz = _MM_GET_FLUSH_ZERO_MODE();
+        const unsigned int oldDaz = _MM_GET_DENORMALS_ZERO_MODE();
+        _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+        _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+
+        for (float sr : {44100.0f, 96000.0f}) {
+            bss::NeuralVoiceDenoiser dn;
+            dn.prepare(sr);
+            dn.setPreferMonoVoice(true);
+            const size_t blk = (sr > 60000.0f) ? 960 : 441;
+            std::vector<float> buf(blk * 2, 0.0f);
+            dn.process(buf.data(), blk, 0.70f);
+            for (int w = 0; w < 300 && !dn.isDeepFilterActive(); ++w) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(dn.isDeepFilterActive(), "DeepFilterNet 3 active at non-48kHz sample rate");
+
+            bool allFinite = true;
+            float maxOut = 0.0f;
+            for (int b = 0; b < 35; ++b) {
+                for (size_t i = 0; i < blk; ++i) {
+                    float t = static_cast<float>(b * blk + i) / sr;
+                    float s = (b < 5) ? 0.0f : 0.25f * std::sin(2.0f * kPi * 300.0f * t);
+                    buf[i * 2] = buf[i * 2 + 1] = s;
+                }
+                if (b == 10) {
+                    buf[0] = std::numeric_limits<float>::quiet_NaN();
+                }
+                dn.process(buf.data(), blk, 0.70f);
+                for (float v : buf) {
+                    if (!std::isfinite(v)) allFinite = false;
+                    maxOut = std::max(maxOut, std::fabs(v));
+                }
+            }
+            CHECK(allFinite && maxOut > 0.05f && maxOut < 2.0f, "DeepFilterNet 3 finite & audible under FTZ/DAZ at non-48kHz");
+            std::printf("PASS: DeepFilterNet 3 FTZ/DAZ + %.0f Hz Resampled Stability (peak=%.3f)\n", sr, maxOut);
+        }
+
+        _MM_SET_FLUSH_ZERO_MODE(oldFtz);
+        _MM_SET_DENORMALS_ZERO_MODE(oldDaz);
     }
 
     std::printf("ALL C++ ENGINE UNIT TESTS PASSED!\n");

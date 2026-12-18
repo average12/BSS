@@ -1,7 +1,7 @@
 use crate::controller::AudioController;
-use crate::ffi;
 use crate::icons::{draw_icon, Icon};
 use crate::theme::*;
+use crate::views::hotkey_recorder_row;
 use egui::{pos2, vec2, Align, Color32, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui};
 
 pub struct MixEditorState {
@@ -9,6 +9,7 @@ pub struct MixEditorState {
     pub recording_hotkey: bool,
     pub device_search: String,
     pub show_legacy_cables: bool,
+    pub confirm_delete: bool,
 }
 
 impl MixEditorState {
@@ -18,6 +19,7 @@ impl MixEditorState {
             recording_hotkey: false,
             device_search: String::new(),
             show_legacy_cables: false,
+            confirm_delete: false,
         }
     }
 }
@@ -50,48 +52,21 @@ pub fn render_mix_editor_modal(
     let smooth_level = ctrl.mix_smooth_levels.get(&mix_id).copied().unwrap_or(0.0);
     let max_vol = if ctrl.config.settings.allow_volume_boost { 1.5 } else { 1.0 };
 
-    // Live keyboard capture when recording mute hotkey
-    if state.recording_hotkey {
-        let mut captured: Option<String> = None;
-        let mut cancelled = false;
-        ctx.input(|i| {
-            for ev in &i.events {
-                if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
-                    if *key == egui::Key::Escape {
-                        cancelled = true;
-                        break;
-                    }
-                    let mut parts = Vec::new();
-                    if modifiers.ctrl { parts.push("Ctrl".to_string()); }
-                    if modifiers.alt { parts.push("Alt".to_string()); }
-                    if modifiers.shift { parts.push("Shift".to_string()); }
-                    parts.push(format!("{:?}", key));
-                    captured = Some(parts.join("+"));
-                }
-            }
-        });
-        if cancelled {
-            state.recording_hotkey = false;
-        } else if let Some(combo) = captured {
-            ctrl.config.mixes[idx].mute_hotkey = combo;
-            state.recording_hotkey = false;
-            ctrl.rebuild_hotkey_map();
-            ctrl.mark_dirty();
-        }
-    }
+    let modal_sz = clamp_modal_size(ctx, vec2(660.0, 650.0));
 
     egui::Window::new("Configure Output Mix")
         .id(egui::Id::new("bss_mix_editor_modal"))
         .collapsible(false)
         .resizable(false)
-        .fixed_size(vec2(660.0, 650.0))
+        .fixed_size(modal_sz)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .open(open)
         .show(ctx, |ui| {
+            ScrollArea::vertical().id_salt("mix_editor_body_scroll").max_height((modal_sz.y - 96.0).max(200.0)).show(ui, |ui| {
             // === SECTION 1: Mix Identity & Visual Icon Picker ===
             egui::Frame::new()
                 .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(11))
                 .inner_margin(14.0)
                 .show(ui, |ui| {
@@ -120,7 +95,7 @@ pub fn render_mix_editor_modal(
                                 BORDER_SUBTLE
                             };
                             p.rect_filled(med_rect, CornerRadius::same(14), bg);
-                            p.rect_stroke(med_rect, CornerRadius::same(14), Stroke::new(1.5, brd), StrokeKind::Inside);
+                            p.rect_stroke(med_rect, CornerRadius::same(14), Stroke::new(1.5_f32, brd), StrokeKind::Inside);
                             let tint = if is_muted { ACCENT_RED } else if is_usb { ACCENT_TEAL } else { TEXT_PRIMARY };
                             draw_icon(p, cur_icon, med_rect.center(), 30.0, tint);
                         }
@@ -153,8 +128,10 @@ pub fn render_mix_editor_modal(
                                     .margin(vec2(10.0, 6.0)),
                             );
                             if name_resp.changed() {
-                                ctrl.config.mixes[idx].name = if name.trim().is_empty() { "Mix".into() } else { name };
-                                sync_mix = true;
+                                ctrl.rename_mix(mix_id, name);
+                            }
+                            if name_resp.lost_focus() && ctrl.config.mixes[idx].name.trim().is_empty() {
+                                ctrl.rename_mix(mix_id, "Mix".to_string());
                             }
 
                             ui.add_space(8.0);
@@ -177,7 +154,7 @@ pub fn render_mix_editor_modal(
                                         };
                                         let brd = if selected { ACCENT_TEAL } else { BORDER_SUBTLE };
                                         ui.painter().rect_filled(ir, CornerRadius::same(7), bg);
-                                        ui.painter().rect_stroke(ir, CornerRadius::same(7), Stroke::new(1.0, brd), StrokeKind::Inside);
+                                        ui.painter().rect_stroke(ir, CornerRadius::same(7), Stroke::new(1.0_f32, brd), StrokeKind::Inside);
                                         draw_icon(ui.painter(), ic, ir.center(), 16.0, if selected { ACCENT_TEAL } else { TEXT_PRIMARY });
                                     }
                                     if iresp.on_hover_text(tooltip).clicked() {
@@ -194,7 +171,7 @@ pub fn render_mix_editor_modal(
                     // Master Volume + Live Mix Meter Strip
                     egui::Frame::new()
                         .fill(Color32::from_rgb(0x16, 0x16, 0x19))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(0x27, 0x27, 0x2C)))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x27, 0x27, 0x2C)))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(vec2(10.0, 6.0))
                         .show(ui, |ui| {
@@ -211,7 +188,7 @@ pub fn render_mix_editor_modal(
                                     };
                                     ui.painter().rect_filled(mrect, CornerRadius::same(6), bg);
                                     if muted {
-                                        ui.painter().rect_stroke(mrect, CornerRadius::same(6), Stroke::new(1.0, ACCENT_RED.linear_multiply(0.6)), StrokeKind::Inside);
+                                        ui.painter().rect_stroke(mrect, CornerRadius::same(6), Stroke::new(1.0_f32, ACCENT_RED.linear_multiply(0.6)), StrokeKind::Inside);
                                     }
                                     draw_icon(
                                         ui.painter(),
@@ -231,7 +208,7 @@ pub fn render_mix_editor_modal(
 
                                 let slider_w = (ui.available_width() - 50.0).max(160.0);
                                 let mut vol = ctrl.config.mixes[idx].master_volume;
-                                if meter_slider_sized(ui, &mut vol, max_vol, smooth_level, ctrl.config.mixes[idx].muted, slider_w, 9.0, 7.0) {
+                                if meter_slider_full(ui, &mut vol, max_vol, 1.0, smooth_level, ctrl.config.mixes[idx].muted, slider_w, 9.0, 7.0) {
                                     ctrl.config.mixes[idx].master_volume = vol;
                                     sync_mix = true;
                                 }
@@ -251,16 +228,13 @@ pub fn render_mix_editor_modal(
 
             // === SECTION 2: Hero Direct BSS Virtual USB Microphone Card ===
             let use_usb = ctrl.config.mixes[idx].use_usb_virtual_mic;
-            let ep = if use_usb && ctrl.usb_mic_driver_available {
-                ffi::usb_mic_get_endpoint(mix_id)
-            } else {
-                String::new()
-            };
-            let usb_active = use_usb && ctrl.usb_mic_driver_available && !ep.is_empty();
+            let usb_active = use_usb
+                && ctrl.usb_mic_driver_available
+                && ctrl.usb_mic_endpoints.get(&mix_id).map(|s| !s.is_empty()).unwrap_or(false);
 
             egui::Frame::new()
                 .fill(if use_usb { Color32::from_rgb(0x14, 0x24, 0x20) } else { BG_CARD })
-                .stroke(Stroke::new(1.0, if use_usb { ACCENT_TEAL.linear_multiply(0.55) } else { BORDER_SUBTLE }))
+                .stroke(Stroke::new(1.0_f32, if use_usb { ACCENT_TEAL.linear_multiply(0.55) } else { BORDER_SUBTLE }))
                 .corner_radius(CornerRadius::same(11))
                 .inner_margin(12.0)
                 .show(ui, |ui| {
@@ -360,7 +334,7 @@ pub fn render_mix_editor_modal(
                         let mix_name_now = ctrl.config.mixes[idx].name.clone();
                         egui::Frame::new()
                             .fill(Color32::from_rgb(0x10, 0x1A, 0x18))
-                            .stroke(Stroke::new(1.0, ACCENT_TEAL.linear_multiply(0.28)))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_TEAL.linear_multiply(0.28)))
                             .corner_radius(CornerRadius::same(7))
                             .inner_margin(vec2(10.0, 6.0))
                             .show(ui, |ui| {
@@ -403,7 +377,7 @@ pub fn render_mix_editor_modal(
 
             egui::Frame::new()
                 .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(11))
                 .inner_margin(12.0)
                 .show(ui, |ui| {
@@ -434,7 +408,7 @@ pub fn render_mix_editor_modal(
                                     .add(
                                         egui::Button::new(RichText::new(format!("Legacy Cables ({})", legacy_count)).size(10.5).color(chip_fg))
                                             .fill(chip_bg)
-                                            .stroke(Stroke::new(1.0, if state.show_legacy_cables { ACCENT_TEAL.linear_multiply(0.5) } else { BORDER_SUBTLE }))
+                                            .stroke(Stroke::new(1.0_f32, if state.show_legacy_cables { ACCENT_TEAL.linear_multiply(0.5) } else { BORDER_SUBTLE }))
                                             .corner_radius(CornerRadius::same(6)),
                                     )
                                     .clicked()
@@ -500,7 +474,7 @@ pub fn render_mix_editor_modal(
                                         Color32::from_rgb(0x26, 0x26, 0x2B)
                                     };
                                     p.rect_filled(row_rect, CornerRadius::same(7), bg);
-                                    p.rect_stroke(row_rect, CornerRadius::same(7), Stroke::new(1.0, brd), StrokeKind::Inside);
+                                    p.rect_stroke(row_rect, CornerRadius::same(7), Stroke::new(1.0_f32, brd), StrokeKind::Inside);
 
                                     // Left mint-teal indicator bar when routed
                                     if checked {
@@ -518,14 +492,14 @@ pub fn render_mix_editor_modal(
                                         // Crisp vector checkmark
                                         p.line_segment(
                                             [pos2(chk_c.x - 3.2, chk_c.y + 0.2), pos2(chk_c.x - 0.8, chk_c.y + 2.8)],
-                                            Stroke::new(1.8, Color32::from_rgb(0x0D, 0x14, 0x12)),
+                                            Stroke::new(1.8_f32, Color32::from_rgb(0x0D, 0x14, 0x12)),
                                         );
                                         p.line_segment(
                                             [pos2(chk_c.x - 0.8, chk_c.y + 2.8), pos2(chk_c.x + 3.6, chk_c.y - 2.6)],
-                                            Stroke::new(1.8, Color32::from_rgb(0x0D, 0x14, 0x12)),
+                                            Stroke::new(1.8_f32, Color32::from_rgb(0x0D, 0x14, 0x12)),
                                         );
                                     } else {
-                                        p.circle_stroke(chk_c, 7.5, Stroke::new(1.3, Color32::from_rgb(0x52, 0x52, 0x5C)));
+                                        p.circle_stroke(chk_c, 7.5, Stroke::new(1.3_f32, Color32::from_rgb(0x52, 0x52, 0x5C)));
                                     }
 
                                     // Device icon
@@ -604,7 +578,7 @@ pub fn render_mix_editor_modal(
             // === SECTION 4: Global Mute Hotkey Recorder ===
             egui::Frame::new()
                 .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, if state.recording_hotkey { ACCENT_AMBER } else { BORDER_SUBTLE }))
+                .stroke(Stroke::new(1.0_f32, if state.recording_hotkey { ACCENT_AMBER } else { BORDER_SUBTLE }))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(vec2(12.0, 9.0))
                 .show(ui, |ui| {
@@ -613,62 +587,40 @@ pub fn render_mix_editor_modal(
                         draw_icon(ui.painter(), Icon::Keyboard, kr.center(), 16.0, ACCENT_TEAL);
                         ui.label(RichText::new("Global Mute Hotkey").size(12.5).strong());
 
-                        let hk = ctrl.config.mixes[idx].mute_hotkey.clone();
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(0x16, 0x16, 0x19))
-                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(vec2(9.0, 3.0))
-                            .show(ui, |ui| {
-                                let txt = if state.recording_hotkey {
-                                    "Press key combo (Esc to cancel)..."
-                                } else if hk.is_empty() {
-                                    "Not assigned"
-                                } else {
-                                    hk.as_str()
-                                };
-                                let col = if state.recording_hotkey {
-                                    ACCENT_AMBER
-                                } else if hk.is_empty() {
-                                    TEXT_MUTED
-                                } else {
-                                    TEXT_PRIMARY
-                                };
-                                ui.label(RichText::new(txt).size(12.0).color(col));
-                            });
-
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if !hk.is_empty()
-                                && ui
-                                    .add(
-                                        egui::Button::new(RichText::new("Clear").size(11.5).color(TEXT_SECONDARY))
-                                            .corner_radius(CornerRadius::same(6)),
-                                    )
-                                    .clicked()
-                            {
-                                ctrl.config.mixes[idx].mute_hotkey.clear();
-                                state.recording_hotkey = false;
+                            let mut hk = ctrl.config.mixes[idx].mute_hotkey.clone();
+                            let failed = ctrl.failed_hotkeys.clone();
+                            if hotkey_recorder_row(ui, &mut hk, &mut state.recording_hotkey, &failed) {
+                                ctrl.config.mixes[idx].mute_hotkey = hk;
                                 ctrl.rebuild_hotkey_map();
                                 ctrl.mark_dirty();
-                            }
-
-                            let rec_bg = if state.recording_hotkey { Color32::from_rgb(0x3D, 0x2E, 0x14) } else { BG_ELEVATED };
-                            let rec_brd = if state.recording_hotkey { ACCENT_AMBER } else { BORDER_SUBTLE };
-                            let rec_fg = if state.recording_hotkey { ACCENT_AMBER } else { TEXT_PRIMARY };
-                            let rec_lbl = if state.recording_hotkey { "Listening..." } else { "Record Key" };
-                            if icon_pill_btn(ui, Icon::Keyboard, rec_lbl, rec_bg, rec_brd, rec_fg, 26.0).clicked() {
-                                state.recording_hotkey = !state.recording_hotkey;
                             }
                         });
                     });
                 });
+            });
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
 
             // === Footer Bar ===
             ui.horizontal(|ui| {
                 if can_delete {
-                    if icon_pill_btn(
+                    if state.confirm_delete {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Confirm Delete").size(12.5).color(Color32::WHITE).strong())
+                                    .fill(ACCENT_RED)
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(vec2(115.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            delete_mix = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            state.confirm_delete = false;
+                        }
+                    } else if icon_pill_btn(
                         ui,
                         Icon::Trash,
                         "Delete Mix",
@@ -679,7 +631,7 @@ pub fn render_mix_editor_modal(
                     )
                     .clicked()
                     {
-                        delete_mix = true;
+                        state.confirm_delete = true;
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -716,30 +668,37 @@ pub fn render_smart_switch_modal(
     ctrl: &mut AudioController,
     open: &mut bool,
 ) {
-    // Seed priority list with connected physical render devices if empty
-    if ctrl.config.settings.smart_switch_priority_ids.is_empty() {
-        for d in &ctrl.devices {
-            if !d.is_capture && !d.is_virtual && !crate::controller::is_bss_virtual_device(d) {
+    // Append any newly connected physical render devices missing from the priority list
+    let mut seeded_new = false;
+    for d in &ctrl.devices {
+        if !d.is_capture && !d.is_virtual && !crate::controller::is_bss_virtual_device(d) {
+            if !ctrl.config.settings.smart_switch_priority_ids.iter().any(|p| p.eq_ignore_ascii_case(&d.id)) {
                 ctrl.config.settings.smart_switch_priority_ids.push(d.id.clone());
+                seeded_new = true;
             }
         }
     }
+    if seeded_new {
+        ctrl.mark_dirty();
+    }
 
     let mut close_clicked = false;
+    let ss_modal_sz = clamp_modal_size(ctx, vec2(560.0, 540.0));
 
     egui::Window::new("Smart Switch & Output Visibility")
         .id(egui::Id::new("bss_smart_switch_modal"))
         .collapsible(false)
         .resizable(false)
-        .fixed_size(vec2(560.0, 540.0))
+        .fixed_size(ss_modal_sz)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .open(open)
         .show(ctx, |ui| {
+            ScrollArea::vertical().id_salt("ss_modal_body_scroll").max_height((ss_modal_sz.y - 96.0).max(200.0)).show(ui, |ui| {
             // Hero Smart Switch Toggle Card
             let ss_on = ctrl.config.settings.smart_switch_enabled;
             egui::Frame::new()
                 .fill(if ss_on { Color32::from_rgb(0x14, 0x24, 0x20) } else { BG_CARD })
-                .stroke(Stroke::new(1.0, if ss_on { ACCENT_TEAL.linear_multiply(0.55) } else { BORDER_SUBTLE }))
+                .stroke(Stroke::new(1.0_f32, if ss_on { ACCENT_TEAL.linear_multiply(0.55) } else { BORDER_SUBTLE }))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(12.0)
                 .show(ui, |ui| {
@@ -773,23 +732,23 @@ pub fn render_smart_switch_modal(
             // Priority Order Card
             egui::Frame::new()
                 .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(12.0)
                 .show(ui, |ui| {
                     ui.label(RichText::new("OUTPUT PRIORITY ORDER (TOP = MOST PREFERRED)").size(10.5).strong().color(TEXT_SECONDARY));
                     ui.add_space(6.0);
                     let mut prio = ctrl.config.settings.smart_switch_priority_ids.clone();
-                    let mut changed = false;
+                    let mut swap_op: Option<(usize, usize)> = None;
+                    let mut remove_idx: Option<usize> = None;
 
                     ScrollArea::vertical().id_salt("ss_prio_scroll").max_height(165.0).show(ui, |ui| {
-                        for i in 0..prio.len() {
-                            let id = prio[i].clone();
-                            let connected = ctrl.devices.iter().any(|d| !d.is_capture && d.id.eq_ignore_ascii_case(&id));
-                            let name = ctrl.get_device_name(&id);
+                        for (i, id) in prio.iter().enumerate() {
+                            let connected = ctrl.devices.iter().any(|d| !d.is_capture && d.id.eq_ignore_ascii_case(id));
+                            let name = ctrl.get_device_name(id);
                             egui::Frame::new()
                                 .fill(Color32::from_rgb(0x18, 0x18, 0x1B))
-                                .stroke(Stroke::new(1.0, if i == 0 && connected && ss_on { ACCENT_TEAL.linear_multiply(0.45) } else { BORDER_SUBTLE }))
+                                .stroke(Stroke::new(1.0_f32, if i == 0 && connected && ss_on { ACCENT_TEAL.linear_multiply(0.45) } else { BORDER_SUBTLE }))
                                 .corner_radius(CornerRadius::same(7))
                                 .inner_margin(vec2(10.0, 6.0))
                                 .show(ui, |ui| {
@@ -811,6 +770,13 @@ pub fn render_smart_switch_modal(
                                             ui.label(RichText::new("Offline").size(10.5).color(TEXT_MUTED));
                                         }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if !connected
+                                                && ui
+                                                    .add(egui::Button::new(RichText::new("Remove").size(10.5).color(ACCENT_RED)).corner_radius(CornerRadius::same(5)))
+                                                    .clicked()
+                                            {
+                                                remove_idx = Some(i);
+                                            }
                                             if ui
                                                 .add_enabled(
                                                     i + 1 < prio.len(),
@@ -818,8 +784,7 @@ pub fn render_smart_switch_modal(
                                                 )
                                                 .clicked()
                                             {
-                                                prio.swap(i, i + 1);
-                                                changed = true;
+                                                swap_op = Some((i, i + 1));
                                             }
                                             if ui
                                                 .add_enabled(
@@ -828,8 +793,7 @@ pub fn render_smart_switch_modal(
                                                 )
                                                 .clicked()
                                             {
-                                                prio.swap(i - 1, i);
-                                                changed = true;
+                                                swap_op = Some((i - 1, i));
                                             }
                                         });
                                     });
@@ -837,10 +801,15 @@ pub fn render_smart_switch_modal(
                             ui.add_space(4.0);
                         }
                     });
-                    if changed {
+                    if let Some((a, b)) = swap_op {
+                        prio.swap(a, b);
                         ctrl.config.settings.smart_switch_priority_ids = prio;
                         ctrl.mark_dirty();
                         ctrl.apply_smart_switch_if_needed();
+                    } else if let Some(ri) = remove_idx {
+                        prio.remove(ri);
+                        ctrl.config.settings.smart_switch_priority_ids = prio;
+                        ctrl.mark_dirty();
                     }
                 });
 
@@ -849,7 +818,7 @@ pub fn render_smart_switch_modal(
             // Output Visibility Card
             egui::Frame::new()
                 .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(12.0)
                 .show(ui, |ui| {
@@ -870,7 +839,7 @@ pub fn render_smart_switch_modal(
                             let mut visible = !is_hidden;
                             egui::Frame::new()
                                 .fill(Color32::from_rgb(0x18, 0x18, 0x1B))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(0x25, 0x25, 0x2A)))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x25, 0x25, 0x2A)))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(vec2(10.0, 5.0))
                                 .show(ui, |ui| {
@@ -901,8 +870,9 @@ pub fn render_smart_switch_modal(
                         ctrl.mark_dirty();
                     }
                 });
+            });
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(
@@ -940,7 +910,7 @@ fn icon_pill_btn(
         let p = ui.painter();
         let fill = if resp.hovered() { bg.gamma_multiply(1.18) } else { bg };
         p.rect_filled(rect, CornerRadius::same(7), fill);
-        p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, border), StrokeKind::Inside);
+        p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0_f32, border), StrokeKind::Inside);
         draw_icon(p, icon, pos2(rect.left() + 16.5, rect.center().y), 14.0, fg);
         p.galley(pos2(rect.left() + 29.0, rect.center().y - galley.rect.height() * 0.5), galley, fg);
     }

@@ -16,6 +16,7 @@ constexpr float kFromRnn = 1.0f / 32768.0f;
 
 using FnBssDfCreate = BssDfState* (*)(float atten_lim_db, float post_filter_beta);
 using FnBssDfSetParams = void (*)(BssDfState* st, float atten_lim_db, float post_filter_beta);
+using FnBssDfReset = void (*)(BssDfState* st);
 using FnBssDfProcess = float (*)(BssDfState* st, const float* input, float* output);
 using FnBssDfFree = void (*)(BssDfState* st);
 
@@ -23,6 +24,7 @@ struct DeepFilterApi {
     HMODULE mod = nullptr;
     FnBssDfCreate create = nullptr;
     FnBssDfSetParams setParams = nullptr;
+    FnBssDfReset reset = nullptr;
     FnBssDfProcess process = nullptr;
     FnBssDfFree destroy = nullptr;
     bool loaded = false;
@@ -58,6 +60,7 @@ struct DeepFilterApi {
 
         create = reinterpret_cast<FnBssDfCreate>(GetProcAddress(mod, "bss_df_create"));
         setParams = reinterpret_cast<FnBssDfSetParams>(GetProcAddress(mod, "bss_df_set_params"));
+        reset = reinterpret_cast<FnBssDfReset>(GetProcAddress(mod, "bss_df_reset"));
         process = reinterpret_cast<FnBssDfProcess>(GetProcAddress(mod, "bss_df_process_frame"));
         destroy = reinterpret_cast<FnBssDfFree>(GetProcAddress(mod, "bss_df_free"));
         loaded = (create && setParams && process && destroy);
@@ -116,6 +119,8 @@ NeuralVoiceDenoiser::~NeuralVoiceDenoiser() {
 
 void NeuralVoiceDenoiser::prepare(float sampleRate) {
     sampleRate_ = sampleRate > 8000.0f ? sampleRate : 48000.0f;
+    inResampler_.reset(static_cast<double>(sampleRate_), 48000.0);
+    outResampler_.reset(48000.0, static_cast<double>(sampleRate_));
     reset();
 }
 
@@ -127,9 +132,19 @@ void NeuralVoiceDenoiser::reset() {
     inFifoR_.clear();
     outFifoL_.clear();
     outFifoR_.clear();
+    outFifoPrimed_ = false;
+    stereoLatched_ = false;
+    smoothWL_ = 0.5f;
+    smoothWR_ = 0.5f;
     lastSnrDb_ = 0.0f;
     vadHoldFrames_ = 18.0f;
     vadHushGain_ = 1.0f;
+    inResampler_.reset(static_cast<double>(sampleRate_), 48000.0);
+    outResampler_.reset(48000.0, static_cast<double>(sampleRate_));
+    if (dfApi().reset) {
+        if (auto* p = dfL_.load(std::memory_order_acquire)) dfApi().reset(p);
+        if (auto* p = dfR_.load(std::memory_order_acquire)) dfApi().reset(p);
+    }
     if (stL_) { rnnoise_init(stL_, nullptr); }
     if (stR_) { rnnoise_init(stR_, nullptr); }
 }
@@ -358,25 +373,36 @@ void NeuralVoiceDenoiser::process(float* buf, size_t frames, float strength) {
     const float sideRms = static_cast<float>(std::sqrt(sumSide2 * invN));
 
     const bool preferMono = preferMonoVoice_.load(std::memory_order_relaxed);
-    const bool isMono = preferMono || (sideRms < 0.004f) || (sideRms < 0.15f * midRms);
+    // Latch stereo cleanly once true stereo content is detected on non-mic channels to prevent rapid mono/stereo flapping
+    if (!preferMono && sideRms >= 0.008f && sideRms >= 0.18f * midRms) {
+        stereoLatched_ = true;
+    }
+    const bool isMono = preferMono || !stereoLatched_;
 
-    // Choose mono downmix weights (avoids -6 dB drop on 1-sided XLR interfaces where only L or R is wired)
-    float wL = 0.5f, wR = 0.5f;
+    // Choose target mono downmix weights (avoids -6 dB drop on 1-sided XLR interfaces where only L or R is wired)
+    float tgtWL = 0.5f, tgtWR = 0.5f;
     if (isMono) {
         if (lRms > 1e-5f && rRms < 0.05f * lRms) {
-            wL = 1.0f; wR = 0.0f;
+            tgtWL = 1.0f; tgtWR = 0.0f;
         } else if (rRms > 1e-5f && lRms < 0.05f * rRms) {
-            wL = 0.0f; wR = 1.0f;
+            tgtWL = 0.0f; tgtWR = 1.0f;
         }
     }
 
-    // Zero-overhead direct fast path for exact 480-frame (10ms) blocks (our engine's native block size!)
-    if (frames == kFrame && inFifoL_.empty() && outFifoL_.empty()) {
+    // Zero-overhead direct fast path for exact 48 kHz + 480-frame (10ms) blocks (our engine's native rate/block!)
+    const bool is48k = std::fabs(sampleRate_ - 48000.0f) < 1.0f;
+    if (is48k && frames == kFrame && inFifoL_.empty() && outFifoL_.empty()) {
         if (isMono) {
             float mono[kFrame];
+            const float stepL = (tgtWL - smoothWL_) / static_cast<float>(kFrame);
+            const float stepR = (tgtWR - smoothWR_) / static_cast<float>(kFrame);
             for (size_t i = 0; i < kFrame; ++i) {
-                mono[i] = wL * buf[i * 2] + wR * buf[i * 2 + 1];
+                smoothWL_ += stepL;
+                smoothWR_ += stepR;
+                mono[i] = smoothWL_ * buf[i * 2] + smoothWR_ * buf[i * 2 + 1];
             }
+            smoothWL_ = tgtWL;
+            smoothWR_ = tgtWR;
             process480Mono(mono, strength);
             for (size_t i = 0; i < kFrame; ++i) {
                 buf[i * 2] = mono[i];
@@ -397,13 +423,29 @@ void NeuralVoiceDenoiser::process(float* buf, size_t frames, float strength) {
         return;
     }
 
-    // General path for arbitrary buffer sizes (256, 512, 960, etc.)
+    // General path for arbitrary buffer sizes (128, 256, 512, 960) and non-48 kHz engine sample rates (44.1 / 96 kHz)
+    const float* srcPtr = buf;
+    size_t srcFrames = frames;
+    if (!is48k) {
+        srcFrames = inResampler_.process(buf, frames, rsInBuf_);
+        srcPtr = rsInBuf_.data();
+    }
+
     const size_t oldSz = inFifoL_.size();
-    inFifoL_.resize(oldSz + frames);
-    inFifoR_.resize(oldSz + frames);
-    for (size_t i = 0; i < frames; ++i) {
-        inFifoL_[oldSz + i] = buf[i * 2];
-        inFifoR_[oldSz + i] = buf[i * 2 + 1];
+    inFifoL_.resize(oldSz + srcFrames);
+    inFifoR_.resize(oldSz + srcFrames);
+    for (size_t i = 0; i < srcFrames; ++i) {
+        inFifoL_[oldSz + i] = srcPtr[i * 2];
+        inFifoR_[oldSz + i] = srcPtr[i * 2 + 1];
+    }
+
+    // Pre-prime output FIFO by 1 hop on first non-480 block so smaller block sizes (128/256) never hit a 1-block dropout!
+    if (!outFifoPrimed_) {
+        outFifoPrimed_ = true;
+        if (frames != kFrame || !is48k) {
+            outFifoL_.assign(kFrame, 0.0f);
+            outFifoR_.assign(kFrame, 0.0f);
+        }
     }
 
     while (inFifoL_.size() >= kFrame) {
@@ -414,18 +456,42 @@ void NeuralVoiceDenoiser::process(float* buf, size_t frames, float strength) {
         inFifoR_.erase(inFifoR_.begin(), inFifoR_.begin() + kFrame);
 
         if (isMono) {
-            for (size_t i = 0; i < kFrame; ++i) lBuf[i] = wL * lBuf[i] + wR * rBuf[i];
+            const float stepL = (tgtWL - smoothWL_) / static_cast<float>(kFrame);
+            const float stepR = (tgtWR - smoothWR_) / static_cast<float>(kFrame);
+            for (size_t i = 0; i < kFrame; ++i) {
+                smoothWL_ += stepL;
+                smoothWR_ += stepR;
+                lBuf[i] = smoothWL_ * lBuf[i] + smoothWR_ * rBuf[i];
+            }
+            smoothWL_ = tgtWL;
+            smoothWR_ = tgtWR;
             process480Mono(lBuf, strength);
             std::memcpy(rBuf, lBuf, kFrame * sizeof(float));
         } else {
             process480Stereo(lBuf, rBuf, strength);
         }
 
-        const size_t outOld = outFifoL_.size();
-        outFifoL_.resize(outOld + kFrame);
-        outFifoR_.resize(outOld + kFrame);
-        std::memcpy(outFifoL_.data() + outOld, lBuf, kFrame * sizeof(float));
-        std::memcpy(outFifoR_.data() + outOld, rBuf, kFrame * sizeof(float));
+        if (is48k) {
+            const size_t outOld = outFifoL_.size();
+            outFifoL_.resize(outOld + kFrame);
+            outFifoR_.resize(outOld + kFrame);
+            std::memcpy(outFifoL_.data() + outOld, lBuf, kFrame * sizeof(float));
+            std::memcpy(outFifoR_.data() + outOld, rBuf, kFrame * sizeof(float));
+        } else {
+            float interleaved48[kFrame * 2];
+            for (size_t i = 0; i < kFrame; ++i) {
+                interleaved48[i * 2] = lBuf[i];
+                interleaved48[i * 2 + 1] = rBuf[i];
+            }
+            const size_t outRsFrames = outResampler_.process(interleaved48, kFrame, rsOutBuf_);
+            const size_t outOld = outFifoL_.size();
+            outFifoL_.resize(outOld + outRsFrames);
+            outFifoR_.resize(outOld + outRsFrames);
+            for (size_t i = 0; i < outRsFrames; ++i) {
+                outFifoL_[outOld + i] = rsOutBuf_[i * 2];
+                outFifoR_[outOld + i] = rsOutBuf_[i * 2 + 1];
+            }
+        }
     }
 
     if (outFifoL_.size() >= frames) {

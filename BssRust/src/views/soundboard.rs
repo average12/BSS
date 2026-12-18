@@ -6,7 +6,7 @@ use crate::ffi::{
 };
 use crate::icons::{draw_icon, Icon};
 use crate::theme::*;
-use crate::views::TextureCache;
+use crate::views::{hotkey_recorder_row, TextureCache};
 use crate::win32;
 use egui::{pos2, vec2, Align, Color32, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui};
 
@@ -19,6 +19,8 @@ pub struct SoundboardViewState {
     pub waveform_peaks: Vec<f32>,
     pub waveform_duration: f32,
     pub recording_hotkey: bool,
+    pub confirm_delete: bool,
+    pub pad_reload_pending: bool,
     pub rng_seed: u64,
 }
 
@@ -33,6 +35,8 @@ impl Default for SoundboardViewState {
             waveform_peaks: Vec::new(),
             waveform_duration: 0.0,
             recording_hotkey: false,
+            confirm_delete: false,
+            pad_reload_pending: false,
             rng_seed: 0x5DEECE66D,
         }
     }
@@ -101,7 +105,7 @@ pub fn render_soundboard_view(
     let any_playing = ctrl.pad_states.values().any(|s| s.is_playing != 0);
 
     // --- 1. Header Bar ---
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Soundboard").size((25.0 * scale).clamp(24.0, 30.0)).strong().color(TEXT_PRIMARY));
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -484,8 +488,9 @@ pub fn render_soundboard_view(
                         ctrl.update_channel_volume(sb_ch.id, sb_ch.master_volume, !sb_ch.muted);
                     }
                     let mut v = sb_ch.master_volume;
+                    let max_v = if ctrl.config.settings.allow_volume_boost { 1.5 } else { 1.0 };
                     let sw = (ui.available_width() - 62.0).clamp(160.0, 420.0);
-                    if meter_slider_sized(ui, &mut v, 1.0, lvl, sb_ch.muted, sw, 9.5, 7.5) {
+                    if meter_slider_full(ui, &mut v, max_v, 0.85, lvl, sb_ch.muted, sw, 9.5, 7.5) {
                         ctrl.update_channel_volume(sb_ch.id, v, sb_ch.muted);
                     }
                     ui.label(RichText::new(format!("{:.0}%", v * 100.0)).size(13.0).strong().color(ACCENT_TEAL));
@@ -495,11 +500,16 @@ pub fn render_soundboard_view(
 
     // --- 5. Refined Child Modal: Edit Sound Pad & Waveform Studio ---
     if let Some(edit_id) = state.editing_pad_id {
-        let mut open = true;
+        draw_modal_backdrop(ui.ctx());
+        let esc_close = !state.recording_hotkey
+            && !ui.ctx().wants_keyboard_input()
+            && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+        let mut open = !esc_close;
         render_pad_editor_modal(ui.ctx(), ctrl, state, tex_cache, edit_id, &mut open);
         if !open {
             state.editing_pad_id = None;
             state.recording_hotkey = false;
+            state.confirm_delete = false;
         }
     }
 }
@@ -573,22 +583,33 @@ fn draw_sound_pad_card(
     };
     p.rect_stroke(rect, radius, brd, StrokeKind::Inside);
 
-    // Top-left hotkey / mode pill
+    // Top-left hotkey / mode pill (never overlaps top-right Stop/Edit buttons!)
+    let right_limit = if playing {
+        stop_rect.left() - 6.0
+    } else if hovered {
+        edit_rect.left() - 6.0
+    } else {
+        rect.right() - 10.0
+    };
     let mut badge_x = rect.left() + 10.0;
-    if !pad.hotkey.is_empty() {
+    if !pad.hotkey.is_empty() && badge_x + 28.0 < right_limit {
         let g = p.layout_no_wrap(pad.hotkey.clone(), egui::FontId::proportional(10.5), TEXT_PRIMARY);
-        let bw = (g.size().x + 12.0).min(rect.width() * 0.55);
+        let max_bw = (right_limit - badge_x).max(24.0).min(rect.width() * 0.52);
+        let bw = (g.size().x + 12.0).min(max_bw);
         let hk_r = Rect::from_min_size(pos2(badge_x, rect.top() + 10.0), vec2(bw, 20.0));
         p.rect_filled(hk_r, CornerRadius::same(6), Color32::from_black_alpha(135));
         p.rect_stroke(hk_r, CornerRadius::same(6), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)), StrokeKind::Inside);
-        p.text(hk_r.center(), egui::Align2::CENTER_CENTER, &pad.hotkey, egui::FontId::proportional(10.5), TEXT_PRIMARY);
+        p.with_clip_rect(hk_r.shrink2(vec2(3.0, 0.0))).text(hk_r.center(), egui::Align2::CENTER_CENTER, &pad.hotkey, egui::FontId::proportional(10.5), TEXT_PRIMARY);
         badge_x = hk_r.right() + 5.0;
     }
     if pad.play_mode == 2 || pad.play_mode == 3 {
         let mtxt = if pad.play_mode == 3 { "LOOP" } else { "TOGGLE" };
-        let mr = Rect::from_min_size(pos2(badge_x, rect.top() + 10.0), vec2(if pad.play_mode == 3 { 38.0 } else { 48.0 }, 20.0));
-        p.rect_filled(mr, CornerRadius::same(6), Color32::from_black_alpha(115));
-        p.text(mr.center(), egui::Align2::CENTER_CENTER, mtxt, egui::FontId::proportional(9.5), ACCENT_TEAL);
+        let mw = if pad.play_mode == 3 { 38.0 } else { 48.0 };
+        if badge_x + mw <= right_limit {
+            let mr = Rect::from_min_size(pos2(badge_x, rect.top() + 10.0), vec2(mw, 20.0));
+            p.rect_filled(mr, CornerRadius::same(6), Color32::from_black_alpha(115));
+            p.text(mr.center(), egui::Align2::CENTER_CENTER, mtxt, egui::FontId::proportional(9.5), ACCENT_TEAL);
+        }
     }
 
     // Floating quick-action buttons (Edit pencil on hover, Stop square while playing)
@@ -686,6 +707,8 @@ fn render_pad_editor_modal(
 
     if state.cached_waveform_pad != pad_id {
         state.cached_waveform_pad = pad_id;
+        state.confirm_delete = false;
+        state.pad_reload_pending = false;
         refresh_waveform(state, pad_id);
     }
 
@@ -695,12 +718,13 @@ fn render_pad_editor_modal(
     let mut reload_pad = false;
     let mut close_clicked = false;
     let mut delete_clicked = false;
+    let modal_sz = clamp_modal_size(ctx, vec2(680.0, 625.0));
 
     egui::Window::new("Edit Sound Pad")
         .id(egui::Id::new("bss_pad_editor_modal"))
         .collapsible(false)
         .resizable(false)
-        .fixed_size(vec2(680.0, 615.0))
+        .fixed_size(modal_sz)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .frame(
             egui::Frame::window(&ctx.style())
@@ -711,6 +735,7 @@ fn render_pad_editor_modal(
         )
         .open(open)
         .show(ctx, |ui| {
+            ScrollArea::vertical().max_height((modal_sz.y - 102.0).max(200.0)).show(ui, |ui| {
             // === SECTION 1: Live Preview Card + Appearance Controls ===
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
@@ -750,19 +775,30 @@ fn render_pad_editor_modal(
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Name").size(12.0).color(TEXT_SECONDARY));
                         if ui
-                            .add(egui::TextEdit::singleline(&mut ctrl.config.sound_pads[idx].name).desired_width(225.0))
+                            .add(egui::TextEdit::singleline(&mut ctrl.config.sound_pads[idx].name).desired_width(210.0))
                             .changed()
                         {
                             ctrl.mark_dirty();
                         }
                         ui.add_space(6.0);
                         ui.label(RichText::new("Category").size(12.0).color(TEXT_SECONDARY));
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut ctrl.config.sound_pads[idx].bank).desired_width(120.0))
-                            .changed()
-                        {
-                            ctrl.mark_dirty();
+                        let mut known_cats = ctrl.config.settings.soundboard_categories.clone();
+                        if !known_cats.iter().any(|c| c.eq_ignore_ascii_case("Main")) {
+                            known_cats.insert(0, "Main".into());
                         }
+                        let cur_bank = ctrl.config.sound_pads[idx].bank.clone();
+                        egui::ComboBox::from_id_salt("pad_category_combo")
+                            .selected_text(if cur_bank.is_empty() { "Main" } else { cur_bank.as_str() })
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for c in &known_cats {
+                                    let sel = cur_bank.eq_ignore_ascii_case(c);
+                                    if ui.selectable_label(sel, c).clicked() {
+                                        ctrl.config.sound_pads[idx].bank = c.clone();
+                                        ctrl.mark_dirty();
+                                    }
+                                }
+                            });
                     });
 
                     // Crisp Icon Picker Strip
@@ -886,45 +922,76 @@ fn render_pad_editor_modal(
                     ui.add_space(10.0);
 
                     // Interactive Waveform Canvas with Trim Handles, Fade Envelopes & Live Playhead
+                    let has_audio = state.waveform_duration > 0.01;
                     let dur = state.waveform_duration.max(0.1);
                     let pad_mut = &mut ctrl.config.sound_pads[idx];
-                    if draw_waveform_canvas(ui, &state.waveform_peaks, dur, pad_mut, playing, pstate.progress) {
+                    let (wf_changed, wf_committed) = draw_waveform_canvas(ui, &state.waveform_peaks, dur, pad_mut, playing, pstate.progress);
+                    if wf_changed {
+                        state.pad_reload_pending = true;
+                        ctrl.mark_dirty();
+                    }
+                    if wf_committed {
                         reload_pad = true;
                     }
 
                     ui.add_space(8.0);
 
-                    // 2x2 Precision Trim & Fade Sliders
-                    ui.columns(2, |cols| {
-                        cols[0].horizontal(|ui| {
-                            ui.add_sized(vec2(72.0, 20.0), egui::Label::new(RichText::new("Trim Start").size(12.0).color(TEXT_SECONDARY)));
-                            if ui.add(egui::Slider::new(&mut ctrl.config.sound_pads[idx].trim_start_sec, 0.0..=dur).fixed_decimals(2).suffix("s")).changed() {
-                                reload_pad = true;
-                            }
+                    // 2x2 Precision Trim & Fade Sliders (re-decode ONLY on drag release / focus loss!)
+                    if has_audio && ctrl.config.sound_pads[idx].trim_end_sec <= 0.0 {
+                        ctrl.config.sound_pads[idx].trim_end_sec = state.waveform_duration;
+                        ctrl.mark_dirty();
+                    }
+                    ui.add_enabled_ui(has_audio, |ui| {
+                        ui.columns(2, |cols| {
+                            cols[0].horizontal(|ui| {
+                                ui.add_sized(vec2(72.0, 20.0), egui::Label::new(RichText::new("Trim Start").size(12.0).color(TEXT_SECONDARY)));
+                                let max_start = (ctrl.config.sound_pads[idx].trim_end_sec - 0.05).max(0.0).min(dur);
+                                let r = ui.add(egui::Slider::new(&mut ctrl.config.sound_pads[idx].trim_start_sec, 0.0..=max_start).fixed_decimals(2).suffix("s"));
+                                if r.changed() {
+                                    state.pad_reload_pending = true;
+                                    ctrl.mark_dirty();
+                                }
+                                if (r.drag_stopped() || r.lost_focus()) && state.pad_reload_pending {
+                                    reload_pad = true;
+                                }
+                            });
+                            cols[1].horizontal(|ui| {
+                                ui.add_sized(vec2(72.0, 20.0), egui::Label::new(RichText::new("Trim End").size(12.0).color(TEXT_SECONDARY)));
+                                let min_end = (ctrl.config.sound_pads[idx].trim_start_sec + 0.05).min(dur);
+                                let r = ui.add(egui::Slider::new(&mut ctrl.config.sound_pads[idx].trim_end_sec, min_end..=dur).fixed_decimals(2).suffix("s"));
+                                if r.changed() {
+                                    state.pad_reload_pending = true;
+                                    ctrl.mark_dirty();
+                                }
+                                if (r.drag_stopped() || r.lost_focus()) && state.pad_reload_pending {
+                                    reload_pad = true;
+                                }
+                            });
                         });
-                        cols[1].horizontal(|ui| {
-                            ui.add_sized(vec2(72.0, 20.0), egui::Label::new(RichText::new("Trim End").size(12.0).color(TEXT_SECONDARY)));
-                            if ctrl.config.sound_pads[idx].trim_end_sec <= 0.0 {
-                                ctrl.config.sound_pads[idx].trim_end_sec = state.waveform_duration;
-                            }
-                            if ui.add(egui::Slider::new(&mut ctrl.config.sound_pads[idx].trim_end_sec, 0.0..=dur).fixed_decimals(2).suffix("s")).changed() {
-                                reload_pad = true;
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.columns(2, |cols| {
-                        cols[0].horizontal(|ui| {
-                            ui.add_sized(vec2(72.0, 20.0), egui::Label::new(RichText::new("Fade In").size(12.0).color(TEXT_SECONDARY)));
-                            if ui.add(egui::Slider::new(&mut ctrl.config.sound_pads[idx].fade_in_sec, 0.0..=(dur * 0.5).min(5.0)).fixed_decimals(2).suffix("s")).changed() {
-                                reload_pad = true;
-                            }
-                        });
-                        cols[1].horizontal(|ui| {
-                            ui.add_sized(vec2(72.0, 20.0), egui::Label::new(RichText::new("Fade Out").size(12.0).color(TEXT_SECONDARY)));
-                            if ui.add(egui::Slider::new(&mut ctrl.config.sound_pads[idx].fade_out_sec, 0.0..=(dur * 0.5).min(5.0)).fixed_decimals(2).suffix("s")).changed() {
-                                reload_pad = true;
-                            }
+                        ui.add_space(4.0);
+                        ui.columns(2, |cols| {
+                            cols[0].horizontal(|ui| {
+                                ui.add_sized(vec2(72.0, 20.0), egui::Label::new(RichText::new("Fade In").size(12.0).color(TEXT_SECONDARY)));
+                                let r = ui.add(egui::Slider::new(&mut ctrl.config.sound_pads[idx].fade_in_sec, 0.0..=(dur * 0.5).min(5.0)).fixed_decimals(2).suffix("s"));
+                                if r.changed() {
+                                    state.pad_reload_pending = true;
+                                    ctrl.mark_dirty();
+                                }
+                                if (r.drag_stopped() || r.lost_focus()) && state.pad_reload_pending {
+                                    reload_pad = true;
+                                }
+                            });
+                            cols[1].horizontal(|ui| {
+                                ui.add_sized(vec2(72.0, 20.0), egui::Label::new(RichText::new("Fade Out").size(12.0).color(TEXT_SECONDARY)));
+                                let r = ui.add(egui::Slider::new(&mut ctrl.config.sound_pads[idx].fade_out_sec, 0.0..=(dur * 0.5).min(5.0)).fixed_decimals(2).suffix("s"));
+                                if r.changed() {
+                                    state.pad_reload_pending = true;
+                                    ctrl.mark_dirty();
+                                }
+                                if (r.drag_stopped() || r.lost_focus()) && state.pad_reload_pending {
+                                    reload_pad = true;
+                                }
+                            });
                         });
                     });
                 });
@@ -968,12 +1035,16 @@ fn render_pad_editor_modal(
 
                     ui.add_space(8.0);
 
-                    // Pad Volume
+                    // Pad Volume (deferred engine sync on release or click!)
                     ui.horizontal(|ui| {
                         ui.add_sized(vec2(92.0, 24.0), egui::Label::new(RichText::new("Pad Volume").size(12.5).color(TEXT_SECONDARY)));
                         let mut pv = ctrl.config.sound_pads[idx].volume;
-                        if meter_slider_sized(ui, &mut pv, 1.5, 0.0, false, 290.0, 8.5, 7.0) {
+                        if meter_slider_full(ui, &mut pv, 1.5, 0.90, 0.0, false, 290.0, 8.5, 7.0) {
                             ctrl.config.sound_pads[idx].volume = pv;
+                            state.pad_reload_pending = true;
+                            ctrl.mark_dirty();
+                        }
+                        if state.pad_reload_pending && !ui.ctx().input(|i| i.pointer.primary_down()) {
                             reload_pad = true;
                         }
                         ui.label(RichText::new(format!("{:.0}%", pv * 100.0)).size(12.5).strong().color(ACCENT_TEAL));
@@ -985,50 +1056,17 @@ fn render_pad_editor_modal(
 
                     ui.add_space(8.0);
 
-                    // Global Hotkey Recorder
+                    // Unified Global Hotkey Recorder (Esc cancels, shows Conflict badge!)
                     ui.horizontal(|ui| {
                         ui.add_sized(vec2(92.0, 24.0), egui::Label::new(RichText::new("Global Hotkey").size(12.5).color(TEXT_SECONDARY)));
-                        let hk = &mut ctrl.config.sound_pads[idx].hotkey;
-                        if ui.add(egui::TextEdit::singleline(hk).desired_width(180.0).hint_text("e.g. Ctrl+Alt+1")).changed() {
-                            ctrl.rebuild_hotkey_map();
-                            ctrl.mark_dirty();
-                        }
-
-                        let rec_bg = if state.recording_hotkey { ACCENT_TEAL_DIM } else { BG_ELEVATED };
-                        let rec_brd = if state.recording_hotkey { ACCENT_TEAL } else { BORDER_SUBTLE };
-                        let rec_fg = if state.recording_hotkey { ACCENT_TEAL } else { TEXT_PRIMARY };
-                        let rec_lbl = if state.recording_hotkey { "Press keys..." } else { "Record Key" };
-                        if icon_pill_btn(ui, Icon::Keyboard, rec_lbl, rec_bg, rec_brd, rec_fg, 28.0).clicked() {
-                            state.recording_hotkey = !state.recording_hotkey;
-                        }
-                        if !ctrl.config.sound_pads[idx].hotkey.is_empty() && ui.button("Clear").clicked() {
-                            ctrl.config.sound_pads[idx].hotkey.clear();
+                        let mut hk = ctrl.config.sound_pads[idx].hotkey.clone();
+                        let failed = ctrl.failed_hotkeys.clone();
+                        if hotkey_recorder_row(ui, &mut hk, &mut state.recording_hotkey, &failed) {
+                            ctrl.config.sound_pads[idx].hotkey = hk;
                             ctrl.rebuild_hotkey_map();
                             ctrl.mark_dirty();
                         }
                     });
-
-                    if state.recording_hotkey {
-                        let mut captured: Option<String> = None;
-                        ctx.input(|i| {
-                            for ev in &i.events {
-                                if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
-                                    let mut parts = Vec::new();
-                                    if modifiers.ctrl { parts.push("Ctrl".to_string()); }
-                                    if modifiers.alt { parts.push("Alt".to_string()); }
-                                    if modifiers.shift { parts.push("Shift".to_string()); }
-                                    parts.push(format!("{:?}", key));
-                                    captured = Some(parts.join("+"));
-                                }
-                            }
-                        });
-                        if let Some(combo) = captured {
-                            ctrl.config.sound_pads[idx].hotkey = combo;
-                            state.recording_hotkey = false;
-                            ctrl.rebuild_hotkey_map();
-                            ctrl.mark_dirty();
-                        }
-                    }
 
                     let hk_cur = &ctrl.config.sound_pads[idx].hotkey;
                     if !hk_cur.is_empty() && !hk_cur.contains('+') {
@@ -1044,12 +1082,28 @@ fn render_pad_editor_modal(
                         });
                     }
                 });
+            });
 
-            ui.add_space(14.0);
+            ui.add_space(12.0);
 
             // === Footer Action Row ===
             ui.horizontal(|ui| {
-                if icon_pill_btn(
+                if state.confirm_delete {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Confirm Delete").size(12.5).color(Color32::WHITE).strong())
+                                .fill(ACCENT_RED)
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(vec2(115.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        delete_clicked = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        state.confirm_delete = false;
+                    }
+                } else if icon_pill_btn(
                     ui,
                     Icon::Trash,
                     "Delete Pad",
@@ -1060,7 +1114,7 @@ fn render_pad_editor_modal(
                 )
                 .clicked()
                 {
-                    delete_clicked = true;
+                    state.confirm_delete = true;
                 }
 
                 ui.add_space(8.0);
@@ -1097,7 +1151,8 @@ fn render_pad_editor_modal(
         return;
     }
 
-    if reload_pad {
+    if reload_pad || ((close_clicked || !*open) && state.pad_reload_pending) {
+        state.pad_reload_pending = false;
         let pad_copy = ctrl.config.sound_pads[idx].clone();
         ctrl.load_sound_pad_to_engine(&pad_copy);
         refresh_waveform(state, pad_id);
@@ -1129,15 +1184,16 @@ fn draw_waveform_canvas(
     pad: &mut SoundPadModel,
     playing: bool,
     progress: f32,
-) -> bool {
+) -> (bool, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 116.0), Sense::click_and_drag());
     let mut changed = false;
+    let committed = resp.drag_stopped();
 
     let trim_end = if pad.trim_end_sec > 0.01 { pad.trim_end_sec.min(dur) } else { dur };
     let x_start = rect.left() + (pad.trim_start_sec / dur).clamp(0.0, 1.0) * rect.width();
     let x_end = rect.left() + (trim_end / dur).clamp(0.0, 1.0) * rect.width();
 
-    if resp.dragged() {
+    if !peaks.is_empty() && resp.dragged() {
         if let Some(pos) = resp.interact_pointer_pos() {
             let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) * dur;
             if (pos.x - x_start).abs() < (pos.x - x_end).abs() {
@@ -1217,5 +1273,5 @@ fn draw_waveform_canvas(
             p.line_segment([pos2(px, rect.top()), pos2(px, rect.bottom())], Stroke::new(2.0_f32, Color32::WHITE));
         }
     }
-    changed
+    (changed, committed)
 }
