@@ -543,6 +543,12 @@ std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstri
                 ds.processName = pit->second.lowerName;
                 ds.displayName = pit->second.displayName;
                 ds.exePath = pit->second.exePath;
+                // Never list ANY BettterSoundSystem.exe instance (including a closing previous PID during
+                // restart/upgrade!) as an input app — otherwise Catch-All System volume can overwrite our
+                // shared per-exe Windows Volume Mixer level!
+                if (ds.processName == L"betttersoundsystem.exe") {
+                    continue;
+                }
             }
 
             if (needUiMetadata) {
@@ -581,6 +587,13 @@ std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstri
 }
 
 void SessionRouter::applySessionVolume(uint32_t pid, const std::wstring& endpointId, float volume, bool muted) {
+    if (pid == GetCurrentProcessId()) return;
+    if (pid != 0) {
+        std::wstring rawName, exePath;
+        if (resolveProcessInfo(pid, rawName, exePath) && toLowerW(rawName) == L"betttersoundsystem.exe") {
+            return;
+        }
+    }
     volume = std::clamp(volume, 0.0f, 1.0f);
 
     // Fast cache check: skip expensive COM IAudioSessionManager2 activation if already applied!
@@ -624,6 +637,13 @@ void SessionRouter::applySessionVolume(uint32_t pid, const std::wstring& endpoin
                         ctrl2->GetProcessId(&spid);
                         if (ctrl2->IsSystemSoundsSession() == S_OK) spid = 0;
                         if (spid != pid) continue;
+
+                        LPWSTR sid = nullptr;
+                        if (SUCCEEDED(ctrl2->GetSessionIdentifier(&sid)) && sid) {
+                            const bool isBss = toLowerW(sid).find(L"betttersoundsystem.exe") != std::wstring::npos;
+                            CoTaskMemFree(sid);
+                            if (isBss) continue;
+                        }
 
                         ComPtr<ISimpleAudioVolume> sav;
                         if (SUCCEEDED(ctrl.As(&sav)) && sav) {

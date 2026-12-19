@@ -180,6 +180,15 @@ void WasapiRenderStream::threadMain() {
         if (SUCCEEDED(hr)) {
             hr = audioClient->GetService(IID_PPV_ARGS(&renderClient));
         }
+        if (SUCCEEDED(hr)) {
+            // Ensure our mixer's own Windows Volume Mixer session is ALWAYS 100% unmuted
+            // (self-heals stale/attenuated per-app registry values across upgrades & restarts!).
+            ComPtr<ISimpleAudioVolume> simpleVol;
+            if (SUCCEEDED(audioClient->GetService(IID_PPV_ARGS(&simpleVol))) && simpleVol) {
+                simpleVol->SetMasterVolume(1.0f, nullptr);
+                simpleVol->SetMute(FALSE, nullptr);
+            }
+        }
     }
 
     if (FAILED(hr) || !renderClient || bufferFrameCount == 0) {
