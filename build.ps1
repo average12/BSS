@@ -44,6 +44,7 @@ if ($LASTEXITCODE -ne 0) { throw "BssAudioEngine build failed" }
 
 if ($RunTests) {
     Write-Host "==> Running C++ DSP & Engine unit tests..." -ForegroundColor Cyan
+    Copy-Item -Force (Join-Path $root "BssDeepFilter\target\$($Configuration.ToLower())\bss_deepfilter.dll") (Join-Path $engBld "$Configuration\bss_deepfilter.dll")
     & (Join-Path $engBld "$Configuration\BssEngineTests.exe")
     if ($LASTEXITCODE -ne 0) { throw "C++ unit tests failed" }
 }
