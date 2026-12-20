@@ -91,6 +91,8 @@ impl BssDesktopApp {
         for a in std::env::args() {
             if a.eq_ignore_ascii_case("--soundboard") {
                 init_page = NavPage::Soundboard;
+            } else if a.eq_ignore_ascii_case("--settings") {
+                init_page = NavPage::Settings;
             } else if a.eq_ignore_ascii_case("--edit-first-pad") {
                 init_page = NavPage::Soundboard;
                 init_sb.editing_pad_id = ctrl.config.sound_pads.first().map(|p| p.id);
