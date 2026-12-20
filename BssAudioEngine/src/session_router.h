@@ -62,6 +62,11 @@ public:
     // Ensure a BSS Virtual Playback Sink endpoint is at 100% unmuted in Windows Sound Settings
     bool ensureEndpointUnmutedFullVolume(const std::wstring& deviceId);
 
+    // Hardware USB microphone sidetone (monitoring) inspection & mute via IDeviceTopology
+    // Returns: -1 = no hardware sidetone on endpoint, 0 = sidetone live/unmuted, 1 = sidetone muted
+    int32_t getHardwareSidetoneState(const std::wstring& deviceId);
+    bool setHardwareSidetoneMuted(const std::wstring& deviceId, bool muted);
+
     // Query or restore the Windows default physical capture/render devices (prevents PnP USB virtual device hijacking!)
     std::wstring getDefaultCaptureEndpointId();
     bool setDefaultCaptureEndpoint(const std::wstring& deviceId);

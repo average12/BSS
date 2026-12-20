@@ -198,6 +198,27 @@ pub fn render_mixer_view(
                                     });
                                 });
 
+                                // Hardware USB Mic Sidetone Control (shown automatically when listening via a USB mic's 3.5mm jack!)
+                                if ctrl.monitor_sidetone_state >= 0 {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        let mut sidetone_live = ctrl.monitor_sidetone_state == 0;
+                                        if toggle_switch(ui, &mut sidetone_live).changed() {
+                                            ctrl.set_monitor_sidetone_muted(!sidetone_live);
+                                        }
+                                        ui.label(RichText::new("Hardware Mic Sidetone").size(12.5).strong())
+                                            .on_hover_text("Controls built-in zero-latency mic monitoring on this USB microphone's headphone jack. Keep OFF to prevent room feedback.");
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let (lbl, col) = if sidetone_live {
+                                                ("Live", ACCENT_AMBER)
+                                            } else {
+                                                ("Muted", ACCENT_TEAL)
+                                            };
+                                            ui.label(RichText::new(lbl).size(11.0).strong().color(col));
+                                        });
+                                    });
+                                }
+
                                 ui.add_space(8.0);
                                 ui.separator();
                                 ui.add_space(6.0);
@@ -280,6 +301,68 @@ pub fn render_mixer_view(
                 state.mix_popover_open = !state.mix_popover_open;
                 if state.mix_popover_open {
                     state.output_popover_open = false;
+                }
+            }
+
+            // Live Mic Monitoring Guard: alert with 1-click mute if an active mic is routed unmuted into the monitored mix
+            let mon_mid = ctrl.config.monitor_mix_id;
+            let live_mon_mics: Vec<(i32, f32)> = ctrl
+                .config
+                .channels
+                .iter()
+                .filter(|c| c.source_type == 1 && !c.muted)
+                .filter_map(|c| {
+                    ctrl.config
+                        .find_cell(c.id, mon_mid)
+                        .filter(|cell| cell.routed && !cell.muted && cell.volume > 0.001)
+                        .map(|cell| (c.id, cell.volume))
+                })
+                .collect();
+            if !live_mon_mics.is_empty() {
+                let is_personal = ctrl
+                    .config
+                    .mixes
+                    .iter()
+                    .find(|m| m.id == mon_mid)
+                    .map(|m| m.id == 1 || m.name.to_ascii_lowercase().contains("personal"))
+                    .unwrap_or(true);
+                let pill_lbl = if is_personal { "Mic Monitoring On" } else { "Mic Live in Monitor" };
+                let pill_tip = if is_personal {
+                    "Your microphone is unmuted in Personal Mix — click to mute mic monitoring"
+                } else {
+                    "You are listening to a mix with your microphone unmuted — click to switch back to Personal Mix"
+                };
+                let font = egui::FontId::proportional((ctrl_font - 1.0).max(11.5));
+                let gal = ui.painter().layout_no_wrap(pill_lbl.to_string(), font, ACCENT_AMBER);
+                let pw = 10.0 + 14.0 + 6.0 + gal.size().x + 12.0;
+                let (prect, presp) = ui.allocate_exact_size(vec2(pw, ctrl_h), Sense::click());
+                if ui.is_rect_visible(prect) {
+                    let p = ui.painter();
+                    let bg = if presp.hovered() {
+                        Color32::from_rgb(0x40, 0x2F, 0x16)
+                    } else {
+                        Color32::from_rgb(0x31, 0x24, 0x12)
+                    };
+                    p.rect_filled(prect, CornerRadius::same(8), bg);
+                    p.rect_stroke(prect, CornerRadius::same(8), Stroke::new(1.0_f32, ACCENT_AMBER.linear_multiply(0.7)), StrokeKind::Inside);
+                    draw_icon(p, Icon::Mic, pos2(prect.left() + 17.0, prect.center().y), 13.5, ACCENT_AMBER);
+                    p.galley(pos2(prect.left() + 30.0, prect.center().y - gal.size().y * 0.5), gal, ACCENT_AMBER);
+                }
+                if presp.on_hover_text(pill_tip).clicked() {
+                    if is_personal {
+                        for (cid, vol) in live_mon_mics {
+                            ctrl.set_matrix_cell(cid, mon_mid, true, vol, true);
+                        }
+                    } else if let Some(pm_id) = ctrl
+                        .config
+                        .mixes
+                        .iter()
+                        .find(|m| m.id == 1 || m.name.to_ascii_lowercase().contains("personal"))
+                        .map(|m| m.id)
+                    {
+                        ctrl.config.monitor_mix_id = pm_id;
+                        ctrl.sync_monitor_to_engine();
+                    }
                 }
             }
 

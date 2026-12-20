@@ -197,6 +197,8 @@ BSS_API int32_t bss_route_app_to_device(uint32_t processId, const wchar_t* devic
 BSS_API int32_t bss_restore_all_app_routes();
 BSS_API int32_t bss_test_policy_config();
 BSS_API int32_t bss_rename_audio_endpoint(const wchar_t* deviceId, const wchar_t* newDeviceDesc, const wchar_t* newInterfaceName);
+BSS_API int32_t bss_get_device_sidetone_state(const wchar_t* deviceId);
+BSS_API int32_t bss_set_device_sidetone_muted(const wchar_t* deviceId, int32_t muted);
 BSS_API uint64_t bss_get_device_change_seq();
 
 // Unlimited Virtual USB Microphones (Capture-Only for Mixes -> Discord/OBS Input Devices)

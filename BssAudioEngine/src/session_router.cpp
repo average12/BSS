@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
+#include <devicetopology.h>
 #include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <propsys.h>
@@ -837,6 +838,249 @@ bool SessionRouter::ensureEndpointUnmutedFullVolume(const std::wstring& deviceId
         epVol->SetMasterVolumeLevelScalar(1.0f, nullptr);
     }
     return true;
+}
+
+namespace {
+
+bool isKsBaseGuid(const GUID& g) {
+    static constexpr uint8_t kD4[8] = { 0xB9, 0x17, 0x00, 0xA0, 0xC9, 0x22, 0x31, 0x96 };
+    return g.Data2 == 0xF70F && g.Data3 == 0x11D0 && std::memcmp(g.Data4, kD4, 8) == 0;
+}
+
+bool isPcAudioStreamSubtype(const GUID& g) {
+    // KSCATEGORY_AUDIO {6994AD04-93EF-11D0-A3CC-00A0C9223196}
+    static constexpr GUID kKsCatAudio = { 0x6994AD04, 0x93EF, 0x11D0, { 0xA3, 0xCC, 0x00, 0xA0, 0xC9, 0x22, 0x31, 0x96 } };
+    // KSNODETYPE_AUDIO_ENGINE {35CAF6E4-F3B3-4168-BB4B-55E77A461C7E}
+    static constexpr GUID kKsAudioEngine = { 0x35CAF6E4, 0xF3B3, 0x4168, { 0xBB, 0x4B, 0x55, 0xE7, 0x7A, 0x46, 0x1C, 0x7E } };
+    if (IsEqualGUID(g, kKsCatAudio) || IsEqualGUID(g, kKsAudioEngine)) return true;
+    // KSNODETYPE_LEGACY_AUDIO_CONNECTOR (0xDFF21FE4)
+    if (isKsBaseGuid(g) && g.Data1 == 0xDFF21FE4u) return true;
+    return false;
+}
+
+bool isMicSidetoneSubtype(const GUID& g) {
+    if (!isKsBaseGuid(g)) return false;
+    // KSNODETYPE_MICROPHONE (0xDFF21BE1) .. KSNODETYPE_PROCESSING_MICROPHONE_ARRAY (0xDFF21BE6) & KSNODETYPE_HEADSET (0xDFF21DF2)
+    return (g.Data1 >= 0xDFF21BE1u && g.Data1 <= 0xDFF21BE6u) || g.Data1 == 0xDFF21DF2u;
+}
+
+bool isMicSidetoneName(const std::wstring& lowerName) {
+    return lowerName.find(L"microphone") != std::wstring::npos ||
+           lowerName.find(L"sidetone") != std::wstring::npos ||
+           lowerName.find(L"mic monitoring") != std::wstring::npos ||
+           lowerName == L"mic" ||
+           lowerName.find(L"mic ") == 0 ||
+           lowerName.find(L" mic") != std::wstring::npos;
+}
+
+struct SidetoneControls {
+    std::vector<ComPtr<IAudioMute>> mutes;
+    std::vector<ComPtr<IAudioVolumeLevel>> volumes;
+};
+
+struct TopoFlags {
+    bool reachesMic = false;
+    bool reachesPc = false;
+};
+
+TopoFlags analyzeTopologyNode(
+    IPart* part,
+    std::unordered_map<UINT, TopoFlags>& memo,
+    std::unordered_set<UINT>& activeStack,
+    std::vector<std::pair<UINT, ComPtr<IPart>>>& allParts) {
+    if (!part) return {};
+    UINT lid = 0;
+    if (FAILED(part->GetLocalId(&lid))) return {};
+    auto mit = memo.find(lid);
+    if (mit != memo.end()) return mit->second;
+    if (!activeStack.insert(lid).second) return {};
+
+    TopoFlags flags{};
+    PartType ptype = Connector;
+    part->GetPartType(&ptype);
+    GUID subtype{};
+    part->GetSubType(&subtype);
+
+    std::wstring lowerName;
+    LPWSTR rawName = nullptr;
+    if (SUCCEEDED(part->GetName(&rawName)) && rawName) {
+        lowerName = rawName;
+        CoTaskMemFree(rawName);
+        std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
+            [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    }
+
+    if (ptype == Connector) {
+        if (isPcAudioStreamSubtype(subtype)) {
+            flags.reachesPc = true;
+        } else if (isMicSidetoneSubtype(subtype) || isMicSidetoneName(lowerName)) {
+            flags.reachesMic = true;
+        }
+    }
+
+    ComPtr<IPartsList> inc;
+    bool hasIncoming = false;
+    if (SUCCEEDED(part->EnumPartsIncoming(&inc)) && inc) {
+        UINT cnt = 0;
+        if (SUCCEEDED(inc->GetCount(&cnt)) && cnt > 0) {
+            hasIncoming = true;
+            for (UINT i = 0; i < cnt; ++i) {
+                ComPtr<IPart> child;
+                if (SUCCEEDED(inc->GetPart(i, &child)) && child) {
+                    TopoFlags cf = analyzeTopologyNode(child.Get(), memo, activeStack, allParts);
+                    flags.reachesMic = flags.reachesMic || cf.reachesMic;
+                    flags.reachesPc = flags.reachesPc || cf.reachesPc;
+                }
+            }
+        }
+    }
+
+    // Any leaf connector that isn't explicitly a mic/sidetone leaf is treated conservatively as PC stream
+    // so we NEVER accidentally mute the main playback signal path!
+    if (ptype == Connector && !hasIncoming && !flags.reachesMic) {
+        flags.reachesPc = true;
+    }
+
+    activeStack.erase(lid);
+    memo[lid] = flags;
+    allParts.emplace_back(lid, ComPtr<IPart>(part));
+    return flags;
+}
+
+bool collectHardwareSidetoneControls(const std::wstring& deviceId, SidetoneControls& out) {
+    if (deviceId.empty()) return false;
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) {
+        return false;
+    }
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDevice(deviceId.c_str(), &dev)) || !dev) {
+        return false;
+    }
+    ComPtr<IDeviceTopology> topo;
+    if (FAILED(dev->Activate(__uuidof(IDeviceTopology), CLSCTX_ALL, nullptr, (void**)&topo)) || !topo) {
+        return false;
+    }
+    ComPtr<IConnector> conn;
+    if (FAILED(topo->GetConnector(0, &conn)) || !conn) {
+        return false;
+    }
+    ComPtr<IConnector> peer;
+    if (FAILED(conn->GetConnectedTo(&peer)) || !peer) {
+        return false;
+    }
+    ComPtr<IPart> rootPart;
+    if (FAILED(peer.As(&rootPart)) || !rootPart) {
+        return false;
+    }
+
+    std::unordered_map<UINT, TopoFlags> memo;
+    std::unordered_set<UINT> activeStack;
+    std::vector<std::pair<UINT, ComPtr<IPart>>> allParts;
+    analyzeTopologyNode(rootPart.Get(), memo, activeStack, allParts);
+
+    // Strictly collect ONLY controls on pure hardware microphone sidetone branches
+    // (reachesMic == true AND reachesPc == false) — NEVER touches master playback volume/mute!
+    for (const auto& [lid, part] : allParts) {
+        const auto it = memo.find(lid);
+        if (it == memo.end() || !it->second.reachesMic || it->second.reachesPc) continue;
+
+        ComPtr<IAudioMute> am;
+        if (SUCCEEDED(part->Activate(CLSCTX_ALL, __uuidof(IAudioMute), (void**)&am)) && am) {
+            out.mutes.push_back(std::move(am));
+        }
+        ComPtr<IAudioVolumeLevel> av;
+        if (SUCCEEDED(part->Activate(CLSCTX_ALL, __uuidof(IAudioVolumeLevel), (void**)&av)) && av) {
+            out.volumes.push_back(std::move(av));
+        }
+    }
+    return !out.mutes.empty() || !out.volumes.empty();
+}
+
+} // namespace
+
+int32_t SessionRouter::getHardwareSidetoneState(const std::wstring& deviceId) {
+    if (deviceId.empty()) return -1;
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
+
+    SidetoneControls ctrls;
+    if (!collectHardwareSidetoneControls(deviceId, ctrls)) {
+        return -1;
+    }
+
+    if (!ctrls.mutes.empty()) {
+        for (const auto& am : ctrls.mutes) {
+            BOOL isMuted = FALSE;
+            if (SUCCEEDED(am->GetMute(&isMuted)) && !isMuted) {
+                return 0; // Active / unmuted
+            }
+        }
+        return 1; // Muted
+    }
+
+    if (!ctrls.volumes.empty()) {
+        for (const auto& av : ctrls.volumes) {
+            UINT chs = 0;
+            if (SUCCEEDED(av->GetChannelCount(&chs))) {
+                for (UINT c = 0; c < chs; ++c) {
+                    float minDb = -96.0f, maxDb = 0.0f, step = 1.0f, curDb = 0.0f;
+                    if (SUCCEEDED(av->GetLevelRange(c, &minDb, &maxDb, &step)) &&
+                        SUCCEEDED(av->GetLevel(c, &curDb))) {
+                        if (curDb > minDb + 1.0f) {
+                            return 0; // Active
+                        }
+                    }
+                }
+            }
+        }
+        return 1; // Minimized / muted
+    }
+    return -1;
+}
+
+bool SessionRouter::setHardwareSidetoneMuted(const std::wstring& deviceId, bool muted) {
+    if (deviceId.empty()) return false;
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
+
+    SidetoneControls ctrls;
+    if (!collectHardwareSidetoneControls(deviceId, ctrls)) {
+        return false;
+    }
+
+    bool changed = false;
+    if (!ctrls.mutes.empty()) {
+        for (const auto& am : ctrls.mutes) {
+            if (SUCCEEDED(am->SetMute(muted ? TRUE : FALSE, nullptr))) {
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    // Fallback for USB mics that only expose a sidetone volume node (no mute node)
+    for (const auto& av : ctrls.volumes) {
+        UINT chs = 0;
+        if (SUCCEEDED(av->GetChannelCount(&chs))) {
+            for (UINT c = 0; c < chs; ++c) {
+                float minDb = -96.0f, maxDb = 0.0f, step = 1.0f;
+                if (SUCCEEDED(av->GetLevelRange(c, &minDb, &maxDb, &step))) {
+                    const float targetDb = muted ? minDb : std::clamp(0.0f, minDb, maxDb);
+                    if (SUCCEEDED(av->SetLevel(c, targetDb, nullptr))) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    return changed;
 }
 
 std::wstring SessionRouter::getDefaultCaptureEndpointId() {

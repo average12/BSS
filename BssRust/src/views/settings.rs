@@ -397,6 +397,24 @@ fn render_audio_engine_tab(ui: &mut Ui, ctrl: &mut AudioController, state: &mut 
 
             ui.add_space(14.0);
             hairline(ui);
+            ui.add_space(6.0);
+
+            let mut auto_sidetone = ctrl.config.settings.auto_mute_hardware_sidetone;
+            let sidetone_desc = match ctrl.monitor_sidetone_state {
+                1 => "Automatically mutes built-in USB mic headphone sidetone to prevent room feedback (Current device: Muted)",
+                0 => "Automatically mutes built-in USB mic headphone sidetone to prevent room feedback (Current device: Live)",
+                _ => "Automatically mutes built-in headphone mic monitoring when listening through a USB microphone's 3.5mm jack",
+            };
+            if toggle_setting_row(ui, "Auto-Mute USB Mic Hardware Sidetone", sidetone_desc, &mut auto_sidetone) {
+                ctrl.config.settings.auto_mute_hardware_sidetone = auto_sidetone;
+                ctrl.mark_dirty();
+                if auto_sidetone {
+                    ctrl.refresh_monitor_sidetone_async(true);
+                }
+            }
+
+            ui.add_space(8.0);
+            hairline(ui);
             ui.add_space(10.0);
 
             ui.horizontal_wrapped(|ui| {
@@ -933,7 +951,7 @@ fn render_backup_info_tab(ui: &mut Ui, ctrl: &mut AudioController, state: &mut S
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Bettter Sound System").size(15.0).strong().color(TEXT_PRIMARY));
-                        badge_pill(ui, "v2.0.21", ACCENT_TEAL_DIM, ACCENT_TEAL);
+                        badge_pill(ui, "v2.0.22", ACCENT_TEAL_DIM, ACCENT_TEAL);
                     });
                     ui.label(
                         RichText::new("Native Rust + C++20 AVX2 Audio Mixer  •  DeepFilterNet 3 AI  •  WHQL Virtual USB Audio")

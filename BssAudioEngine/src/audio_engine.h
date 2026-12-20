@@ -108,6 +108,8 @@ public:
     void restoreAllAppRoutes();
     bool testPolicyConfig();
     bool renameAudioEndpoint(const std::wstring& deviceId, const std::wstring& newDesc, const std::wstring& newInterfaceName);
+    int32_t getDeviceSidetoneState(const std::wstring& deviceId);
+    bool setDeviceSidetoneMuted(const std::wstring& deviceId, bool muted);
     uint64_t deviceChangeSeq() const { return sessionRouter_.deviceChangeSeq(); }
 
     // Unlimited Virtual USB Microphones (for Output Mixes)

@@ -355,6 +355,14 @@ bool AudioEngine::renameAudioEndpoint(const std::wstring& deviceId, const std::w
     return sessionRouter_.renameAudioEndpoint(deviceId, newDesc, newInterfaceName);
 }
 
+int32_t AudioEngine::getDeviceSidetoneState(const std::wstring& deviceId) {
+    return sessionRouter_.getHardwareSidetoneState(deviceId);
+}
+
+bool AudioEngine::setDeviceSidetoneMuted(const std::wstring& deviceId, bool muted) {
+    return sessionRouter_.setHardwareSidetoneMuted(deviceId, muted);
+}
+
 bool AudioEngine::enableUsbMicForMix(int32_t mixId, const std::wstring& mixName) {
     {
         std::lock_guard<std::mutex> lk(stateMutex_);

@@ -235,6 +235,8 @@ extern "C" {
         new_device_desc: *const u16,
         new_interface_name: *const u16,
     ) -> i32;
+    pub fn bss_get_device_sidetone_state(device_id: *const u16) -> i32;
+    pub fn bss_set_device_sidetone_muted(device_id: *const u16, muted: i32) -> i32;
     pub fn bss_get_device_change_seq() -> u64;
 
     // Unlimited Virtual USB Microphones (Capture-Only for Mixes -> Discord/OBS Input Devices)
@@ -347,6 +349,23 @@ pub fn rename_audio_endpoint(dev_id: &str, desc: &str, iface_brand: &str) -> boo
     let d = to_wide_null(desc);
     let b = to_wide_null(iface_brand);
     unsafe { bss_rename_audio_endpoint(id.as_ptr(), d.as_ptr(), b.as_ptr()) != 0 }
+}
+
+/// Returns: -1 = no hardware sidetone on endpoint, 0 = active/unmuted, 1 = muted
+pub fn get_device_sidetone_state(dev_id: &str) -> i32 {
+    if dev_id.is_empty() {
+        return -1;
+    }
+    let id = to_wide_null(dev_id);
+    unsafe { bss_get_device_sidetone_state(id.as_ptr()) }
+}
+
+pub fn set_device_sidetone_muted(dev_id: &str, muted: bool) -> bool {
+    if dev_id.is_empty() {
+        return false;
+    }
+    let id = to_wide_null(dev_id);
+    unsafe { bss_set_device_sidetone_muted(id.as_ptr(), muted as i32) != 0 }
 }
 
 pub fn usb_mic_get_endpoint(mix_id: i32) -> String {

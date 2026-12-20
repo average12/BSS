@@ -103,6 +103,20 @@ BSS_API int32_t bss_rename_audio_endpoint(const wchar_t* deviceId, const wchar_t
     return sr.renameAudioEndpoint(safeWStr(deviceId), safeWStr(newDeviceDesc), safeWStr(newInterfaceName)) ? 1 : 0;
 }
 
+BSS_API int32_t bss_get_device_sidetone_state(const wchar_t* deviceId) {
+    auto eng = getEngine();
+    if (eng) return eng->getDeviceSidetoneState(safeWStr(deviceId));
+    bss::SessionRouter sr;
+    return sr.getHardwareSidetoneState(safeWStr(deviceId));
+}
+
+BSS_API int32_t bss_set_device_sidetone_muted(const wchar_t* deviceId, int32_t muted) {
+    auto eng = getEngine();
+    if (eng) return eng->setDeviceSidetoneMuted(safeWStr(deviceId), muted != 0) ? 1 : 0;
+    bss::SessionRouter sr;
+    return sr.setHardwareSidetoneMuted(safeWStr(deviceId), muted != 0) ? 1 : 0;
+}
+
 BSS_API uint64_t bss_get_device_change_seq() {
     auto eng = getEngine();
     return eng ? eng->deviceChangeSeq() : 0;

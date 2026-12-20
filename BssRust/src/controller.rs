@@ -38,6 +38,7 @@ pub struct BgInitResult {
     pub sessions: Vec<AudioSessionInfo>,
     pub policy_ok: bool,
     pub usb_driver_ok: bool,
+    pub monitor_sidetone_state: i32,
 }
 
 pub struct AudioController {
@@ -85,6 +86,8 @@ pub struct AudioController {
     driver_install_rx: Option<Receiver<bool>>,
     pub driver_installing: bool,
     pub driver_install_note: String,
+    pub monitor_sidetone_state: i32, // -1 = none, 0 = live/unmuted, 1 = muted
+    sidetone_rx: Option<Receiver<i32>>,
 
     last_device_seq: u64,
     last_session_poll: Instant,
@@ -158,6 +161,12 @@ pub fn spawn_audio_bootstrap(initial_cfg: Option<MixerConfig>) -> (MixerConfig, 
             let policy_ok = unsafe { bss_test_policy_config() != 0 };
             let sessions = ffi::enum_sessions();
 
+            // Automatically mute USB microphone hardware sidetone when monitoring through a mic's 3.5mm jack
+            if boot_cfg.settings.auto_mute_hardware_sidetone && !boot_cfg.monitor_device_id.is_empty() {
+                ffi::set_device_sidetone_muted(&boot_cfg.monitor_device_id, true);
+            }
+            let monitor_sidetone_state = ffi::get_device_sidetone_state(&boot_cfg.monitor_device_id);
+
             // Self-heal Windows Startup Run + StartupApproved registry entry when enabled
             if boot_cfg.settings.launch_on_startup {
                 win32::set_launch_on_startup(true, boot_cfg.settings.start_minimized);
@@ -168,6 +177,7 @@ pub fn spawn_audio_bootstrap(initial_cfg: Option<MixerConfig>) -> (MixerConfig, 
                 sessions,
                 policy_ok,
                 usb_driver_ok,
+                monitor_sidetone_state,
             });
         })
         .ok();
@@ -216,6 +226,8 @@ impl AudioController {
             driver_install_rx: None,
             driver_installing: false,
             driver_install_note: String::new(),
+            monitor_sidetone_state: -1,
+            sidetone_rx: None,
             last_device_seq: 0,
             last_session_poll: now,
             last_ram_poll: now,
@@ -272,6 +284,7 @@ impl AudioController {
                 self.sessions = res.sessions;
                 self.policy_config_supported = res.policy_ok;
                 self.usb_mic_driver_available = res.usb_driver_ok;
+                self.monitor_sidetone_state = res.monitor_sidetone_state;
                 self.last_device_seq = unsafe { bss_get_device_change_seq() };
                 self.engine_ready = true;
                 self.init_rx = None;
@@ -413,11 +426,17 @@ impl AudioController {
             }
         }
 
-        // 3. Check async VST3 scan completion
+        // 3. Check async VST3 scan & hardware sidetone probe completion
         if let Some(rx) = &self.vst_rx {
             if let Ok(vsts) = rx.try_recv() {
                 self.scanned_vsts = Some(vsts);
                 self.vst_rx = None;
+            }
+        }
+        if let Some(rx) = &self.sidetone_rx {
+            if let Ok(st) = rx.try_recv() {
+                self.monitor_sidetone_state = st;
+                self.sidetone_rx = None;
             }
         }
 
@@ -447,6 +466,8 @@ impl AudioController {
                 self.sessions = sessions;
                 self.apply_smart_switch_if_needed();
                 self.refresh_usb_counts();
+                let auto_mute = self.config.settings.auto_mute_hardware_sidetone;
+                self.refresh_monitor_sidetone_async(auto_mute);
             }
         }
 
@@ -839,9 +860,11 @@ impl AudioController {
         let id = self.config.next_channel_id;
         self.config.next_channel_id += 1;
         ch.id = id;
+        let is_capture_mic = ch.source_type == 1;
         self.config.channels.push(ch);
 
-        // Route into active monitor mix (or first mix) by default instead of hardcoded mix ID 1
+        // Route into active monitor mix (or first mix) by default instead of hardcoded mix ID 1.
+        // Capture devices (microphones) start muted in the monitor/personal mix to prevent mic feedback!
         let default_mid = if self.config.mixes.iter().any(|m| m.id == self.config.monitor_mix_id) {
             self.config.monitor_mix_id
         } else {
@@ -850,14 +873,15 @@ impl AudioController {
         let mix_ids: Vec<i32> = self.config.mixes.iter().map(|m| m.id).collect();
         for mid in mix_ids {
             let routed = mid == default_mid;
+            let cell_muted = is_capture_mic && routed;
             self.config.cells.push(MatrixCellModel {
                 channel_id: id,
                 mix_id: mid,
                 routed,
                 volume: 0.80,
-                muted: false,
+                muted: cell_muted,
             });
-            unsafe { bss_matrix_set_cell(id, mid, routed as i32, 0.80, 0) };
+            unsafe { bss_matrix_set_cell(id, mid, routed as i32, 0.80, cell_muted as i32) };
         }
         self.sync_channel_to_engine(id);
         self.rebuild_hotkey_map();
@@ -1027,6 +1051,49 @@ impl AudioController {
             }
         }
         self.sync_monitor_to_engine();
+        let auto_mute = self.config.settings.auto_mute_hardware_sidetone;
+        self.refresh_monitor_sidetone_async(auto_mute);
+    }
+
+    pub fn refresh_monitor_sidetone_async(&mut self, auto_mute: bool) {
+        let dev_id = self.config.monitor_device_id.clone();
+        if dev_id.is_empty() {
+            self.monitor_sidetone_state = -1;
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.sidetone_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("bss-sidetone".into())
+            .spawn(move || {
+                if auto_mute {
+                    ffi::set_device_sidetone_muted(&dev_id, true);
+                }
+                let st = ffi::get_device_sidetone_state(&dev_id);
+                let _ = tx.send(st);
+            })
+            .ok();
+    }
+
+    pub fn set_monitor_sidetone_muted(&mut self, muted: bool) {
+        let dev_id = self.config.monitor_device_id.clone();
+        if dev_id.is_empty() {
+            return;
+        }
+        // Optimistic update for crisp UI feedback, confirmed asynchronously via COM
+        if self.monitor_sidetone_state >= 0 {
+            self.monitor_sidetone_state = if muted { 1 } else { 0 };
+        }
+        let (tx, rx) = mpsc::channel();
+        self.sidetone_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("bss-sidetone-set".into())
+            .spawn(move || {
+                ffi::set_device_sidetone_muted(&dev_id, muted);
+                let st = ffi::get_device_sidetone_state(&dev_id);
+                let _ = tx.send(st);
+            })
+            .ok();
     }
 
     pub fn apply_smart_switch_if_needed(&mut self) {

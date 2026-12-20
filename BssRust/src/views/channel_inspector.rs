@@ -157,6 +157,15 @@ pub fn render_channel_inspector_modal(
                                                         ctrl.config.channels[ch_idx].device_id.clear();
                                                     }
                                                 }
+                                                if t == 1 {
+                                                    // Prevent instant mic feedback when switching a channel to Capture Device
+                                                    let mon_mid = ctrl.config.monitor_mix_id;
+                                                    if let Some(cell) = ctrl.config.find_cell(ch_id, mon_mid).cloned() {
+                                                        if cell.routed && !cell.muted {
+                                                            ctrl.set_matrix_cell(ch_id, mon_mid, true, cell.volume, true);
+                                                        }
+                                                    }
+                                                }
                                                 sync_ch = true;
                                             }
                                             ui.close_menu();
