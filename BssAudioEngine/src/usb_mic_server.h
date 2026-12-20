@@ -51,6 +51,7 @@ public:
     // Query resolved Windows WASAPI endpoint IDs (empty while still enumerating).
     std::wstring getEndpointId(int32_t mixId) const;
     std::wstring getChannelSinkEndpointId(int32_t channelId) const;
+    void refreshUnresolvedEndpoints();
     bool hasSlotForMix(int32_t mixId) const;
     bool hasChannelSink(int32_t channelId) const;
     int32_t activeCount() const;

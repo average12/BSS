@@ -43,6 +43,7 @@ struct ChannelNode {
     bool muted = false;
     float currentGain = 1.0f;
     bool hasSignal = false;
+    bool hasUsbSinkSignal = false;
     bool usbSinkEnabled = false;
     bool usbSinkWasStreaming = false;
 

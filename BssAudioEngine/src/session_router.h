@@ -59,6 +59,9 @@ public:
     // Rename a Windows audio endpoint description and/or interface brand (e.g. "BSS Virtual Audio")
     bool renameAudioEndpoint(const std::wstring& deviceId, const std::wstring& newDesc, const std::wstring& newInterfaceName);
 
+    // Ensure a BSS Virtual Playback Sink endpoint is at 100% unmuted in Windows Sound Settings
+    bool ensureEndpointUnmutedFullVolume(const std::wstring& deviceId);
+
     // Query or restore the Windows default physical capture/render devices (prevents PnP USB virtual device hijacking!)
     std::wstring getDefaultCaptureEndpointId();
     bool setDefaultCaptureEndpoint(const std::wstring& deviceId);

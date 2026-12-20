@@ -136,6 +136,8 @@ impl BssDesktopApp {
         self.fx_rack_state = None;
         self.mix_editor_state = None;
         self.smart_switch_open = false;
+        self.mixer_state.output_popover_open = false;
+        self.mixer_state.mix_popover_open = false;
     }
 
     fn show_main_window(&mut self, ctx: &egui::Context) {
@@ -457,7 +459,7 @@ impl eframe::App for BssDesktopApp {
                 NavPage::Settings => render_settings_view(ui, &mut self.ctrl, &mut self.settings_state),
             });
 
-        // --- Modal Windows (with dimmed backdrop scrim + Esc dismissal when not recording a hotkey) ---
+        // --- Modal Windows (with dimmed backdrop scrim + click-outside / Esc dismissal when not recording a hotkey) ---
         let any_modal = self.inspector_state.is_some()
             || self.fx_rack_state.is_some()
             || self.mix_editor_state.is_some()
@@ -466,14 +468,19 @@ impl eframe::App for BssDesktopApp {
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
-        if any_modal {
-            draw_modal_backdrop(ctx);
-        }
+        let backdrop_clicked = if any_modal {
+            draw_modal_backdrop(ctx)
+        } else {
+            false
+        };
+        let dismiss_req = esc_pressed || backdrop_clicked;
 
         if let Some(mut st) = self.inspector_state.take() {
             let mut open = true;
-            if esc_pressed && !st.recording_hotkey {
-                if st.app_picker_open {
+            if dismiss_req {
+                if st.recording_hotkey {
+                    st.recording_hotkey = false;
+                } else if st.app_picker_open {
                     st.app_picker_open = false;
                 } else {
                     open = false;
@@ -492,7 +499,7 @@ impl eframe::App for BssDesktopApp {
         }
 
         if let Some(mut st) = self.fx_rack_state.take() {
-            let mut open = !esc_pressed;
+            let mut open = !dismiss_req;
             render_fx_rack_modal(ctx, &mut self.ctrl, &mut st, &mut open);
             if open {
                 self.fx_rack_state = Some(st);
@@ -500,7 +507,14 @@ impl eframe::App for BssDesktopApp {
         }
 
         if let Some(mut st) = self.mix_editor_state.take() {
-            let mut open = !(esc_pressed && !st.recording_hotkey);
+            let mut open = true;
+            if dismiss_req {
+                if st.recording_hotkey {
+                    st.recording_hotkey = false;
+                } else {
+                    open = false;
+                }
+            }
             if open {
                 render_mix_editor_modal(ctx, &mut self.ctrl, &mut st, &mut open);
             }
@@ -510,7 +524,7 @@ impl eframe::App for BssDesktopApp {
         }
 
         if self.smart_switch_open {
-            let mut open = !esc_pressed;
+            let mut open = !dismiss_req;
             if open {
                 render_smart_switch_modal(ctx, &mut self.ctrl, &mut open);
             }

@@ -500,11 +500,18 @@ pub fn render_soundboard_view(
 
     // --- 5. Refined Child Modal: Edit Sound Pad & Waveform Studio ---
     if let Some(edit_id) = state.editing_pad_id {
-        draw_modal_backdrop(ui.ctx());
+        let backdrop_clicked = draw_modal_backdrop(ui.ctx());
         let esc_close = !state.recording_hotkey
             && !ui.ctx().wants_keyboard_input()
             && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-        let mut open = !esc_close;
+        let mut open = true;
+        if backdrop_clicked || esc_close {
+            if state.recording_hotkey {
+                state.recording_hotkey = false;
+            } else {
+                open = false;
+            }
+        }
         render_pad_editor_modal(ui.ctx(), ctrl, state, tex_cache, edit_id, &mut open);
         if !open {
             state.editing_pad_id = None;

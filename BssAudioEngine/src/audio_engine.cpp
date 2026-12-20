@@ -688,6 +688,7 @@ void AudioEngine::discoveryThreadMain() {
             capRetryBackoff.clear();
             renderRetryNextMs = 0;
             renderRetryDelayMs = 1000;
+            usbMicServer_.refreshUnresolvedEndpoints();
         }
         const uint64_t loopNowMs = GetTickCount64();
         std::wstring silentSinkCopy;
@@ -767,13 +768,18 @@ void AudioEngine::discoveryThreadMain() {
                     desiredRoutedPids.insert(s.pid);
                     const std::wstring& targetEp = pit->second;
                     const std::wstring targetEpLow = toLowerW(targetEp);
+                    // Respect explicit in-app output selection (e.g. Discord Voice & Video -> "Discord (BSS Virtual Audio)"
+                    // when separating Discord app audio and call audio across two channels!): never yank a PID
+                    // away from another BSS Virtual Channel Playback Sink!
+                    const bool onAnotherBssSink =
+                        !s.endpointId.empty() && usbSinkEpToCh.count(toLowerW(s.endpointId)) > 0;
                     auto rtIt = autoRoutedPidTargets_.find(s.pid);
                     const bool targetChanged = (rtIt == autoRoutedPidTargets_.end() || toLowerW(rtIt->second) != targetEpLow);
-                    // Also self-heal if the app is actively playing on a DIFFERENT endpoint (e.g. user just
+                    // Also self-heal if the app is actively playing on a DIFFERENT non-BSS endpoint (e.g. user just
                     // switched Windows Default Output to "System (BSS Virtual Audio)" while Edge/Discord was open!)
                     const bool playingOnWrongEndpoint =
-                        s.active && !s.endpointId.empty() && toLowerW(s.endpointId) != targetEpLow;
-                    if (targetChanged || playingOnWrongEndpoint) {
+                        s.active && !s.endpointId.empty() && !onAnotherBssSink && toLowerW(s.endpointId) != targetEpLow;
+                    if ((targetChanged && !onAnotherBssSink) || playingOnWrongEndpoint) {
                         const uint64_t prevTick = lastRerouteTickMs_.count(s.pid) ? lastRerouteTickMs_[s.pid] : 0;
                         if (targetChanged || (nowMs - prevTick) >= 1800) {
                             routeCmds.emplace_back(s.pid, targetEp);
@@ -804,7 +810,6 @@ void AudioEngine::discoveryThreadMain() {
             }
 
             std::unordered_set<uint32_t> usbSinkRoutedPids;
-            std::unordered_set<std::wstring> usbSinkRoutedProcs;
             std::unordered_map<int32_t, int32_t> usbSinkAppCounts;
             for (const auto& s : sessions) {
                 if (s.endpointId.empty()) continue;
@@ -822,8 +827,10 @@ void AudioEngine::discoveryThreadMain() {
                 const bool sinkLive = s.active || (ownerClaimsProc && usbMicServer_.isChannelSinkStreaming(ownerChId, 5000));
                 if (sinkLive) {
                     ++usbSinkAppCounts[ownerChId];
+                    // Track exact PID (NOT blanket process name!) so multi-process apps like Discord
+                    // can cleanly separate Call Audio (Voice PID -> "Discord (BSS Virtual Audio)")
+                    // from Application Audio (Renderer PID -> another channel) without suppressing either!
                     if (s.pid != 0) usbSinkRoutedPids.insert(s.pid);
-                    if (!s.processName.empty()) usbSinkRoutedProcs.insert(s.processName);
                 }
             }
             usbSinkExcludedPids_ = usbSinkRoutedPids;
@@ -880,9 +887,6 @@ void AudioEngine::discoveryThreadMain() {
                         continue;
                     }
                     if (s.pid != 0 && usbSinkRoutedPids.count(s.pid) > 0) {
-                        continue;
-                    }
-                    if (!s.processName.empty() && usbSinkRoutedProcs.count(s.processName) > 0) {
                         continue;
                     }
                     if (ch->sourceType == BSS_SRC_APPS && chUsbSinkLive) {
@@ -1163,6 +1167,7 @@ void AudioEngine::processAudioBlock(size_t frames) {
         else std::memset(ch->audioBuf.data(), 0, totalFloats * sizeof(float));
 
         bool hasPcmSource = false;
+        bool hasUsbSink = false;
 
         if (ch->sourceType == BSS_SRC_SOUNDBOARD) {
             if (soundboard_.activeVoiceCount() > 0) {
@@ -1172,6 +1177,7 @@ void AudioEngine::processAudioBlock(size_t frames) {
             if (ch->usbSinkEnabled && usbMicServer_.pullChannelSinkAudio(chId, tmpCapBuf_.data(), frames, sampleRate_)) {
                 avxAddInPlace(ch->audioBuf.data(), tmpCapBuf_.data(), totalFloats);
                 hasPcmSource = true;
+                hasUsbSink = true;
             }
         } else if (ch->sourceType == BSS_SRC_CAPTURE_DEVICE || ch->sourceType == BSS_SRC_RENDER_LOOPBACK) {
             if (ch->deviceCapture && ch->deviceCapture->isRunning()) {
@@ -1186,6 +1192,7 @@ void AudioEngine::processAudioBlock(size_t frames) {
             if (ch->usbSinkEnabled && usbMicServer_.pullChannelSinkAudio(chId, tmpCapBuf_.data(), frames, sampleRate_)) {
                 avxAddInPlace(ch->audioBuf.data(), tmpCapBuf_.data(), totalFloats);
                 hasPcmSource = true;
+                hasUsbSink = true;
             }
             for (auto& [pid, pc] : ch->procCaptures) {
                 if (pc && pc->isRunning()) {
@@ -1204,6 +1211,7 @@ void AudioEngine::processAudioBlock(size_t frames) {
                 }
             }
         }
+        ch->hasUsbSinkSignal = hasUsbSink;
 
         // Pre-fader metering
         float preL = 0.0f, preR = 0.0f, preRms = 0.0f;
@@ -1324,7 +1332,9 @@ void AudioEngine::processAudioBlock(size_t frames) {
                 continue;
             }
 
-            if (cell.skipEcho || !ch->hasSignal) {
+            // Direct-mode skipEcho ONLY prevents physical-speaker double-play of Process Loopback audio —
+            // NEVER block audio arriving via a BSS Virtual Playback Sink (e.g. "Discord (BSS Virtual Audio)")!
+            if ((cell.skipEcho && !ch->hasUsbSinkSignal) || !ch->hasSignal) {
                 cell.currentGain = tgtCellGain;
                 continue;
             }

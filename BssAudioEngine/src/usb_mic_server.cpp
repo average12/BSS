@@ -1249,6 +1249,55 @@ void UsbMicServer::attachWorker(std::shared_ptr<MicSlot> slot) {
     }
 }
 
+void UsbMicServer::refreshUnresolvedEndpoints() {
+    if (!running_.load(std::memory_order_acquire) || stopRequested_.load(std::memory_order_acquire)) return;
+    std::vector<std::shared_ptr<MicSlot>> unresolved;
+    {
+        std::lock_guard<std::mutex> lk(slotsMutex_);
+        auto collect = [&](const auto& map) {
+            for (const auto& [_, slot] : map) {
+                if (!slot || !slot->active.load(std::memory_order_acquire)) continue;
+                std::lock_guard<std::mutex> mlk(slot->metaMutex);
+                if (slot->endpointId.empty()) {
+                    unresolved.push_back(slot);
+                }
+            }
+        };
+        collect(slotsByMix_);
+        collect(slotsByChannel_);
+    }
+    if (unresolved.empty()) return;
+
+    const auto devs = router_.enumerateDevices();
+    for (auto& slot : unresolved) {
+        wchar_t pidNeedle[32]{};
+        std::swprintf(pidNeedle, 32, L"VID_%04X&PID_%04X", slot->vid, slot->pid);
+        const std::wstring needleUp = toUpperW(pidNeedle);
+        const int32_t wantCapture = slot->isPlaybackSink ? 0 : 1;
+        for (const auto& d : devs) {
+            if (d.isCapture != wantCapture) continue;
+            if (toUpperW(d.parentId).find(needleUp) != std::wstring::npos) {
+                std::wstring desiredName;
+                {
+                    std::lock_guard<std::mutex> mlk(slot->metaMutex);
+                    slot->endpointId = d.id;
+                    desiredName = slot->mixName;
+                }
+                if (slot->isPlaybackSink) {
+                    slot->usbMute.store(false, std::memory_order_relaxed);
+                    slot->usbVolume.store(0, std::memory_order_relaxed);
+                    router_.ensureEndpointUnmutedFullVolume(d.id);
+                    notifySinkStateChanged();
+                }
+                if (!desiredName.empty()) {
+                    router_.renameAudioEndpoint(d.id, desiredName, L"BSS Virtual Audio");
+                }
+                break;
+            }
+        }
+    }
+}
+
 void UsbMicServer::resolveAndBrandEndpoint(std::shared_ptr<MicSlot> slot) {
     if (!slot) return;
     wchar_t pidNeedle[32]{};
@@ -1256,8 +1305,9 @@ void UsbMicServer::resolveAndBrandEndpoint(std::shared_ptr<MicSlot> slot) {
     const std::wstring needleUp = toUpperW(pidNeedle);
     const int32_t wantCapture = slot->isPlaybackSink ? 0 : 1;
 
-    // First-ever Windows PnP enumeration of usbaudio.sys can take 4-7 seconds; exits immediately once found!
-    for (int attempt = 0; attempt < 60 && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire); ++attempt) {
+    // First-ever Windows PnP enumeration of 9 simultaneous usbaudio.sys devices can take up to 15-20s;
+    // exits immediately once found!
+    for (int attempt = 0; attempt < 140 && slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire); ++attempt) {
         auto devs = router_.enumerateDevices();
         for (const auto& d : devs) {
             if (d.isCapture != wantCapture) continue;
@@ -1271,6 +1321,9 @@ void UsbMicServer::resolveAndBrandEndpoint(std::shared_ptr<MicSlot> slot) {
                 // Wake AudioEngine discovery immediately so running apps (Edge, Discord, games)
                 // auto-route to this channel sink in <10ms instead of waiting for fallback poll!
                 if (slot->isPlaybackSink) {
+                    slot->usbMute.store(false, std::memory_order_relaxed);
+                    slot->usbVolume.store(0, std::memory_order_relaxed);
+                    router_.ensureEndpointUnmutedFullVolume(d.id);
                     notifySinkStateChanged();
                 }
                 if (!desiredName.empty()) {
@@ -1281,6 +1334,9 @@ void UsbMicServer::resolveAndBrandEndpoint(std::shared_ptr<MicSlot> slot) {
                     Sleep(450);
                     if (slot->active.load(std::memory_order_acquire) && !stopRequested_.load(std::memory_order_acquire)) {
                         router_.renameAudioEndpoint(d.id, desiredName, L"BSS Virtual Audio");
+                        if (slot->isPlaybackSink) {
+                            router_.ensureEndpointUnmutedFullVolume(d.id);
+                        }
                     }
                 }
                 return;

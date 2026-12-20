@@ -325,16 +325,25 @@ pub fn draw_clip_led(ui: &mut Ui, clipping: bool) {
     resp.on_hover_text("Clipping detected! Lower input trim or enable Clipguard in FX Studio.");
 }
 
-/// Dimmed backdrop scrim drawn behind open modals (blocks stray clicks on mixer faders behind modal)
-pub fn draw_modal_backdrop(ctx: &egui::Context) {
+/// Dimmed backdrop scrim drawn behind open modals.
+/// Placed at the top of `Order::Background` (above SidePanel/CentralPanel, strictly BELOW all `Order::Middle`
+/// modal windows and `Order::Foreground` ComboBoxes/popups!) so clicking outside can NEVER raise the scrim
+/// over the modal or gray out/freeze selectors. Returns `true` if the user clicked the backdrop to dismiss.
+pub fn draw_modal_backdrop(ctx: &egui::Context) -> bool {
     let screen = ctx.screen_rect();
-    egui::Area::new(egui::Id::new("bss_modal_backdrop"))
-        .order(egui::Order::Middle)
+    let mut clicked = false;
+    let area = egui::Area::new(egui::Id::new("bss_modal_backdrop"))
+        .order(egui::Order::Background)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 130));
+            if resp.clicked() {
+                clicked = true;
+            }
         });
+    ctx.move_to_top(area.response.layer_id);
+    clicked
 }
 
 /// Computes an adaptive modal size clamped to the viewport so footers never clip off-screen at 960x580 or 150% DPI.

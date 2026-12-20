@@ -807,6 +807,38 @@ bool SessionRouter::renameAudioEndpoint(const std::wstring& deviceId, const std:
     return ok;
 }
 
+bool SessionRouter::ensureEndpointUnmutedFullVolume(const std::wstring& deviceId) {
+    if (deviceId.empty()) return false;
+    struct ComScope {
+        bool ok = false;
+        ComScope() { ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+        ~ComScope() { if (ok) CoUninitialize(); }
+    } comScope;
+
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) {
+        return false;
+    }
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDevice(deviceId.c_str(), &dev)) || !dev) {
+        return false;
+    }
+    ComPtr<IAudioEndpointVolume> epVol;
+    if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&epVol)) || !epVol) {
+        return false;
+    }
+
+    BOOL muted = FALSE;
+    if (FAILED(epVol->GetMute(&muted)) || muted) {
+        epVol->SetMute(FALSE, nullptr);
+    }
+    float vol = 0.0f;
+    if (FAILED(epVol->GetMasterVolumeLevelScalar(&vol)) || vol < 0.99f) {
+        epVol->SetMasterVolumeLevelScalar(1.0f, nullptr);
+    }
+    return true;
+}
+
 std::wstring SessionRouter::getDefaultCaptureEndpointId() {
     struct ComScope {
         bool ok = false;

@@ -144,8 +144,21 @@ pub fn render_channel_inspector_modal(
                                     for (t, lbl) in types {
                                         let sel = ctrl.config.channels[ch_idx].source_type == t;
                                         if ui.selectable_label(sel, lbl).clicked() {
-                                            ctrl.config.channels[ch_idx].source_type = t;
-                                            sync_ch = true;
+                                            if ctrl.config.channels[ch_idx].source_type != t {
+                                                ctrl.config.channels[ch_idx].source_type = t;
+                                                if t == 1 || t == 2 {
+                                                    let want_cap = t == 1;
+                                                    let cur_ok = ctrl.devices.iter().any(|d| {
+                                                        d.is_capture == want_cap
+                                                            && !crate::controller::is_bss_virtual_device(d)
+                                                            && d.id.eq_ignore_ascii_case(&ctrl.config.channels[ch_idx].device_id)
+                                                    });
+                                                    if !cur_ok {
+                                                        ctrl.config.channels[ch_idx].device_id.clear();
+                                                    }
+                                                }
+                                                sync_ch = true;
+                                            }
                                             ui.close_menu();
                                         }
                                     }
@@ -489,13 +502,17 @@ pub fn render_channel_inspector_modal(
                                     let want_cap = src_type == 1;
                                     ui.label(RichText::new(if want_cap { "Hardware Microphone / Capture Device" } else { "Virtual / Playback Endpoint to Loopback" }).size(13.0).strong());
                                     ui.add_space(8.0);
-                                    let cur_name = ctrl.get_device_name(&ctrl.config.channels[ch_idx].device_id);
                                     let list: Vec<_> = ctrl
                                         .devices
                                         .iter()
                                         .filter(|d| d.is_capture == want_cap && !crate::controller::is_bss_virtual_device(d))
                                         .cloned()
                                         .collect();
+                                    let cur_name = if ctrl.config.channels[ch_idx].device_id.is_empty() {
+                                        "Select a device...".to_string()
+                                    } else {
+                                        ctrl.get_device_name(&ctrl.config.channels[ch_idx].device_id)
+                                    };
                                     egui::ComboBox::from_id_salt("ch_dev_source_combo")
                                         .selected_text(cur_name)
                                         .width(340.0)
