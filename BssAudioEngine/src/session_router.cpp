@@ -911,7 +911,14 @@ TopoFlags analyzeTopologyNode(
     }
 
     if (ptype == Connector) {
-        if (isPcAudioStreamSubtype(subtype)) {
+        // Software_IO connectors are ALWAYS the PC WASAPI playback stream pin — NEVER a physical mic capsule,
+        // even if the device's friendly name contains "Mic" or "Microphone"!
+        ComPtr<IConnector> conn;
+        ConnectorType ctype = Unknown_Connector;
+        if (SUCCEEDED(part->QueryInterface(IID_PPV_ARGS(&conn))) && conn) {
+            conn->GetType(&ctype);
+        }
+        if (ctype == Software_IO || isPcAudioStreamSubtype(subtype)) {
             flags.reachesPc = true;
         } else if (isMicSidetoneSubtype(subtype) || isMicSidetoneName(lowerName)) {
             flags.reachesMic = true;
@@ -977,7 +984,13 @@ bool collectHardwareSidetoneControls(const std::wstring& deviceId, SidetoneContr
     std::unordered_map<UINT, TopoFlags> memo;
     std::unordered_set<UINT> activeStack;
     std::vector<std::pair<UINT, ComPtr<IPart>>> allParts;
-    analyzeTopologyNode(rootPart.Get(), memo, activeStack, allParts);
+    const TopoFlags rootFlags = analyzeTopologyNode(rootPart.Get(), memo, activeStack, allParts);
+
+    // Require BOTH a PC playback stream branch AND a separate physical mic branch on this endpoint
+    // before touching any control — guarantees master headphone playback can NEVER be muted!
+    if (!rootFlags.reachesPc || !rootFlags.reachesMic) {
+        return false;
+    }
 
     // Strictly collect ONLY controls on pure hardware microphone sidetone branches
     // (reachesMic == true AND reachesPc == false) — NEVER touches master playback volume/mute!

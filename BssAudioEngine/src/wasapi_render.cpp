@@ -154,6 +154,8 @@ void WasapiRenderStream::threadMain() {
 
     UINT32 bufferFrameCount = 0;
     bool useEvent = true;
+    WAVEFORMATEX fallbackFmt{};
+    bool freeMixFmt = (mixFmt != nullptr);
     if (SUCCEEDED(hr) && audioClient && mixFmt && readyEvent) {
         // Resilient 30ms shared render buffer (or 3x native device period) so heavy 100% GPU games
         // and Bluetooth/USB headsets never starve WASAPI!
@@ -164,11 +166,32 @@ void WasapiRenderStream::threadMain() {
         }
         hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, bufDur, 0, mixFmt, nullptr);
         if (FAILED(hr) && device) {
-            // Must re-activate a fresh IAudioClient before retrying Initialize (reusing returns AUDCLNT_E_ALREADY_INITIALIZED!)
+            // Fallback 1: Re-activate a fresh IAudioClient without EVENTCALLBACK (polling mode)
             audioClient.Reset();
             useEvent = false;
             if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audioClient.GetAddressOf()))) && audioClient) {
                 hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mixFmt, nullptr);
+            }
+        }
+        if (FAILED(hr) && device) {
+            // Fallback 2: Let Windows WASAPI auto-convert standard 32-bit float stereo (fixes exotic
+            // surround / Spatial Sound / 24-bit packed / USB mic DAC endpoints that reject raw mixFmt!)
+            audioClient.Reset();
+            useEvent = false;
+            if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audioClient.GetAddressOf()))) && audioClient) {
+                if (freeMixFmt && mixFmt) { CoTaskMemFree(mixFmt); mixFmt = nullptr; freeMixFmt = false; }
+                fallbackFmt.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+                fallbackFmt.nChannels = 2;
+                fallbackFmt.nSamplesPerSec = static_cast<DWORD>(engineSampleRate_);
+                fallbackFmt.wBitsPerSample = 32;
+                fallbackFmt.nBlockAlign = 8;
+                fallbackFmt.nAvgBytesPerSec = fallbackFmt.nSamplesPerSec * 8;
+                fallbackFmt.cbSize = 0;
+                mixFmt = &fallbackFmt;
+                hr = audioClient->Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    0, 0, mixFmt, nullptr);
             }
         }
         if (SUCCEEDED(hr) && useEvent) {
@@ -193,7 +216,7 @@ void WasapiRenderStream::threadMain() {
 
     if (FAILED(hr) || !renderClient || bufferFrameCount == 0) {
         failed_.store(true, std::memory_order_release);
-        if (mixFmt) CoTaskMemFree(mixFmt);
+        if (freeMixFmt && mixFmt) CoTaskMemFree(mixFmt);
         if (readyEvent) CloseHandle(readyEvent);
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
         return;
@@ -216,7 +239,7 @@ void WasapiRenderStream::threadMain() {
     hr = audioClient->Start();
     if (FAILED(hr)) {
         failed_.store(true, std::memory_order_release);
-        if (mixFmt) CoTaskMemFree(mixFmt);
+        if (freeMixFmt && mixFmt) CoTaskMemFree(mixFmt);
         if (readyEvent) CloseHandle(readyEvent);
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
         return;
@@ -446,7 +469,7 @@ void WasapiRenderStream::threadMain() {
     audioClient->Stop();
     running_.store(false, std::memory_order_release);
 
-    if (mixFmt) CoTaskMemFree(mixFmt);
+    if (freeMixFmt && mixFmt) CoTaskMemFree(mixFmt);
     if (readyEvent) CloseHandle(readyEvent);
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
 }

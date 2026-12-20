@@ -371,13 +371,36 @@ void WasapiCaptureStream::threadMain() {
 
     if (SUCCEEDED(hr) && audioClient && mixFmt && sampleEvent) {
         // Respect device's native default period with resilient 40ms capture cushion (absorbs heavy GPU/CPU game spikes!)
+        // For VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, Windows requires hnsBufferDuration = 0.
         REFERENCE_TIME defPeriod = 0, minPeriod = 0;
-        REFERENCE_TIME bufDur = 400000; // 40ms resilient shared capture buffer
+        REFERENCE_TIME bufDur = (kind_ == CaptureKind::ProcessLoopback) ? 0 : 400000;
         if (kind_ != CaptureKind::ProcessLoopback && SUCCEEDED(audioClient->GetDevicePeriod(&defPeriod, &minPeriod)) && defPeriod > 0) {
             bufDur = std::max<REFERENCE_TIME>(400000, defPeriod * 3);
         }
 
         hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags, bufDur, 0, mixFmt, nullptr);
+
+        // Fallback 0: Retry ProcessLoopback without EVENTCALLBACK if event-driven init fails on this OS build
+        if (FAILED(hr) && kind_ == CaptureKind::ProcessLoopback) {
+            AUDIOCLIENT_ACTIVATION_PARAMS actParams{};
+            actParams.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+            actParams.ProcessLoopbackParams.TargetProcessId = targetPid_;
+            actParams.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+            PROPVARIANT pv{};
+            pv.vt = VT_BLOB;
+            pv.blob.cbSize = sizeof(actParams);
+            pv.blob.pBlobData = reinterpret_cast<BYTE*>(&actParams);
+            ComPtr<ProcessLoopbackActivationHandler> handler;
+            handler.Attach(new ProcessLoopbackActivationHandler());
+            ComPtr<IActivateAudioInterfaceAsyncOperation> asyncOp;
+            HRESULT hrRe = ActivateAudioInterfaceAsync(
+                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &pv, handler.Get(), &asyncOp);
+            if (SUCCEEDED(hrRe) && handler->wait(3000, stopRequested_) && SUCCEEDED(handler->resultHr())) {
+                audioClient = handler->client();
+                streamFlags &= ~AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+                hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags, 0, 0, mixFmt, nullptr);
+            }
+        }
 
         // Fallback 1: Re-activate a clean IAudioClient without EVENTCALLBACK (some USB/Realtek mic drivers reject shared event capture!)
         if (FAILED(hr) && kind_ != CaptureKind::ProcessLoopback && device) {

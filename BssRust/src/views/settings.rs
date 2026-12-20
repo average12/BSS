@@ -951,7 +951,7 @@ fn render_backup_info_tab(ui: &mut Ui, ctrl: &mut AudioController, state: &mut S
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Bettter Sound System").size(15.0).strong().color(TEXT_PRIMARY));
-                        badge_pill(ui, "v2.0.22", ACCENT_TEAL_DIM, ACCENT_TEAL);
+                        badge_pill(ui, "v2.0.23", ACCENT_TEAL_DIM, ACCENT_TEAL);
                     });
                     ui.label(
                         RichText::new("Native Rust + C++20 AVX2 Audio Mixer  •  DeepFilterNet 3 AI  •  WHQL Virtual USB Audio")

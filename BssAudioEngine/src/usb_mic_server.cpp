@@ -193,11 +193,10 @@ struct UsbMicServer::MicSlot {
     }
 
     void writePcm16(const std::vector<uint8_t>& payload, const std::vector<IsoPkt>& pkts, std::vector<float>& scratch) {
-        const bool muted = usbMute.load(std::memory_order_relaxed);
+        // Always ingest BSS Virtual Playback Sink PCM at full unity (0 dB) gain!
+        // Windows usbaudio.sys can send stale/low Feature Unit 2 volume or mute on fresh installs;
+        // BSS's own mixer faders & mute buttons are the sole volume authority for virtual channel buses.
         constexpr float kInv32768 = 1.0f / 32768.0f;
-        // Apply Windows USB Feature Unit volume attenuation (Q8.8 dB, 0 = 0 dB, -12288 = -48 dB)
-        const int16_t volQ = usbVolume.load(std::memory_order_relaxed);
-        const float gain = muted ? 0.0f : ((volQ >= 0) ? 1.0f : std::pow(10.0f, (static_cast<float>(volQ) / 256.0f) / 20.0f));
 
         auto pushBytes = [&](const uint8_t* ptr, size_t len) {
             const size_t frames = len / 4;
@@ -205,13 +204,8 @@ struct UsbMicServer::MicSlot {
             lastIsoOutTickMs.store(GetTickCount64(), std::memory_order_relaxed);
             if (scratch.size() < frames * 2) scratch.resize(frames * 2);
             const int16_t* in = reinterpret_cast<const int16_t*>(ptr);
-            if (muted) {
-                std::memset(scratch.data(), 0, frames * 2 * sizeof(float));
-            } else {
-                const float scale = kInv32768 * gain;
-                for (size_t i = 0; i < frames * 2; ++i) {
-                    scratch[i] = static_cast<float>(in[i]) * scale;
-                }
+            for (size_t i = 0; i < frames * 2; ++i) {
+                scratch[i] = static_cast<float>(in[i]) * kInv32768;
             }
             // Producer thread NEVER calls ring.discard() (which mutates consumer readPos_!).
             // Consumer (pullChannelSinkAudio) tracks drift smoothly via +-0.25% ASRC.

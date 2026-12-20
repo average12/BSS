@@ -117,27 +117,30 @@ pub fn spawn_audio_bootstrap(initial_cfg: Option<MixerConfig>) -> (MixerConfig, 
             // PHASE 1: LIVE AUDIO FIRST (~5ms FFI calls -> sound starts pumping BEFORE UI appears!)
             unsafe { bss_engine_init(sample_rate, buffer_frames) };
 
-            // On fresh installs (empty monitor or mic device_id), snapshot real physical devices BEFORE
-            // attaching USB virtual mics so Windows PnP can never trick auto-binding into picking a virtual mic!
-            let needs_fresh_devs = cfg_clone.monitor_device_id.is_empty()
-                || cfg_clone.channels.iter().any(|c| c.source_type == 1 && c.device_id.is_empty());
+            // Snapshot real physical devices BEFORE attaching USB virtual mics so fresh installs OR
+            // stale/replugged monitor/mic endpoint GUIDs auto-heal to active physical devices immediately!
             let mut boot_cfg = cfg_clone;
-            if needs_fresh_devs {
-                let pre_devs = ffi::enum_devices();
-                if boot_cfg.monitor_device_id.is_empty() {
-                    if let Some(d) = pre_devs
-                        .iter()
-                        .find(|d| !d.is_capture && d.is_default && !d.is_virtual && !is_bss_virtual_device(d))
-                        .or_else(|| pre_devs.iter().find(|d| !d.is_capture && !d.is_virtual && !is_bss_virtual_device(d)))
-                    {
-                        boot_cfg.monitor_device_id = d.id.clone();
-                        if let Some(pm) = boot_cfg.mixes.iter_mut().find(|m| m.id == boot_cfg.monitor_mix_id) {
-                            if pm.output_device_ids.is_empty() {
-                                pm.output_device_ids.push(d.id.clone());
-                            }
+            let pre_devs = ffi::enum_devices();
+            let monitor_alive = !boot_cfg.monitor_device_id.is_empty()
+                && pre_devs.iter().any(|d| !d.is_capture && d.id.eq_ignore_ascii_case(&boot_cfg.monitor_device_id));
+            if !monitor_alive {
+                if let Some(d) = pre_devs
+                    .iter()
+                    .find(|d| !d.is_capture && d.is_default && !d.is_virtual && !is_bss_virtual_device(d))
+                    .or_else(|| pre_devs.iter().find(|d| !d.is_capture && !d.is_virtual && !is_bss_virtual_device(d)))
+                {
+                    let prev_mon = boot_cfg.monitor_device_id.clone();
+                    boot_cfg.monitor_device_id = d.id.clone();
+                    if let Some(pm) = boot_cfg.mixes.iter_mut().find(|m| m.id == boot_cfg.monitor_mix_id || m.id == 1) {
+                        if pm.output_device_ids.is_empty()
+                            || (pm.output_device_ids.len() == 1 && pm.output_device_ids[0].eq_ignore_ascii_case(&prev_mon))
+                        {
+                            pm.output_device_ids = vec![d.id.clone()];
                         }
                     }
                 }
+            }
+            if boot_cfg.channels.iter().any(|c| c.source_type == 1 && c.device_id.is_empty()) {
                 if let Some(mic) = pre_devs
                     .iter()
                     .find(|d| d.is_capture && d.is_default && !d.is_virtual && !is_bss_virtual_device(d))
@@ -289,9 +292,15 @@ impl AudioController {
                 self.engine_ready = true;
                 self.init_rx = None;
 
-                // Ensure monitor device, Personal Mix output, & default mic are valid on fresh PCs!
+                // Ensure monitor device, Personal Mix output, & default mic are valid on fresh PCs
+                // AND auto-heal if a saved monitor device was unplugged or changed USB ports!
                 let mut populated_fresh = false;
-                if self.config.monitor_device_id.is_empty() {
+                let mon_is_live = !self.config.monitor_device_id.is_empty()
+                    && self
+                        .devices
+                        .iter()
+                        .any(|d| !d.is_capture && d.id.eq_ignore_ascii_case(&self.config.monitor_device_id));
+                if !mon_is_live {
                     if let Some(def_out_id) = self
                         .devices
                         .iter()
@@ -299,14 +308,7 @@ impl AudioController {
                         .or_else(|| self.devices.iter().find(|d| !d.is_capture && !d.is_virtual && !is_bss_virtual_device(d)))
                         .map(|d| d.id.clone())
                     {
-                        self.config.monitor_device_id = def_out_id.clone();
-                        self.sync_monitor_to_engine();
-                        if let Some(pm) = self.config.mixes.iter_mut().find(|m| m.id == self.config.monitor_mix_id) {
-                            if pm.output_device_ids.is_empty() {
-                                pm.output_device_ids.push(def_out_id);
-                            }
-                        }
-                        self.sync_mix_to_engine(self.config.monitor_mix_id);
+                        self.select_monitor_device(def_out_id);
                         populated_fresh = true;
                     }
                 }
@@ -863,16 +865,23 @@ impl AudioController {
         let is_capture_mic = ch.source_type == 1;
         self.config.channels.push(ch);
 
-        // Route into active monitor mix (or first mix) by default instead of hardcoded mix ID 1.
-        // Capture devices (microphones) start muted in the monitor/personal mix to prevent mic feedback!
+        // Route into BOTH Personal Mix and active monitor mix so newly created channels (e.g. "Discord Call")
+        // are immediately audible in Personal Mix even if another mix was temporarily monitored.
+        // Capture devices (microphones) start muted in Personal/Monitor mix to prevent mic feedback!
         let default_mid = if self.config.mixes.iter().any(|m| m.id == self.config.monitor_mix_id) {
             self.config.monitor_mix_id
         } else {
             self.config.mixes.first().map(|m| m.id).unwrap_or(1)
         };
+        let personal_mid = self
+            .config
+            .mixes
+            .iter()
+            .find(|m| m.id == 1 || m.name.to_ascii_lowercase().contains("personal"))
+            .map(|m| m.id);
         let mix_ids: Vec<i32> = self.config.mixes.iter().map(|m| m.id).collect();
         for mid in mix_ids {
-            let routed = mid == default_mid;
+            let routed = mid == default_mid || personal_mid == Some(mid);
             let cell_muted = is_capture_mic && routed;
             self.config.cells.push(MatrixCellModel {
                 channel_id: id,

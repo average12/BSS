@@ -839,6 +839,11 @@ void AudioEngine::discoveryThreadMain() {
                     // can cleanly separate Call Audio (Voice PID -> "Discord (BSS Virtual Audio)")
                     // from Application Audio (Renderer PID -> another channel) without suppressing either!
                     if (s.pid != 0) usbSinkRoutedPids.insert(s.pid);
+                    // Ensure Windows Volume Mixer never leaves an app muted/attenuated on a BSS Virtual Sink
+                    // (BSS's own channel fader & mute button control the level!).
+                    if (s.active) {
+                        volCmds.push_back({s.pid, s.endpointId, 1.0f, false});
+                    }
                 }
             }
             usbSinkExcludedPids_ = usbSinkRoutedPids;
@@ -1426,8 +1431,9 @@ void AudioEngine::processAudioBlock(size_t frames) {
 
         // Accumulate into every physical/cable output endpoint bound to this mix
         if (mixHasAudio) {
+            const std::wstring monLow = toLowerW(monitorDeviceId_);
             for (const auto& devId : mix->outputDeviceIds) {
-                if (mixId == monitorMixId_ && !monitorDeviceId_.empty() && devId == monitorDeviceId_) {
+                if (mixId == monitorMixId_ && !monLow.empty() && toLowerW(devId) == monLow) {
                     continue;
                 }
                 auto it = deviceAccumBuffers_.find(devId);

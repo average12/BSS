@@ -304,6 +304,46 @@ pub fn render_mixer_view(
                 }
             }
 
+            // Output Device Offline / Disconnected Guard: 1-click switch to active Windows Default speakers/headphones
+            let mon_dev_alive = !ctrl.config.monitor_device_id.is_empty()
+                && ctrl
+                    .devices
+                    .iter()
+                    .any(|d| !d.is_capture && d.id.eq_ignore_ascii_case(&ctrl.config.monitor_device_id));
+            if ctrl.engine_ready && (!mon_dev_alive || (ctrl.telemetry.is_running != 0 && ctrl.telemetry.active_render_streams == 0)) {
+                let warn_lbl = if !mon_dev_alive { "Output Disconnected" } else { "Output Stream Offline" };
+                let font = egui::FontId::proportional((ctrl_font - 1.0).max(11.5));
+                let gal = ui.painter().layout_no_wrap(warn_lbl.to_string(), font, ACCENT_RED);
+                let pw = 10.0 + 14.0 + 6.0 + gal.size().x + 12.0;
+                let (wrect, wresp) = ui.allocate_exact_size(vec2(pw, ctrl_h), Sense::click());
+                if ui.is_rect_visible(wrect) {
+                    let p = ui.painter();
+                    let bg = if wresp.hovered() {
+                        Color32::from_rgb(0x4A, 0x1E, 0x22)
+                    } else {
+                        Color32::from_rgb(0x36, 0x17, 0x1A)
+                    };
+                    p.rect_filled(wrect, CornerRadius::same(8), bg);
+                    p.rect_stroke(wrect, CornerRadius::same(8), Stroke::new(1.0_f32, ACCENT_RED.linear_multiply(0.75)), StrokeKind::Inside);
+                    draw_icon(p, Icon::Alert, pos2(wrect.left() + 17.0, wrect.center().y), 13.5, ACCENT_RED);
+                    p.galley(pos2(wrect.left() + 30.0, wrect.center().y - gal.size().y * 0.5), gal, ACCENT_RED);
+                }
+                if wresp
+                    .on_hover_text("Selected monitor output is offline — click to auto-switch to your active Windows Default playback device")
+                    .clicked()
+                {
+                    if let Some(def_id) = ctrl
+                        .devices
+                        .iter()
+                        .find(|d| !d.is_capture && d.is_default && !d.is_virtual && !crate::controller::is_bss_virtual_device(d))
+                        .or_else(|| ctrl.devices.iter().find(|d| !d.is_capture && !d.is_virtual && !crate::controller::is_bss_virtual_device(d)))
+                        .map(|d| d.id.clone())
+                    {
+                        ctrl.select_monitor_device(def_id);
+                    }
+                }
+            }
+
             // Live Mic Monitoring Guard: alert with 1-click mute if an active mic is routed unmuted into the monitored mix
             let mon_mid = ctrl.config.monitor_mix_id;
             let live_mon_mics: Vec<(i32, f32)> = ctrl
