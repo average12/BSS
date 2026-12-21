@@ -252,6 +252,7 @@ void AudioEngine::shutdown() {
         channels_.clear();
         mixes_.clear();
         matrix_.clear();
+        rebuildCompiledPlanLocked();
     }
 
     running_.store(false, std::memory_order_release);
@@ -481,6 +482,9 @@ bool AudioEngine::upsertChannel(int32_t id, BssChannelSourceType srcType, const 
                 chPtr->deviceCapture->start();
             }
         }
+        if (isNew) {
+            rebuildCompiledPlanLocked();
+        }
     }
     for (auto& c : staleCaps) {
         if (c) c->stop();
@@ -504,6 +508,7 @@ bool AudioEngine::removeChannel(int32_t id) {
             if (chId == id) mit = matrix_.erase(mit);
             else ++mit;
         }
+        rebuildCompiledPlanLocked();
     }
     if (removed) {
         if (removed->deviceCapture) removed->deviceCapture->stop();
@@ -611,7 +616,9 @@ bool AudioEngine::setMonitorRouting(int32_t monitorMixId, const std::wstring& mo
 bool AudioEngine::setMatrixCell(int32_t channelId, int32_t mixId, bool routed, float volume, bool muted) {
     {
         std::lock_guard<std::mutex> lk(stateMutex_);
-        auto& cell = matrix_[cellKey(channelId, mixId)];
+        const uint64_t key = cellKey(channelId, mixId);
+        const bool isNewCell = (matrix_.find(key) == matrix_.end());
+        auto& cell = matrix_[key];
         const bool wasRouted = cell.routed;
         cell.routed = routed;
         cell.targetVolume = std::clamp(volume, 0.0f, 2.0f);
@@ -620,6 +627,9 @@ bool AudioEngine::setMatrixCell(int32_t channelId, int32_t mixId, bool routed, f
         if (!wasRouted && routed) {
             // Start newly routed cell at 0.0 so processAudioBlock smoothly ramps up (~2.5ms, zero click!)
             cell.currentGain = 0.0f;
+        }
+        if (isNewCell) {
+            rebuildCompiledPlanLocked();
         }
     }
     wakeDiscovery();
@@ -659,6 +669,66 @@ void AudioEngine::syncRenderStreamsLocked(std::vector<std::unique_ptr<WasapiRend
             deviceAccumBuffers_[devId].assign(static_cast<size_t>(bufferFrames_) * 2, 0.0f);
         }
     }
+    rebuildCompiledPlanLocked();
+}
+
+void AudioEngine::rebuildCompiledPlanLocked() {
+    CompiledPlan plan;
+    plan.channels.reserve(channels_.size());
+    for (auto& [_, ch] : channels_) {
+        if (ch) plan.channels.push_back(ch.get());
+    }
+
+    plan.allAccumBufs.reserve(deviceAccumBuffers_.size());
+    for (auto& [_, vec] : deviceAccumBuffers_) {
+        plan.allAccumBufs.push_back(&vec);
+    }
+
+    const std::wstring monLow = toLowerW(monitorDeviceId_);
+    plan.mixes.reserve(mixes_.size());
+    for (auto& [mixId, mix] : mixes_) {
+        if (!mix) continue;
+        CompiledMixPlan mp;
+        mp.mix = mix.get();
+        mp.cells.reserve(channels_.size());
+        for (auto& [chId, ch] : channels_) {
+            if (!ch) continue;
+            auto cit = matrix_.find(cellKey(chId, mixId));
+            if (cit != matrix_.end()) {
+                mp.cells.push_back({ch.get(), &cit->second});
+            }
+        }
+        for (const auto& devId : mix->outputDeviceIds) {
+            if (mixId == monitorMixId_ && !monLow.empty() && toLowerW(devId) == monLow) {
+                continue;
+            }
+            auto it = deviceAccumBuffers_.find(devId);
+            if (it != deviceAccumBuffers_.end()) {
+                mp.outputAccumBufs.push_back(&it->second);
+            }
+        }
+        plan.mixes.push_back(std::move(mp));
+    }
+
+    if (monitorMixId_ >= 0 && !monitorDeviceId_.empty()) {
+        auto mit = mixes_.find(monitorMixId_);
+        auto ait = deviceAccumBuffers_.find(monitorDeviceId_);
+        if (mit != mixes_.end() && mit->second && ait != deviceAccumBuffers_.end()) {
+            plan.monitorMix = mit->second.get();
+            plan.monitorAccumBuf = &ait->second;
+        }
+    }
+
+    plan.renders.reserve(renderStreams_.size());
+    for (auto& [devId, rs] : renderStreams_) {
+        if (!rs) continue;
+        auto ait = deviceAccumBuffers_.find(devId);
+        if (ait != deviceAccumBuffers_.end()) {
+            plan.renders.push_back({rs.get(), &ait->second});
+        }
+    }
+
+    compiledPlan_ = std::move(plan);
 }
 
 void AudioEngine::discoveryThreadMain() {
@@ -1173,9 +1243,9 @@ void AudioEngine::processAudioBlock(size_t frames) {
     const size_t totalFloats = frames * 2;
     if (tmpCapBuf_.size() < totalFloats) tmpCapBuf_.assign(totalFloats, 0.0f);
 
-    // 1. Capture + Process each Input Channel (Zero allocations, AVX2 SIMD!)
-    for (auto& [chId, ch] : channels_) {
-        if (!ch) continue;
+    // 1. Capture + Process each Input Channel (Compiled flat pointer plan — ZERO tree/hash walks, ZERO allocs!)
+    for (ChannelNode* ch : compiledPlan_.channels) {
+        const int32_t chId = ch->id;
         if (ch->audioBuf.size() != totalFloats) ch->audioBuf.assign(totalFloats, 0.0f);
         else std::memset(ch->audioBuf.data(), 0, totalFloats * sizeof(float));
 
@@ -1316,28 +1386,26 @@ void AudioEngine::processAudioBlock(size_t frames) {
         decayMeter(ch->rms, postRms);
     }
 
-    // 2. Zero Mix & Device accumulation buffers
-    for (auto& [_, mix] : mixes_) {
-        if (!mix) continue;
+    // 2. Zero Mix & Device accumulation buffers (flat pointer sweep — zero map traversal!)
+    for (auto& mp : compiledPlan_.mixes) {
+        MixNode* mix = mp.mix;
         if (mix->mixBuf.size() != totalFloats) mix->mixBuf.assign(totalFloats, 0.0f);
         else std::memset(mix->mixBuf.data(), 0, totalFloats * sizeof(float));
     }
-    for (auto& [_, acc] : deviceAccumBuffers_) {
-        if (acc.size() != totalFloats) acc.assign(totalFloats, 0.0f);
-        else std::memset(acc.data(), 0, totalFloats * sizeof(float));
+    for (std::vector<float>* acc : compiledPlan_.allAccumBufs) {
+        if (acc->size() != totalFloats) acc->assign(totalFloats, 0.0f);
+        else std::memset(acc->data(), 0, totalFloats * sizeof(float));
     }
 
-    // 3. Matrix Mixing (Channels -> Mixes) — ZERO heap allocations, AVX2 FMA!
-    for (auto& [mixId, mix] : mixes_) {
-        if (!mix) continue;
+    // 3. Matrix Mixing (Channels -> Mixes) — Compiled Flat Plan: ZERO map/hash lookups, ZERO wstring allocs, AVX2 FMA!
+    for (auto& mp : compiledPlan_.mixes) {
+        MixNode* mix = mp.mix;
+        const int32_t mixId = mix->id;
         bool mixHasAudio = false;
 
-        for (auto& [chId, ch] : channels_) {
-            if (!ch) continue;
-            auto cit = matrix_.find(cellKey(chId, mixId));
-            if (cit == matrix_.end()) continue;
-
-            auto& cell = cit->second;
+        for (const auto& cr : mp.cells) {
+            ChannelNode* ch = cr.ch;
+            MatrixCellState& cell = *cr.cell;
             const float tgtCellGain = cell.routed ? cell.targetGain : 0.0f;
             float cg = cell.currentGain;
             if (!cell.routed && cg < 1e-5f) {
@@ -1429,57 +1497,44 @@ void AudioEngine::processAudioBlock(size_t frames) {
         }
         mix->lastHadAudio = mixHasAudio;
 
-        // Accumulate into every physical/cable output endpoint bound to this mix
+        // Accumulate into every pre-resolved output endpoint bound to this mix (ZERO toLowerW allocs!)
         if (mixHasAudio) {
-            const std::wstring monLow = toLowerW(monitorDeviceId_);
-            for (const auto& devId : mix->outputDeviceIds) {
-                if (mixId == monitorMixId_ && !monLow.empty() && toLowerW(devId) == monLow) {
-                    continue;
-                }
-                auto it = deviceAccumBuffers_.find(devId);
-                if (it != deviceAccumBuffers_.end()) {
-                    avxAddInPlace(it->second.data(), mix->mixBuf.data(), totalFloats);
-                }
+            for (std::vector<float>* acc : mp.outputAccumBufs) {
+                avxAddInPlace(acc->data(), mix->mixBuf.data(), totalFloats);
             }
         }
     }
 
-    // 4. Route the Monitored Mix ("Listening to [Mix] on [Device]")
-    if (monitorMixId_ >= 0 && !monitorDeviceId_.empty()) {
-        auto mixIt = mixes_.find(monitorMixId_);
-        auto accIt = deviceAccumBuffers_.find(monitorDeviceId_);
-        if (mixIt != mixes_.end() && mixIt->second && accIt != deviceAccumBuffers_.end()) {
-            const float tgtMonGain = monitorTargetGain_;
-            float mg = monitorCurrentGain_;
-            if (!mixIt->second->lastHadAudio) {
-                monitorCurrentGain_ = tgtMonGain;
+    // 4. Route the Monitored Mix ("Listening to [Mix] on [Device]") — pre-resolved pointers!
+    if (compiledPlan_.monitorMix && compiledPlan_.monitorAccumBuf) {
+        const float tgtMonGain = monitorTargetGain_;
+        float mg = monitorCurrentGain_;
+        if (!compiledPlan_.monitorMix->lastHadAudio) {
+            monitorCurrentGain_ = tgtMonGain;
+        } else {
+            const float* src = compiledPlan_.monitorMix->mixBuf.data();
+            float* dst = compiledPlan_.monitorAccumBuf->data();
+            if (std::fabs(tgtMonGain - mg) < 1e-5f) {
+                mg = tgtMonGain;
+                if (mg > 1e-5f) {
+                    if (std::fabs(mg - 1.0f) < 1e-5f) avxAddInPlace(dst, src, totalFloats);
+                    else avxMixAddScaled(dst, src, totalFloats, mg);
+                }
             } else {
-                const float* src = mixIt->second->mixBuf.data();
-                float* dst = accIt->second.data();
-                if (std::fabs(tgtMonGain - mg) < 1e-5f) {
-                    mg = tgtMonGain;
-                    if (mg > 1e-5f) {
-                        if (std::fabs(mg - 1.0f) < 1e-5f) avxAddInPlace(dst, src, totalFloats);
-                        else avxMixAddScaled(dst, src, totalFloats, mg);
-                    }
-                } else {
-                    for (size_t i = 0; i < frames; ++i) {
-                        mg += (tgtMonGain - mg) * kSmoothCoeff;
-                        dst[i * 2] += src[i * 2] * mg;
-                        dst[i * 2 + 1] += src[i * 2 + 1] * mg;
-                    }
+                for (size_t i = 0; i < frames; ++i) {
+                    mg += (tgtMonGain - mg) * kSmoothCoeff;
+                    dst[i * 2] += src[i * 2] * mg;
+                    dst[i * 2 + 1] += src[i * 2 + 1] * mg;
                 }
-                monitorCurrentGain_ = mg;
             }
+            monitorCurrentGain_ = mg;
         }
     }
 
-    // 5. Push accumulated audio to each active WASAPI Render Stream
-    for (auto& [devId, rs] : renderStreams_) {
-        if (!rs || !rs->isRunning()) continue;
-        auto accIt = deviceAccumBuffers_.find(devId);
-        if (accIt != deviceAccumBuffers_.end()) {
-            rs->pushFrames(accIt->second.data(), frames);
+    // 5. Push accumulated audio to each active WASAPI Render Stream (pre-resolved pointers!)
+    for (const auto& rp : compiledPlan_.renders) {
+        if (rp.stream->isRunning()) {
+            rp.stream->pushFrames(rp.accumBuf->data(), frames);
         }
     }
 }

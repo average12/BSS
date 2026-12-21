@@ -59,6 +59,7 @@ public:
 
 private:
     struct MicSlot;
+    struct PacerState;
 
     static std::wstring findUsbipExe();
     static std::string runHiddenProcess(const std::wstring& cmdLine, uint32_t timeoutMs = 4000, uint32_t* outExitCode = nullptr);
@@ -66,6 +67,7 @@ private:
     static int findAttachedPortForBusId(const std::wstring& usbipExe, const std::string& busId);
 
     void acceptThreadMain();
+    void sharedPacerThreadMain();
     void handleClientSocket(uintptr_t sockVal);
     void attachWorker(std::shared_ptr<MicSlot> slot);
     void resolveAndBrandEndpoint(std::shared_ptr<MicSlot> slot);
@@ -84,6 +86,8 @@ private:
     std::atomic<bool> stopRequested_{false};
     std::atomic<uintptr_t> listenSock_{~uintptr_t(0)};
     std::thread acceptThread_;
+    std::unique_ptr<PacerState> pacer_;
+    std::thread sharedPacerThread_;
 
     mutable std::mutex slotsMutex_;
     std::unordered_map<int32_t, std::shared_ptr<MicSlot>> slotsByMix_;

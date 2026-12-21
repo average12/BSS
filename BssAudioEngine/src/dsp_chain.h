@@ -33,17 +33,30 @@ struct BiquadFilter {
     void setNotch(float sr, float freq, float q);
 
     inline void processMono(float& x) {
-        const double xL = std::isfinite(x) ? static_cast<double>(x) : 0.0;
-        double outL = b0 * xL + z1L;
+        const double xL = static_cast<double>(x);
+        const double outL = b0 * xL + z1L;
         z1L = b1 * xL - a1 * outL + z2L;
         z2L = b2 * xL - a2 * outL;
-        if (!std::isfinite(outL) || !std::isfinite(z1L) || !std::isfinite(z2L)) {
-            outL = z1L = z2L = 0.0;
-        } else {
+        x = static_cast<float>(outL);
+    }
+
+    static inline bool isFiniteDoubleBits(double v) {
+        uint64_t bits;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+    }
+
+    inline void sanitizeState() {
+        if (!isFiniteDoubleBits(z1L) || !isFiniteDoubleBits(z2L)) { z1L = z2L = 0.0; }
+        else {
             if (std::abs(z1L) < 1e-24) z1L = 0.0;
             if (std::abs(z2L) < 1e-24) z2L = 0.0;
         }
-        x = static_cast<float>(outL);
+        if (!isFiniteDoubleBits(z1R) || !isFiniteDoubleBits(z2R)) { z1R = z2R = 0.0; }
+        else {
+            if (std::abs(z1R) < 1e-24) z1R = 0.0;
+            if (std::abs(z2R) < 1e-24) z2R = 0.0;
+        }
     }
 
     inline void syncRightFromLeft() {
@@ -52,28 +65,16 @@ struct BiquadFilter {
     }
 
     inline void processStereo(float& l, float& r) {
-        const double xL = std::isfinite(l) ? static_cast<double>(l) : 0.0;
-        double outL = b0 * xL + z1L;
+        const double xL = static_cast<double>(l);
+        const double outL = b0 * xL + z1L;
         z1L = b1 * xL - a1 * outL + z2L;
         z2L = b2 * xL - a2 * outL;
-        if (!std::isfinite(outL) || !std::isfinite(z1L) || !std::isfinite(z2L)) {
-            outL = z1L = z2L = 0.0;
-        } else {
-            if (std::abs(z1L) < 1e-24) z1L = 0.0;
-            if (std::abs(z2L) < 1e-24) z2L = 0.0;
-        }
         l = static_cast<float>(outL);
 
-        const double xR = std::isfinite(r) ? static_cast<double>(r) : 0.0;
-        double outR = b0 * xR + z1R;
+        const double xR = static_cast<double>(r);
+        const double outR = b0 * xR + z1R;
         z1R = b1 * xR - a1 * outR + z2R;
         z2R = b2 * xR - a2 * outR;
-        if (!std::isfinite(outR) || !std::isfinite(z1R) || !std::isfinite(z2R)) {
-            outR = z1R = z2R = 0.0;
-        } else {
-            if (std::abs(z1R) < 1e-24) z1R = 0.0;
-            if (std::abs(z2R) < 1e-24) z2R = 0.0;
-        }
         r = static_cast<float>(outR);
     }
 };
@@ -170,6 +171,8 @@ private:
     float deEssMaxRangeDb_ = 12.0f;
     float deEssFreqHz_ = 6500.0f;
     float deEssBandwidthQ_ = 2.0f;
+    double deEssCosW_ = 0.66;
+    double deEssAlphaBase_ = 0.18;
     float deEssAtk_ = 0.96f;
     float deEssRel_ = 0.9992f;
     float deEssBodyCoeff_ = 0.996f;
@@ -226,9 +229,14 @@ private:
     BiquadFilter eqFilters_[BSS_MAX_EQ_BANDS];
     BiquadFilter eqFiltersStage2_[BSS_MAX_EQ_BANDS];
 
-    // Demand-driven 1024-pt Real-Time Spectrum Analyzer (RTA)
+    // Demand-driven 1024-pt Real-Time Spectrum Analyzer (RTA) with precomputed bit-rev, twiddles & log-bin LUTs
     float rtaRing_[kRtaFftSize]{};
     float rtaWindow_[kRtaFftSize]{};
+    uint16_t rtaBitRev_[kRtaFftSize]{};
+    float rtaTwiddleR_[kRtaFftSize / 2]{};
+    float rtaTwiddleI_[kRtaFftSize / 2]{};
+    uint16_t rtaBinK0_[BSS_SPECTRUM_BINS]{};
+    uint16_t rtaBinK1_[BSS_SPECTRUM_BINS]{};
     int rtaWriteIdx_ = 0;
     int rtaBlockDecim_ = 0;
     std::atomic<int> rtaActiveCountdown_{0};

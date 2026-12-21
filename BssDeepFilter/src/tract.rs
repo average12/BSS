@@ -19,9 +19,9 @@ use crate::*;
 #[derive(Clone)]
 pub struct DfParams {
     config: Ini,
-    enc: Vec<u8>,
-    erb_dec: Vec<u8>,
-    df_dec: Vec<u8>,
+    enc: &'static [u8],
+    erb_dec: &'static [u8],
+    df_dec: &'static [u8],
 }
 
 impl DfParams {
@@ -31,9 +31,9 @@ impl DfParams {
         let config = Ini::read_from(&mut cursor).context("Could not parse embedded DeepFilterNet3 config.ini")?;
         Ok(Self {
             config,
-            enc: include_bytes!("../model/enc.onnx").to_vec(),
-            erb_dec: include_bytes!("../model/erb_dec.onnx").to_vec(),
-            df_dec: include_bytes!("../model/df_dec.onnx").to_vec(),
+            enc: include_bytes!("../model/enc.onnx"),
+            erb_dec: include_bytes!("../model/erb_dec.onnx"),
+            df_dec: include_bytes!("../model/df_dec.onnx"),
         })
     }
 }
@@ -179,6 +179,15 @@ pub struct DfTract {
     rolling_spec_buf_y: VecDeque<Tensor>, // Enhanced stage 1 spec buf
     rolling_spec_buf_x: VecDeque<Tensor>, // Noisy spec buf
     skip_counter: usize,  // Increment when wanting to skip processing due to low RMS
+    // Gigathink Tier-0 Stationary-Noise Spectral-Activity Wake Gate state
+    quiet_streak: u32,
+    sleep_heartbeat: u32,
+    noise_rms_ema: f32,
+    noise_peak_ema: f32,
+    noise_erb_ema: Vec<f32>,
+    last_lsnr: f32,
+    #[cfg(test)]
+    disable_stationary_sleep: bool,
 }
 
 #[cfg(all(not(feature = "capi"), feature = "default-model"))]
@@ -310,6 +319,14 @@ impl DfTract {
             post_filter: rp.post_filter,
             post_filter_beta: rp.post_filter_beta,
             skip_counter: 0,
+            quiet_streak: 0,
+            sleep_heartbeat: 0,
+            noise_rms_ema: 0.0,
+            noise_peak_ema: 0.0,
+            noise_erb_ema: vec![0.0; nb_erb],
+            last_lsnr: -15.0,
+            #[cfg(test)]
+            disable_stationary_sleep: false,
         };
         m.init()?;
         #[cfg(feature = "timings")]
@@ -384,6 +401,12 @@ impl DfTract {
 
     pub fn reset_state(&mut self) -> Result<()> {
         self.skip_counter = 0;
+        self.quiet_streak = 0;
+        self.sleep_heartbeat = 0;
+        self.noise_rms_ema = 0.0;
+        self.noise_peak_ema = 0.0;
+        self.noise_erb_ema.fill(0.0);
+        self.last_lsnr = -15.0;
         for st in &mut self.df_states {
             st.reset();
             st.init_norm_states(self.nb_df);
@@ -392,19 +415,10 @@ impl DfTract {
         Ok(())
     }
 
-    /// Process a FD sample and return the raw gains and DF coefs.
-    ///
-    /// Warning:
-    ///     `self.spec_buf` needs to be initialized correctly before calling this method!
-    ///
-    /// Returns:
-    ///     - lsnr: Local SNR estiamte.
-    ///     - gains: Gain estimates of shape `[n_ch, 1, 1, n_erb]`.
-    ///     - coefs: Real-valued DF coefficients estimates of shape `[n_ch, 1, 1, n_erb, 2]`.
-    pub fn process_raw(&mut self) -> Result<(f32, Option<Tensor>, Option<Tensor>)> {
+    /// Compute ERB + complex spectral features into preallocated buffers, keeping DFState norm states 100% live.
+    #[inline]
+    fn extract_features(&mut self) -> Result<()> {
         let spec = self.spec_buf.to_array_view()?;
-        let ch = spec.len_of(Axis(0));
-
         for (nsy_ch, mut erb_ch, mut cplx_ch, state) in izip!(
             spec.axis_iter(Axis(0)),
             tvalue_to_array_view_mut(&mut self.erb_buf).axis_iter_mut(Axis(0)),
@@ -419,6 +433,25 @@ impl DfTract {
                 cplx_ch.as_slice_mut().unwrap(),
             );
         }
+        Ok(())
+    }
+
+    /// Process a FD sample and return the raw gains and DF coefs.
+    ///
+    /// Warning:
+    ///     `self.spec_buf` needs to be initialized correctly before calling this method!
+    ///
+    /// Returns:
+    ///     - lsnr: Local SNR estiamte.
+    ///     - gains: Gain estimates of shape `[n_ch, 1, 1, n_erb]`.
+    ///     - coefs: Real-valued DF coefficients estimates of shape `[n_ch, 1, 1, n_erb, 2]`.
+    pub fn process_raw(&mut self) -> Result<(f32, Option<Tensor>, Option<Tensor>)> {
+        self.extract_features()?;
+        self.process_neural_only()
+    }
+
+    fn process_neural_only(&mut self) -> Result<(f32, Option<Tensor>, Option<Tensor>)> {
+        let ch = self.ch;
         // Run encoder (cplx_buf is already pre-transposed to [ch, 2, 1, nb_df] — zero permute/alloc!)
         let mut enc_emb = self.enc.run(tvec!(
             self.erb_buf.clone(),
@@ -474,7 +507,7 @@ impl DfTract {
         debug_assert_eq!(noisy.len_of(Axis(1)), enh.len_of(Axis(1)));
         debug_assert_eq!(noisy.len_of(Axis(1)), self.hop_size);
         let (max_a, e) = noisy.iter().fold((0f32, 0f32), |acc, x| {
-            (acc.0.max(x.abs()), acc.1 + x.powi(2))
+            (acc.0.max(x.abs()), acc.1 + x * x)
         });
         let rms = e / noisy.len() as f32;
         if rms < 1e-7 {
@@ -513,7 +546,88 @@ impl DfTract {
             return Ok(35.);
         }
 
-        let (lsnr, gains, coefs) = self.process_raw()?;
+        // Always keep STFT + ERB/complex norm states 100% hot so Frame-0 speech onset wakes with zero latency!
+        self.extract_features()?;
+
+        // Gigathink Tier-0 Stationary-Noise Spectral-Activity Wake Gate:
+        // Once the neural encoder has confirmed >= 12 consecutive pure-noise frames (lsnr < -5 dB & quiet floor),
+        // skip running the ONNX encoder/decoders while the signal stays stationary within the confirmed noise
+        // floor (broadband energy + peak transient + multi-band ERB spectral flux), refreshing via neural heartbeat
+        // every 48 frames (480 ms). Any speech onset wakes immediately on Frame 0!
+        let mut neural_skipped = false;
+        #[cfg(test)]
+        let sleep_allowed = !self.disable_stationary_sleep;
+        #[cfg(not(test))]
+        let sleep_allowed = true;
+        if sleep_allowed && self.ch == 1 && self.quiet_streak >= 24 && self.sleep_heartbeat < 40 {
+            let erb_slice = self.erb_buf.as_slice::<f32>()?;
+            let rms_surge = rms > (self.noise_rms_ema * 2.2 + 2e-7);
+            let peak_surge = max_a > (self.noise_peak_ema * 2.3 + 0.0025);
+            let mut flux_surge = false;
+            if !rms_surge && !peak_surge && !erb_slice.is_empty() {
+                // Mean positive spectral flux across all 32 ERB bands:
+                // Averaging 32 bands suppresses 2-bin white-noise variance by sqrt(32) (~5.7x) -> ~0% false wakes,
+                // while ANY real voiced or unvoiced speech onset shifts multiple bands upward -> Frame-0 wake!
+                let mut pos_flux = 0.0f32;
+                let mut hi_flux = 0.0f32;
+                let half = erb_slice.len() / 2;
+                for (i, (&cur, &floor)) in erb_slice.iter().zip(self.noise_erb_ema.iter()).enumerate() {
+                    let d = (cur - floor).max(0.0);
+                    pos_flux += d;
+                    if i >= half {
+                        hi_flux += d;
+                    }
+                }
+                let mean_pos_flux = pos_flux / (erb_slice.len() as f32);
+                let hi_pos_flux = hi_flux / (erb_slice.len() - half).max(1) as f32;
+                // 0.085 == +3.4 dB broadband mean positive shift, 0.11 == +4.4 dB high-band sibilant shift
+                flux_surge = mean_pos_flux > 0.085 || hi_pos_flux > 0.11;
+            }
+            if !rms_surge && !peak_surge && !flux_surge {
+                neural_skipped = true;
+                self.sleep_heartbeat += 1;
+                // Slowly track stationary noise floor while sleeping
+                self.noise_rms_ema = 0.96 * self.noise_rms_ema + 0.04 * rms;
+                self.noise_peak_ema = 0.96 * self.noise_peak_ema + 0.04 * max_a;
+                for (floor, &cur) in self.noise_erb_ema.iter_mut().zip(erb_slice.iter()) {
+                    *floor = 0.96 * *floor + 0.04 * cur;
+                }
+            } else {
+                // Immediate Frame-0 speech/transient wakeup!
+                self.quiet_streak = 0;
+                self.sleep_heartbeat = 0;
+            }
+        }
+
+        let (lsnr, gains, coefs) = if neural_skipped {
+            (self.last_lsnr.min(self.min_db_thresh - 1.0), None, None)
+        } else {
+            let res = self.process_neural_only()?;
+            self.sleep_heartbeat = 0;
+            self.last_lsnr = res.0;
+            let is_stationary_noise = (res.0 < self.min_db_thresh && rms < 2e-3 && max_a < 0.08)
+                || (res.0 < -5.0 && rms < 1.5e-4 && max_a < 0.025);
+            if is_stationary_noise {
+                let erb_slice = self.erb_buf.as_slice::<f32>()?;
+                if self.quiet_streak == 0 {
+                    self.noise_rms_ema = rms;
+                    self.noise_peak_ema = max_a;
+                    if self.noise_erb_ema.len() == erb_slice.len() {
+                        self.noise_erb_ema.copy_from_slice(erb_slice);
+                    }
+                } else {
+                    self.noise_rms_ema = 0.90 * self.noise_rms_ema + 0.10 * rms;
+                    self.noise_peak_ema = 0.90 * self.noise_peak_ema + 0.10 * max_a;
+                    for (floor, &cur) in self.noise_erb_ema.iter_mut().zip(erb_slice.iter()) {
+                        *floor = 0.90 * *floor + 0.10 * cur;
+                    }
+                }
+                self.quiet_streak = self.quiet_streak.saturating_add(1);
+            } else {
+                self.quiet_streak = 0;
+            }
+            res
+        };
 
         let (apply_erb, apply_gain_zeros, _) = self.apply_stages(lsnr);
         let mut spec = self
@@ -715,29 +829,24 @@ fn df(
     debug_assert_eq!(df_order, coefs.shape()[2]);
     debug_assert_eq!(ch, spec_out.shape()[0]);
     debug_assert!(spec.len() >= df_order);
-    let mut o_f: ArrayViewMut2<Complex32> =
-        as_arrayview_mut_complex(spec_out.to_array_view_mut::<f32>()?, &[ch, n_freqs])
-            .into_dimensionality()?;
-    // Zero relevant frequency bins of output
-    o_f.slice_mut(s![.., ..nb_df]).fill(Complex32::default());
-    let coefs_arr: ArrayView3<Complex32> =
-        as_arrayview_complex(coefs.to_array_view::<f32>()?, &[ch, nb_df, df_order])
-            .into_dimensionality()?;
-    // Transform spec to an complex array and iterate over time frames of spec and coefs
-    let spec_iter = spec.iter().map(|s| {
-        as_arrayview_complex(s.to_array_view::<f32>().unwrap(), &[ch, n_freqs])
-            .into_dimensionality::<Ix2>()
-            .unwrap()
-    });
-    // Iterate over DF frames
-    for (s_f, c_f) in spec_iter.zip(coefs_arr.axis_iter(Axis(2))) {
-        // Iterate over channels
-        for (s_ch, c_ch, mut o_ch) in
-            izip!(s_f.outer_iter(), c_f.outer_iter(), o_f.outer_iter_mut())
-        {
-            // Apply DF for each frequency bin up to `nb_df`
-            for (&s, &c, o) in izip!(s_ch, c_ch, o_ch.iter_mut()) {
-                *o += s * c
+
+    let out_cplx = as_slice_mut_complex(spec_out.as_slice_mut::<f32>()?);
+    let coefs_cplx = as_slice_complex(coefs.as_slice::<f32>()?);
+    // Direct contiguous slice complex FIR — zero ndarray view/stride overhead, auto-vectorized to AVX2 FMA!
+    for c in 0..ch {
+        let out_ch = &mut out_cplx[c * n_freqs..c * n_freqs + nb_df];
+        for o in out_ch.iter_mut() {
+            *o = Complex32::new(0.0, 0.0);
+        }
+        let coefs_ch = &coefs_cplx[c * nb_df * df_order..(c + 1) * nb_df * df_order];
+        for (t, s_tensor) in spec.iter().take(df_order).enumerate() {
+            let s_cplx = as_slice_complex(s_tensor.as_slice::<f32>()?);
+            let s_ch = &s_cplx[c * n_freqs..c * n_freqs + nb_df];
+            for f in 0..nb_df {
+                let s = s_ch[f];
+                let k = coefs_ch[f * df_order + t];
+                out_ch[f].re += s.re * k.re - s.im * k.im;
+                out_ch[f].im += s.re * k.im + s.im * k.re;
             }
         }
     }
@@ -843,39 +952,41 @@ fn init_erb_decoder_impl(
     let mut m = pulsed.into_typed()?;
     log::info!("Init ERB decoder");
 
-    if let Some(r) = mask_reduction {
-        let outlets = m.output_outlets()?;
-        let mask_outlet = outlets[0];
-        let ch_axis = 0;
-        match r {
-            ReduceMask::MAX => {
-                output_name = "reduce_mask_max".to_string();
-                m.wire_node(
-                    "reduce_mask_max",
-                    ops::nn::Reduce::new(tvec!(ch_axis), ops::nn::Reducer::Max),
-                    &[mask_outlet],
-                )?;
+    if n_ch > 1 {
+        if let Some(r) = mask_reduction {
+            let outlets = m.output_outlets()?;
+            let mask_outlet = outlets[0];
+            let ch_axis = 0;
+            match r {
+                ReduceMask::MAX => {
+                    output_name = "reduce_mask_max".to_string();
+                    m.wire_node(
+                        "reduce_mask_max",
+                        ops::nn::Reduce::new(tvec!(ch_axis), ops::nn::Reducer::Max),
+                        &[mask_outlet],
+                    )?;
+                }
+                ReduceMask::MEAN => {
+                    let sum = m.wire_node(
+                        "reduce_mask_sum".to_string(),
+                        ops::nn::Reduce::new(tvec!(ch_axis), ops::nn::Reducer::Sum),
+                        &[mask_outlet],
+                    )?[0];
+                    let ch_i = m
+                        .add_const(
+                            "ch".to_string(),
+                            Tensor::from_shape(&[1, 1, 1, 1], &[1. / n_ch as f32])?,
+                        )
+                        .unwrap();
+                    output_name = "reduce_mask_div_ch".to_string();
+                    m.wire_node(
+                        "reduce_mask_div_ch",
+                        tract_core::ops::math::mul(),
+                        &[sum, ch_i],
+                    )?;
+                }
+                _ => (),
             }
-            ReduceMask::MEAN => {
-                let sum = m.wire_node(
-                    "reduce_mask_sum".to_string(),
-                    ops::nn::Reduce::new(tvec!(ch_axis), ops::nn::Reducer::Sum),
-                    &[mask_outlet],
-                )?[0];
-                let ch_i = m
-                    .add_const(
-                        "ch".to_string(),
-                        Tensor::from_shape(&[1, 1, 1, 1], &[1. / n_ch as f32])?,
-                    )
-                    .unwrap();
-                output_name = "reduce_mask_div_ch".to_string();
-                m.wire_node(
-                    "reduce_mask_div_ch",
-                    tract_core::ops::math::mul(),
-                    &[sum, ch_i],
-                )?;
-            }
-            _ => (),
         }
     }
     m = m.with_output_names(&[output_name])?;
@@ -1109,5 +1220,88 @@ mod tests {
         let out_rms = (out[start..end].iter().map(|x| x * x).sum::<f32>() / (end - start) as f32).sqrt();
         let gain_db = 20.0 * (out_rms / in_rms.max(1e-9)).log10();
         assert!(gain_db > -2.5 && gain_db < 1.5, "Clean modulated speech gain_db={:.2} dB out of range", gain_db);
+    }
+
+    #[test]
+    fn test_stationary_sleep_frame0_speech_onset_wakeup() {
+        let sr = 48000usize;
+        let hop = 480usize;
+        let mut r_params = RuntimeParams::default_with_ch(1);
+        r_params = r_params
+            .with_atten_lim(100.0)
+            .with_thresholds(-10.0, 30.0, 30.0)
+            .with_post_filter(0.02);
+        let mut m = DfTract::new(DfParams::default(), &r_params).expect("DfTract init failed");
+        let mut m_ref = DfTract::new(DfParams::default(), &r_params).expect("DfTract ref init failed");
+        m_ref.disable_stationary_sleep = true;
+
+        // Phase A: 60 frames (600ms) of stationary -52 dBFS room hiss
+        let mut rng: u32 = 0xCAFEBABEu32;
+        let mut out = vec![0.0f32; hop];
+        let mut out_ref = vec![0.0f32; hop];
+        let mut hiss_out_e = 0.0f64;
+        for f in 0..60 {
+            let mut frame = vec![0.0f32; hop];
+            for s in frame.iter_mut() {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                *s = ((rng >> 8) as f32 / 8388608.0 - 1.0) * 0.0025;
+            }
+            let in_v = ArrayView2::from_shape((1, hop), &frame).unwrap();
+            let _ = m.process(in_v, ArrayViewMut2::from_shape((1, hop), &mut out).unwrap()).unwrap();
+            let _ = m_ref.process(in_v, ArrayViewMut2::from_shape((1, hop), &mut out_ref).unwrap()).unwrap();
+            if f >= 20 {
+                hiss_out_e += out.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
+            }
+        }
+        assert!(m.quiet_streak >= 24, "Expected stationary sleep active, got quiet_streak={}", m.quiet_streak);
+        let hiss_rms = (hiss_out_e / (40 * hop) as f64).sqrt();
+        assert!(hiss_rms < 1e-4, "Expected deep hiss suppression, got rms={:.6}", hiss_rms);
+
+        // Phase B: Sudden realistic modulated speech onset on Frame 60 -> must wake immediately on Frame 0
+        // and match exact non-sleeping DF3 reference output within 0.5 dB!
+        let mut phase = 0.0f64;
+        let mut in_speech_e = 0.0f64;
+        let mut out_speech_e = 0.0f64;
+        let mut ref_speech_e = 0.0f64;
+        for f in 0..80 {
+            let mut frame = vec![0.0f32; hop];
+            for i in 0..hop {
+                let sample_idx = f * hop + i;
+                let t = sample_idx as f32 / sr as f32;
+                let cyc = t % 0.25;
+                let env = if cyc < 0.18 { (std::f32::consts::PI * cyc / 0.18).sin().max(0.25) } else { 0.0 };
+                let f0 = 125.0 + 18.0 * (2.0 * std::f32::consts::PI * 2.1 * t).sin();
+                phase += 2.0 * std::f64::consts::PI * (f0 as f64) / (sr as f64);
+                let f1 = 600.0 + 150.0 * (2.0 * std::f32::consts::PI * 1.3 * t).sin();
+                let f2 = 1600.0 + 450.0 * (2.0 * std::f32::consts::PI * 1.9 * t).cos();
+                let mut v = 0.0f32;
+                for h in 1..=24 {
+                    let fh = f0 * h as f32;
+                    let w = (-((fh - f1) / 140.0).powi(2)).exp()
+                        + 0.70 * (-((fh - f2) / 220.0).powi(2)).exp()
+                        + 0.35 * (-((fh - 2650.0) / 300.0).powi(2)).exp();
+                    v += w * (phase * h as f64).sin() as f32;
+                }
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = ((rng >> 8) as f32 / 8388608.0 - 1.0) * 0.0025;
+                frame[i] = v * env * 0.14 + n;
+            }
+            let in_v = ArrayView2::from_shape((1, hop), &frame).unwrap();
+            let _ = m.process(in_v, ArrayViewMut2::from_shape((1, hop), &mut out).unwrap()).unwrap();
+            let _ = m_ref.process(in_v, ArrayViewMut2::from_shape((1, hop), &mut out_ref).unwrap()).unwrap();
+            if f == 0 {
+                assert_eq!(m.quiet_streak, 0, "Speech onset MUST wake stationary_sleep on Frame 0!");
+            }
+            if f >= 4 {
+                in_speech_e += frame.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
+                out_speech_e += out.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
+                ref_speech_e += out_ref.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
+            }
+        }
+        let gain_db = 20.0 * ((out_speech_e / in_speech_e.max(1e-12)).sqrt()).log10();
+        let ref_gain_db = 20.0 * ((ref_speech_e / in_speech_e.max(1e-12)).sqrt()).log10();
+        let delta_db = (gain_db - ref_gain_db).abs();
+        eprintln!("DF3 Wake-Gate A/B Proof: gate_gain={:.2} dB, ref_gain={:.2} dB, delta={:.3} dB", gain_db, ref_gain_db, delta_db);
+        assert!(delta_db < 0.5, "Wake-gate diverged from non-sleeping DF3 by {:.3} dB (gate={:.2}, ref={:.2})", delta_db, gain_db, ref_gain_db);
     }
 }

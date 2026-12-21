@@ -34,7 +34,7 @@ target_compile_definitions(bss_rnnoise PRIVATE
     _CRT_SECURE_NO_WARNINGS
 )
 if(MSVC)
-    target_compile_options(bss_rnnoise PRIVATE /O2 /Oi /Ot /fp:fast /W0 /MP)
+    target_compile_options(bss_rnnoise PRIVATE /O2 /Oi /Ot /GL /fp:fast /W0 /MP)
     set_source_files_properties(third_party/rnnoise/src/x86/nnet_avx2.c PROPERTIES
         COMPILE_OPTIONS "/arch:AVX2;/D__FMA__;/D__SSE4_1__;/D__SSE_4_1__"
     )
@@ -78,12 +78,14 @@ if(MSVC)
         /O2
         /Oi
         /Ot
+        /GL
         /arch:AVX2
         /fp:fast
         /W3
         /EHsc
         /MP
     )
+    target_link_options(BssAudioEngine PRIVATE /LTCG /OPT:REF /OPT:ICF)
 endif()
 
 target_link_libraries(BssAudioEngine PRIVATE
@@ -126,9 +128,34 @@ target_compile_definitions(BssEngineTests PRIVATE
     _CRT_SECURE_NO_WARNINGS
 )
 if(MSVC)
-    target_compile_options(BssEngineTests PRIVATE /O2 /arch:AVX2 /fp:fast /W3 /EHsc)
+    target_compile_options(BssEngineTests PRIVATE /O2 /GL /arch:AVX2 /fp:fast /W3 /EHsc)
+    target_link_options(BssEngineTests PRIVATE /LTCG /OPT:REF /OPT:ICF)
 endif()
 target_link_libraries(BssEngineTests PRIVATE bss_rnnoise ole32 user32 gdi32 shell32)
+
+# Standalone deterministic performance benchmark suite
+add_executable(BssBenchmarks
+    tests/bench_engine.cpp
+    src/dsp_chain.cpp
+    src/neural_denoiser.cpp
+    src/resampler.cpp
+)
+target_include_directories(BssBenchmarks PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_definitions(BssBenchmarks PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    _CRT_SECURE_NO_WARNINGS
+)
+if(MSVC)
+    target_compile_options(BssBenchmarks PRIVATE /O2 /Oi /Ot /GL /arch:AVX2 /fp:fast /W3 /EHsc)
+    target_link_options(BssBenchmarks PRIVATE /LTCG /OPT:REF /OPT:ICF)
+endif()
+target_link_libraries(BssBenchmarks PRIVATE bss_rnnoise psapi ole32 user32 gdi32 shell32)
 
 # Standalone out-of-process crash-isolated VST3 scanner (Wave Link 3.1 resilience)
 add_executable(BssVstScanner

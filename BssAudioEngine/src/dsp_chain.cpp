@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <immintrin.h>
 
 namespace bss {
 
@@ -64,31 +65,23 @@ inline float softCeilingGuard(float x, float ceiling) {
     return (x >= 0.0f) ? y : -y;
 }
 
-// Lightweight iterative in-place Radix-2 Cooley-Tukey FFT for demand-driven 1024-pt RTA spectrum
-void radix2Fft(float* re, float* im, int n) {
-    // Bit-reversal permutation
-    int j = 0;
-    for (int i = 1; i < n; ++i) {
-        int bit = n >> 1;
-        while (j & bit) {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
+// Precomputed-twiddle iterative Radix-2 Cooley-Tukey FFT (zero cos/sin per update!)
+void radix2FftPrecomputed(float* re, float* im, int n, const uint16_t* bitRev, const float* twR, const float* twI) {
+    for (int i = 0; i < n; ++i) {
+        const int j = bitRev[i];
         if (i < j) {
             std::swap(re[i], re[j]);
             std::swap(im[i], im[j]);
         }
     }
-    // Butterfly stages
     for (int len = 2; len <= n; len <<= 1) {
-        const float ang = -2.0f * kPi / static_cast<float>(len);
-        const float wlenR = std::cos(ang);
-        const float wlenI = std::sin(ang);
         const int half = len >> 1;
+        const int twStep = n / len;
         for (int i = 0; i < n; i += len) {
-            float wR = 1.0f, wI = 0.0f;
             for (int k = 0; k < half; ++k) {
+                const int twIdx = k * twStep;
+                const float wR = twR[twIdx];
+                const float wI = twI[twIdx];
                 const int u = i + k;
                 const int v = u + half;
                 const float tR = re[v] * wR - im[v] * wI;
@@ -97,12 +90,207 @@ void radix2Fft(float* re, float* im, int n) {
                 im[v] = im[u] - tI;
                 re[u] += tR;
                 im[u] += tI;
-                const float nwR = wR * wlenR - wI * wlenI;
-                wI = wR * wlenI + wI * wlenR;
-                wR = nwR;
             }
         }
     }
+}
+
+// Fast 8-wide AVX2 bit-level IEEE-754 NaN/Inf sanitizer (100% immune to /fp:fast!)
+inline void sanitizeBlockAvx2(float* buf, size_t count) {
+    const __m256i expMask = _mm256_set1_epi32(0x7F800000);
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        __m256i vi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(buf + i));
+        __m256i isNonFinite = _mm256_cmpeq_epi32(_mm256_and_si256(vi, expMask), expMask);
+        __m256i clean = _mm256_andnot_si256(isNonFinite, vi);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(buf + i), clean);
+    }
+    for (; i < count; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, &buf[i], sizeof(bits));
+        if ((bits & 0x7F800000u) == 0x7F800000u) buf[i] = 0.0f;
+    }
+}
+
+// Gigathink Invention #1: 4-Wide AVX2 Time-Skewed Diagonal-Wavefront 64-Bit Biquad Cascade (Mono)
+// Runs 4 serial biquads F0 -> F1 -> F2 -> F3 simultaneously in ONE __m256d register using 4 FMA instructions/sample!
+inline void processBiquadWavefront4Mono(BiquadFilter* f0, BiquadFilter* f1, BiquadFilter* f2, BiquadFilter* f3, float* buf, size_t frames) {
+    if (frames < 4) {
+        for (size_t i = 0; i < frames; ++i) {
+            float x = buf[i];
+            f0->processMono(x); f1->processMono(x); f2->processMono(x); f3->processMono(x);
+            buf[i] = x;
+        }
+        f0->sanitizeState(); f1->sanitizeState(); f2->sanitizeState(); f3->sanitizeState();
+        return;
+    }
+
+    // Prologue: skew pipeline by 3 samples so all 4 stages are filled with valid data
+    double p0 = static_cast<double>(buf[0]);
+    double y0_0 = f0->b0 * p0 + f0->z1L; f0->z1L = f0->b1 * p0 - f0->a1 * y0_0 + f0->z2L; f0->z2L = f0->b2 * p0 - f0->a2 * y0_0;
+    double y1_0 = f1->b0 * y0_0 + f1->z1L; f1->z1L = f1->b1 * y0_0 - f1->a1 * y1_0 + f1->z2L; f1->z2L = f1->b2 * y0_0 - f1->a2 * y1_0;
+    double y2_0 = f2->b0 * y1_0 + f2->z1L; f2->z1L = f2->b1 * y1_0 - f2->a1 * y2_0 + f2->z2L; f2->z2L = f2->b2 * y1_0 - f2->a2 * y2_0;
+
+    double p1 = static_cast<double>(buf[1]);
+    double y0_1 = f0->b0 * p1 + f0->z1L; f0->z1L = f0->b1 * p1 - f0->a1 * y0_1 + f0->z2L; f0->z2L = f0->b2 * p1 - f0->a2 * y0_1;
+    double y1_1 = f1->b0 * y0_1 + f1->z1L; f1->z1L = f1->b1 * y0_1 - f1->a1 * y1_1 + f1->z2L; f1->z2L = f1->b2 * y0_1 - f1->a2 * y1_1;
+
+    double p2 = static_cast<double>(buf[2]);
+    double y0_2 = f0->b0 * p2 + f0->z1L; f0->z1L = f0->b1 * p2 - f0->a1 * y0_2 + f0->z2L; f0->z2L = f0->b2 * p2 - f0->a2 * y0_2;
+
+    // Lanes: [0]=F0, [1]=F1, [2]=F2, [3]=F3
+    const __m256d vb0 = _mm256_set_pd(f3->b0, f2->b0, f1->b0, f0->b0);
+    const __m256d vb1 = _mm256_set_pd(f3->b1, f2->b1, f1->b1, f0->b1);
+    const __m256d vb2 = _mm256_set_pd(f3->b2, f2->b2, f1->b2, f0->b2);
+    const __m256d va1 = _mm256_set_pd(f3->a1, f2->a1, f1->a1, f0->a1);
+    const __m256d va2 = _mm256_set_pd(f3->a2, f2->a2, f1->a2, f0->a2);
+    __m256d vz1 = _mm256_set_pd(f3->z1L, f2->z1L, f1->z1L, f0->z1L);
+    __m256d vz2 = _mm256_set_pd(f3->z2L, f2->z2L, f1->z2L, f0->z2L);
+
+    // Pipe vector holds [unused, y0_2, y1_1, y2_0] shifted into lanes [1,2,3]
+    __m256d vPipe = _mm256_set_pd(y2_0, y1_1, y0_2, 0.0);
+
+    for (size_t i = 3; i < frames; ++i) {
+        const __m256d vIn = _mm256_set1_pd(static_cast<double>(buf[i]));
+        // x = [buf[i], y0[i-1], y1[i-2], y2[i-3]]
+        const __m256d vx = _mm256_blend_pd(vPipe, vIn, 0x1);
+        const __m256d vOut = _mm256_fmadd_pd(vb0, vx, vz1);
+        vz1 = _mm256_fmadd_pd(vb1, vx, _mm256_fnmadd_pd(va1, vOut, vz2));
+        vz2 = _mm256_fnmadd_pd(va2, vOut, _mm256_mul_pd(vb2, vx));
+
+        // Extract lane 3 (y3[i-3]) without memory round-trip
+        const __m128d hi = _mm256_extractf128_pd(vOut, 1);
+        buf[i - 3] = static_cast<float>(_mm_cvtsd_f64(_mm_unpackhi_pd(hi, hi)));
+        // Shift lanes left: [y0, y1, y2, y3] -> [y3, y0, y1, y2] so lanes 1,2,3 become next x[1,2,3]!
+        vPipe = _mm256_permute4x64_pd(vOut, 0x93);
+    }
+
+    alignas(32) double z1Arr[4], z2Arr[4], pipeArr[4];
+    _mm256_store_pd(z1Arr, vz1);
+    _mm256_store_pd(z2Arr, vz2);
+    _mm256_store_pd(pipeArr, vPipe);
+    f0->z1L = z1Arr[0]; f0->z2L = z2Arr[0];
+    f1->z1L = z1Arr[1]; f1->z2L = z2Arr[1];
+    f2->z1L = z1Arr[2]; f2->z2L = z2Arr[2];
+    f3->z1L = z1Arr[3]; f3->z2L = z2Arr[3];
+
+    // Epilogue: drain the 3 remaining skewed samples (pipeArr[1]=y0[N-1], pipeArr[2]=y1[N-2], pipeArr[3]=y2[N-3])
+    double d2 = pipeArr[3];
+    double o3 = f3->b0 * d2 + f3->z1L; f3->z1L = f3->b1 * d2 - f3->a1 * o3 + f3->z2L; f3->z2L = f3->b2 * d2 - f3->a2 * o3;
+    buf[frames - 3] = static_cast<float>(o3);
+
+    double d1 = pipeArr[2];
+    double o2 = f2->b0 * d1 + f2->z1L; f2->z1L = f2->b1 * d1 - f2->a1 * o2 + f2->z2L; f2->z2L = f2->b2 * d1 - f2->a2 * o2;
+    o3 = f3->b0 * o2 + f3->z1L; f3->z1L = f3->b1 * o2 - f3->a1 * o3 + f3->z2L; f3->z2L = f3->b2 * o2 - f3->a2 * o3;
+    buf[frames - 2] = static_cast<float>(o3);
+
+    double d0 = pipeArr[1];
+    double o1 = f1->b0 * d0 + f1->z1L; f1->z1L = f1->b1 * d0 - f1->a1 * o1 + f1->z2L; f1->z2L = f1->b2 * d0 - f1->a2 * o1;
+    o2 = f2->b0 * o1 + f2->z1L; f2->z1L = f2->b1 * o1 - f2->a1 * o2 + f2->z2L; f2->z2L = f2->b2 * o1 - f2->a2 * o2;
+    o3 = f3->b0 * o2 + f3->z1L; f3->z1L = f3->b1 * o2 - f3->a1 * o3 + f3->z2L; f3->z2L = f3->b2 * o2 - f3->a2 * o3;
+    buf[frames - 1] = static_cast<float>(o3);
+
+    f0->sanitizeState(); f1->sanitizeState(); f2->sanitizeState(); f3->sanitizeState();
+}
+
+// Gigathink Invention #1b: 4-Wide AVX2 Time-Skewed 2-Stage Stereo 64-Bit Biquad Cascade
+// Packs [F0_L, F0_R, F1_L, F1_R] in ONE __m256d -> 2 full stereo biquads (4 channels) in 4 AVX2 FMAs/sample!
+inline void processBiquadWavefront2Stereo(BiquadFilter* f0, BiquadFilter* f1, float* bufL, float* bufR, size_t frames) {
+    if (frames < 2) {
+        for (size_t i = 0; i < frames; ++i) {
+            f0->processStereo(bufL[i], bufR[i]);
+            f1->processStereo(bufL[i], bufR[i]);
+        }
+        f0->sanitizeState(); f1->sanitizeState();
+        return;
+    }
+
+    // Prologue: 1-sample skew through F0
+    const double x0L = static_cast<double>(bufL[0]);
+    const double x0R = static_cast<double>(bufR[0]);
+    double y0L = f0->b0 * x0L + f0->z1L; f0->z1L = f0->b1 * x0L - f0->a1 * y0L + f0->z2L; f0->z2L = f0->b2 * x0L - f0->a2 * y0L;
+    double y0R = f0->b0 * x0R + f0->z1R; f0->z1R = f0->b1 * x0R - f0->a1 * y0R + f0->z2R; f0->z2R = f0->b2 * x0R - f0->a2 * y0R;
+
+    const __m256d vb0 = _mm256_set_pd(f1->b0, f1->b0, f0->b0, f0->b0);
+    const __m256d vb1 = _mm256_set_pd(f1->b1, f1->b1, f0->b1, f0->b1);
+    const __m256d vb2 = _mm256_set_pd(f1->b2, f1->b2, f0->b2, f0->b2);
+    const __m256d va1 = _mm256_set_pd(f1->a1, f1->a1, f0->a1, f0->a1);
+    const __m256d va2 = _mm256_set_pd(f1->a2, f1->a2, f0->a2, f0->a2);
+    __m256d vz1 = _mm256_set_pd(f1->z1R, f1->z1L, f0->z1R, f0->z1L);
+    __m256d vz2 = _mm256_set_pd(f1->z2R, f1->z2L, f0->z2R, f0->z2L);
+
+    __m128d prevF0 = _mm_set_pd(y0R, y0L);
+
+    for (size_t i = 1; i < frames; ++i) {
+        const __m128d curIn = _mm_set_pd(static_cast<double>(bufR[i]), static_cast<double>(bufL[i]));
+        const __m256d vx = _mm256_insertf128_pd(_mm256_castpd128_pd256(curIn), prevF0, 1);
+        const __m256d vOut = _mm256_fmadd_pd(vb0, vx, vz1);
+        vz1 = _mm256_fmadd_pd(vb1, vx, _mm256_fnmadd_pd(va1, vOut, vz2));
+        vz2 = _mm256_fnmadd_pd(va2, vOut, _mm256_mul_pd(vb2, vx));
+
+        prevF0 = _mm256_castpd256_pd128(vOut);
+        const __m128d y1 = _mm256_extractf128_pd(vOut, 1);
+        const __m128 y1f = _mm_cvtpd_ps(y1);
+        bufL[i - 1] = _mm_cvtss_f32(y1f);
+        bufR[i - 1] = _mm_cvtss_f32(_mm_shuffle_ps(y1f, y1f, 1));
+    }
+
+    alignas(32) double z1Arr[4], z2Arr[4], pArr[2];
+    _mm256_store_pd(z1Arr, vz1);
+    _mm256_store_pd(z2Arr, vz2);
+    _mm_store_pd(pArr, prevF0);
+    f0->z1L = z1Arr[0]; f0->z1R = z1Arr[1]; f1->z1L = z1Arr[2]; f1->z1R = z1Arr[3];
+    f0->z2L = z2Arr[0]; f0->z2R = z2Arr[1]; f1->z2L = z2Arr[2]; f1->z2R = z2Arr[3];
+
+    // Epilogue: drain final sample through F1
+    const double dL = pArr[0], dR = pArr[1];
+    double oL = f1->b0 * dL + f1->z1L; f1->z1L = f1->b1 * dL - f1->a1 * oL + f1->z2L; f1->z2L = f1->b2 * dL - f1->a2 * oL;
+    double oR = f1->b0 * dR + f1->z1R; f1->z1R = f1->b1 * dR - f1->a1 * oR + f1->z2R; f1->z2R = f1->b2 * dR - f1->a2 * oR;
+    bufL[frames - 1] = static_cast<float>(oL);
+    bufR[frames - 1] = static_cast<float>(oR);
+
+    f0->sanitizeState(); f1->sanitizeState();
+}
+
+// Single stereo biquad using 128-bit SSE2 double (L & R in parallel in one __m128d!)
+inline void processBiquad1Stereo(BiquadFilter* f, float* bufL, float* bufR, size_t frames) {
+    const __m128d vb0 = _mm_set1_pd(f->b0);
+    const __m128d vb1 = _mm_set1_pd(f->b1);
+    const __m128d vb2 = _mm_set1_pd(f->b2);
+    const __m128d va1 = _mm_set1_pd(f->a1);
+    const __m128d va2 = _mm_set1_pd(f->a2);
+    __m128d vz1 = _mm_set_pd(f->z1R, f->z1L);
+    __m128d vz2 = _mm_set_pd(f->z2R, f->z2L);
+
+    for (size_t i = 0; i < frames; ++i) {
+        const __m128d vx = _mm_set_pd(static_cast<double>(bufR[i]), static_cast<double>(bufL[i]));
+        const __m128d vOut = _mm_fmadd_pd(vb0, vx, vz1);
+        vz1 = _mm_fmadd_pd(vb1, vx, _mm_fnmadd_pd(va1, vOut, vz2));
+        vz2 = _mm_fnmadd_pd(va2, vOut, _mm_mul_pd(vb2, vx));
+        const __m128 yf = _mm_cvtpd_ps(vOut);
+        bufL[i] = _mm_cvtss_f32(yf);
+        bufR[i] = _mm_cvtss_f32(_mm_shuffle_ps(yf, yf, 1));
+    }
+
+    alignas(16) double z1Arr[2], z2Arr[2];
+    _mm_store_pd(z1Arr, vz1);
+    _mm_store_pd(z2Arr, vz2);
+    f->z1L = z1Arr[0]; f->z1R = z1Arr[1];
+    f->z2L = z2Arr[0]; f->z2R = z2Arr[1];
+    f->sanitizeState();
+}
+
+inline void setPeakingFastCached(BiquadFilter& f, double cosw, double alphaBase, float gainDb) {
+    // 10^(gainDb/40) = 2^(gainDb * log2(10)/40) -> zero std::pow/cos/sin in hot sibilance loop!
+    const double A = static_cast<double>(fastExp2(gainDb * 0.0830482024f));
+    const double invA = 1.0 / std::max(A, 1e-6);
+    const double a0 = 1.0 + alphaBase * invA;
+    const double invA0 = 1.0 / a0;
+    f.b0 = (1.0 + alphaBase * A) * invA0;
+    f.b1 = (-2.0 * cosw) * invA0;
+    f.b2 = (1.0 - alphaBase * A) * invA0;
+    f.a1 = f.b1;
+    f.a2 = (1.0 - alphaBase * invA) * invA0;
 }
 } // namespace
 
@@ -294,6 +482,20 @@ ChannelDspChain::ChannelDspChain() {
     for (int i = 0; i < kRtaFftSize; ++i) {
         rtaWindow_[i] = 0.5f * (1.0f - std::cos(2.0f * kPi * static_cast<float>(i) / static_cast<float>(kRtaFftSize - 1)));
     }
+    // Precompute bit-reversal & twiddle LUTs ONCE (zero sin/cos inside FFT!)
+    int j = 0;
+    rtaBitRev_[0] = 0;
+    for (int i = 1; i < kRtaFftSize; ++i) {
+        int bit = kRtaFftSize >> 1;
+        while (j & bit) { j ^= bit; bit >>= 1; }
+        j ^= bit;
+        rtaBitRev_[i] = static_cast<uint16_t>(j);
+    }
+    for (int k = 0; k < kRtaFftSize / 2; ++k) {
+        const double ang = -2.0 * kPiD * static_cast<double>(k) / static_cast<double>(kRtaFftSize);
+        rtaTwiddleR_[k] = static_cast<float>(std::cos(ang));
+        rtaTwiddleI_[k] = static_cast<float>(std::sin(ang));
+    }
     for (int i = 0; i < BSS_SPECTRUM_BINS; ++i) {
         rtaBinsDb_[i].store(-96.0f, std::memory_order_relaxed);
     }
@@ -304,6 +506,20 @@ ChannelDspChain::ChannelDspChain() {
 
 void ChannelDspChain::prepare(float sampleRate) {
     sampleRate_ = sampleRate > 8000.0f ? sampleRate : 48000.0f;
+    // Precompute 64 log-spaced RTA bin boundaries ONCE per sampleRate (eliminates 128 std::pow/FFT!)
+    const float binHz = sampleRate_ / static_cast<float>(kRtaFftSize);
+    const float minLog = std::log10(20.0f);
+    const float maxLog = std::log10(20000.0f);
+    for (int b = 0; b < BSS_SPECTRUM_BINS; ++b) {
+        const float t0 = static_cast<float>(b) / static_cast<float>(BSS_SPECTRUM_BINS);
+        const float t1 = static_cast<float>(b + 1) / static_cast<float>(BSS_SPECTRUM_BINS);
+        const float f0 = std::pow(10.0f, minLog + t0 * (maxLog - minLog));
+        const float f1 = std::pow(10.0f, minLog + t1 * (maxLog - minLog));
+        const int k0 = std::clamp(static_cast<int>(std::floor(f0 / binHz)), 1, (kRtaFftSize / 2) - 1);
+        const int k1 = std::clamp(static_cast<int>(std::ceil(f1 / binHz)), k0, (kRtaFftSize / 2) - 1);
+        rtaBinK0_[b] = static_cast<uint16_t>(k0);
+        rtaBinK1_[b] = static_cast<uint16_t>(k1);
+    }
     hpf1_.reset();
     hpf2_.reset();
     neuralDenoiser_.prepare(sampleRate_);
@@ -444,6 +660,14 @@ void ChannelDspChain::recalcFiltersLocked() {
     deEssSib1_.setBandPass(sampleRate_, deEssFreqHz_, deEssBandwidthQ_);
     deEssSib2_.setBandPass(sampleRate_, deEssFreqHz_, deEssBandwidthQ_);
     deEssBodyLP_.setLowPass(sampleRate_, std::min(3200.0f, deEssFreqHz_ * 0.55f), 0.70710678f);
+    {
+        const double s = static_cast<double>(sampleRate_);
+        const double f = std::clamp<double>(deEssFreqHz_, 20.0, s * 0.45);
+        const double qd = std::clamp<double>(deEssBandwidthQ_, 0.2, 16.0);
+        const double w0 = 2.0 * kPiD * f / s;
+        deEssCosW_ = std::cos(w0);
+        deEssAlphaBase_ = std::sin(w0) / (2.0 * qd);
+    }
     deEssAtk_ = coeffFromMs(0.7f, sampleRate_);
     deEssRel_ = coeffFromMs(32.0f, sampleRate_);
     deEssBodyCoeff_ = coeffFromMs(8.0f, sampleRate_);
@@ -511,36 +735,33 @@ int32_t ChannelDspChain::copySpectrumDb(float* outBinsDb, int32_t binCount) {
 }
 
 void ChannelDspChain::updateRtaSpectrum() {
-    float re[kRtaFftSize];
-    float im[kRtaFftSize]{};
+    alignas(32) float re[kRtaFftSize];
+    alignas(32) float im[kRtaFftSize]{};
     const int start = rtaWriteIdx_;
-    for (int i = 0; i < kRtaFftSize; ++i) {
-        re[i] = rtaRing_[(start + i) & (kRtaFftSize - 1)] * rtaWindow_[i];
+    // Split ring copy into 2 contiguous AVX2-vectorizable segments (zero bitmask per sample!)
+    const int first = kRtaFftSize - start;
+    for (int i = 0; i < first; ++i) {
+        re[i] = rtaRing_[start + i] * rtaWindow_[i];
     }
-    radix2Fft(re, im, kRtaFftSize);
+    for (int i = 0; i < start; ++i) {
+        re[first + i] = rtaRing_[i] * rtaWindow_[first + i];
+    }
+    radix2FftPrecomputed(re, im, kRtaFftSize, rtaBitRev_, rtaTwiddleR_, rtaTwiddleI_);
 
-    const float binHz = sampleRate_ / static_cast<float>(kRtaFftSize);
     // True Hann-window coherent gain calibration (0 dBFS sine -> 0 dBFS peak bin)
-    const float norm = 4.0f / static_cast<float>(kRtaFftSize);
-    const float minLog = std::log10(20.0f);
-    const float maxLog = std::log10(20000.0f);
+    constexpr float norm = 4.0f / static_cast<float>(kRtaFftSize);
+    constexpr float norm2 = norm * norm;
 
     for (int b = 0; b < BSS_SPECTRUM_BINS; ++b) {
-        const float t0 = static_cast<float>(b) / static_cast<float>(BSS_SPECTRUM_BINS);
-        const float t1 = static_cast<float>(b + 1) / static_cast<float>(BSS_SPECTRUM_BINS);
-        const float f0 = std::pow(10.0f, minLog + t0 * (maxLog - minLog));
-        const float f1 = std::pow(10.0f, minLog + t1 * (maxLog - minLog));
-
-        int k0 = std::clamp(static_cast<int>(std::floor(f0 / binHz)), 1, (kRtaFftSize / 2) - 1);
-        int k1 = std::clamp(static_cast<int>(std::ceil(f1 / binHz)), k0, (kRtaFftSize / 2) - 1);
+        const int k0 = rtaBinK0_[b];
+        const int k1 = rtaBinK1_[b];
         float maxMag2 = 0.0f;
         for (int k = k0; k <= k1; ++k) {
-            const float m2 = (re[k] * re[k] + im[k] * im[k]) * (norm * norm);
+            const float m2 = (re[k] * re[k] + im[k] * im[k]) * norm2;
             if (m2 > maxMag2) maxMag2 = m2;
         }
-        const float db = std::clamp(10.0f * std::log10(std::max(maxMag2, 1e-10f)), -90.0f, 0.0f);
+        const float db = std::clamp(3.01029996f * fastLog2(std::max(maxMag2, 1e-10f)), -90.0f, 0.0f);
         const float prev = rtaBinsDb_[b].load(std::memory_order_relaxed);
-        // Snappy studio RTA attack, smooth broadcast decay
         const float smoothed = (db > prev) ? (0.18f * prev + 0.82f * db) : (0.78f * prev + 0.22f * db);
         rtaBinsDb_[b].store(smoothed, std::memory_order_relaxed);
     }
@@ -624,6 +845,9 @@ void ChannelDspChain::process(float* buf, size_t frames) {
         }
         return;
     }
+
+    // Sanitize upstream NaN/Inf ONCE per block with 8-wide AVX2 (eliminates 96+ branches/sample!)
+    sanitizeBlockAvx2(buf, frames * 2);
 
     // Load precomputed block constants
     const float gainMulL = doGain ? (inputGainLin_ * panL_) : 1.0f;
@@ -800,22 +1024,22 @@ void ChannelDspChain::process(float* buf, size_t frames) {
         return;
     }
 
-    // Hoist active EQ bands once per 10ms block (eliminates 8x per-sample branch checks)
-    int activeEqIdx[BSS_MAX_EQ_BANDS];
-    bool activeEqDual[BSS_MAX_EQ_BANDS];
-    int activeEqCount = 0;
+    // Flatten active EQ stages (including 24dB/oct dual stages) into a contiguous pointer array
+    BiquadFilter* eqStages[BSS_MAX_EQ_BANDS * 2];
+    int eqStageCount = 0;
     if (doEq) {
         for (int b = 0; b < BSS_MAX_EQ_BANDS; ++b) {
             if (eqBandActive_[b]) {
-                activeEqIdx[activeEqCount] = b;
-                activeEqDual[activeEqCount] = eqBandDualStage_[b];
-                ++activeEqCount;
+                eqStages[eqStageCount++] = &eqFilters_[b];
+                if (eqBandDualStage_[b]) {
+                    eqStages[eqStageCount++] = &eqFiltersStage2_[b];
+                }
             }
         }
     }
 
     // Mono-Smart Pro DSP fast path: when L == R (USB mics, centered XLR after denoiser, mono downmix),
-    // run Gate + 8-Band 64-bit EQ + Split-Band De-Esser + Broadcast Compressor + Limiter ONCE per sample!
+    // run Gate + 4-Wide AVX2 64-bit EQ + Split-Band De-Esser + Broadcast Compressor + Limiter ONCE per sample!
     bool mainMono = preferMono && (!doGain || std::fabs(active_.pan) < 0.001f);
     if (mainMono) {
         for (size_t i = 0; i < frames; ++i) {
@@ -826,179 +1050,296 @@ void ChannelDspChain::process(float* buf, size_t frames) {
         }
     }
 
+    // Gigathink Invention #2: L1-Resident Tiled SoA Stage-Decoupled DSP Micro-Pipeline (zero heap allocs!)
+    constexpr size_t kTile = 512;
+    alignas(32) float tileL[kTile];
+    alignas(32) float tileR[kTile];
+    alignas(32) float auxL1[kTile];
+    alignas(32) float auxR1[kTile];
+    alignas(32) float auxL2[kTile];
+    alignas(32) float auxR2[kTile];
+
     if (mainMono) {
-        for (size_t i = 0; i < frames; ++i) {
-            float m = buf[i * 2];
+        for (size_t base = 0; base < frames; base += kTile) {
+            const size_t n = std::min(kTile, frames - base);
+            float* io = buf + base * 2;
+            for (size_t i = 0; i < n; ++i) {
+                tileL[i] = io[i * 2];
+            }
 
-            // 3. Noise Gate (with hysteresis + hold)
+            // Stage 3: Noise Gate (tight branch-free per-stage loop)
             if (doGate) {
-                const float peak = std::fabs(m);
-                gateEnv_ = gateEnvCoeff * gateEnv_ + (1.0f - gateEnvCoeff) * peak;
-
-                bool open = (gateHoldSamples_ > 0);
-                if (gateEnv_ >= gateThreshLin) {
-                    open = true;
-                    gateHoldSamples_ = gateHoldMax;
-                } else if (gateEnv_ >= gateCloseThreshLin && gateHoldSamples_ > 0) {
-                    gateHoldSamples_ = gateHoldMax;
-                } else if (gateHoldSamples_ > 0) {
-                    --gateHoldSamples_;
+                float env = gateEnv_;
+                float gain = gateGain_;
+                int hold = gateHoldSamples_;
+                const float oneMinusEnv = 1.0f - gateEnvCoeff;
+                for (size_t i = 0; i < n; ++i) {
+                    const float peak = std::fabs(tileL[i]);
+                    env = gateEnvCoeff * env + oneMinusEnv * peak;
+                    bool open = (hold > 0);
+                    if (env >= gateThreshLin) {
+                        open = true;
+                        hold = gateHoldMax;
+                    } else if (env >= gateCloseThreshLin && hold > 0) {
+                        hold = gateHoldMax;
+                    } else if (hold > 0) {
+                        --hold;
+                    }
+                    const float target = open ? 1.0f : gateFloorLin;
+                    const float c = (target > gain) ? gateAtkCoeff : gateRelCoeff;
+                    gain = c * gain + (1.0f - c) * target;
+                    tileL[i] *= gain;
                 }
-
-                const float target = open ? 1.0f : gateFloorLin;
-                const float c = (target > gateGain_) ? gateAtkCoeff : gateRelCoeff;
-                gateGain_ = c * gateGain_ + (1.0f - c) * target;
-
-                m *= gateGain_;
+                gateEnv_ = env;
+                gateGain_ = gain;
+                gateHoldSamples_ = hold;
             } else {
                 gateGain_ = 1.0f;
             }
 
-            // 4. Pro 8-Band 64-bit Parametric EQ (hoisted active bands, mono)
-            for (int k = 0; k < activeEqCount; ++k) {
-                const int b = activeEqIdx[k];
-                eqFilters_[b].processMono(m);
-                if (activeEqDual[k]) {
-                    eqFiltersStage2_[b].processMono(m);
+            // Stage 4: Pro 8-Band 64-bit Parametric EQ (4-Wide AVX2 Diagonal-Wavefront Cascade!)
+            int s = 0;
+            for (; s + 4 <= eqStageCount; s += 4) {
+                processBiquadWavefront4Mono(eqStages[s], eqStages[s + 1], eqStages[s + 2], eqStages[s + 3], tileL, n);
+            }
+            for (; s < eqStageCount; ++s) {
+                BiquadFilter* f = eqStages[s];
+                double z1 = f->z1L, z2 = f->z2L;
+                const double b0 = f->b0, b1 = f->b1, b2 = f->b2, a1 = f->a1, a2 = f->a2;
+                for (size_t i = 0; i < n; ++i) {
+                    const double x = static_cast<double>(tileL[i]);
+                    const double y = b0 * x + z1;
+                    z1 = b1 * x - a1 * y + z2;
+                    z2 = b2 * x - a2 * y;
+                    tileL[i] = static_cast<float>(y);
                 }
+                f->z1L = z1; f->z2L = z2;
+                f->sanitizeState();
             }
 
-            // Feed demand-driven RTA spectrum post-EQ (zero cost when FX Rack closed!)
+            // Demand-driven RTA spectrum feed (post-EQ)
             if (doRta) {
-                rtaRing_[rtaWriteIdx_] = m;
-                rtaWriteIdx_ = (rtaWriteIdx_ + 1) & (kRtaFftSize - 1);
+                int w = rtaWriteIdx_;
+                for (size_t i = 0; i < n; ++i) {
+                    rtaRing_[w] = tileL[i];
+                    w = (w + 1) & (kRtaFftSize - 1);
+                }
+                rtaWriteIdx_ = w;
             }
 
-            // 5. Pro Relative-Sibilance Split-Band De-Esser (mono)
+            // Stage 5: Pro Relative-Sibilance Split-Band De-Esser (3-Way Parallel AVX2 Sidechain + Zero-Transcendental Dynamic EQ!)
             if (doDeEss) {
-                float sib = m;
-                deEssSib1_.processMono(sib);
-                deEssSib2_.processMono(sib);
-                const float sibPeak = std::fabs(sib);
+                // Parallel 3-biquad sidechain in ONE __m256d: [0]=Sib1(x[i]), [1]=Sib2(ySib1[i-1]), [2]=BodyLP(x[i]), [3]=0
+                if (n >= 2) {
+                    const double x0 = static_cast<double>(tileL[0]);
+                    double ySib1_0 = deEssSib1_.b0 * x0 + deEssSib1_.z1L;
+                    deEssSib1_.z1L = deEssSib1_.b1 * x0 - deEssSib1_.a1 * ySib1_0 + deEssSib1_.z2L;
+                    deEssSib1_.z2L = deEssSib1_.b2 * x0 - deEssSib1_.a2 * ySib1_0;
 
-                float body = m;
-                deEssBodyLP_.processMono(body);
-                const float bodyPeak = std::fabs(body);
+                    double yBody_0 = deEssBodyLP_.b0 * x0 + deEssBodyLP_.z1L;
+                    deEssBodyLP_.z1L = deEssBodyLP_.b1 * x0 - deEssBodyLP_.a1 * yBody_0 + deEssBodyLP_.z2L;
+                    deEssBodyLP_.z2L = deEssBodyLP_.b2 * x0 - deEssBodyLP_.a2 * yBody_0;
+                    auxL2[0] = static_cast<float>(yBody_0);
 
-                const float scC = (sibPeak > deEssSibEnv_) ? deEssAtk : deEssRel;
-                deEssSibEnv_ = scC * deEssSibEnv_ + (1.0f - scC) * sibPeak;
-                deEssBodyEnv_ = deEssBodyCoeff * deEssBodyEnv_ + (1.0f - deEssBodyCoeff) * bodyPeak;
+                    const __m256d vb0 = _mm256_set_pd(0.0, deEssBodyLP_.b0, deEssSib2_.b0, deEssSib1_.b0);
+                    const __m256d vb1 = _mm256_set_pd(0.0, deEssBodyLP_.b1, deEssSib2_.b1, deEssSib1_.b1);
+                    const __m256d vb2 = _mm256_set_pd(0.0, deEssBodyLP_.b2, deEssSib2_.b2, deEssSib1_.b2);
+                    const __m256d va1 = _mm256_set_pd(0.0, deEssBodyLP_.a1, deEssSib2_.a1, deEssSib1_.a1);
+                    const __m256d va2 = _mm256_set_pd(0.0, deEssBodyLP_.a2, deEssSib2_.a2, deEssSib1_.a2);
+                    __m256d vz1 = _mm256_set_pd(0.0, deEssBodyLP_.z1L, deEssSib2_.z1L, deEssSib1_.z1L);
+                    __m256d vz2 = _mm256_set_pd(0.0, deEssBodyLP_.z2L, deEssSib2_.z2L, deEssSib1_.z2L);
+                    double prevSib1 = ySib1_0;
+
+                    for (size_t i = 1; i < n; ++i) {
+                        const double xi = static_cast<double>(tileL[i]);
+                        const __m256d vx = _mm256_set_pd(0.0, xi, prevSib1, xi);
+                        const __m256d vOut = _mm256_fmadd_pd(vb0, vx, vz1);
+                        vz1 = _mm256_fmadd_pd(vb1, vx, _mm256_fnmadd_pd(va1, vOut, vz2));
+                        vz2 = _mm256_fnmadd_pd(va2, vOut, _mm256_mul_pd(vb2, vx));
+                        const __m128d lo = _mm256_castpd256_pd128(vOut);
+                        const __m128d hi = _mm256_extractf128_pd(vOut, 1);
+                        prevSib1 = _mm_cvtsd_f64(lo);
+                        auxL1[i - 1] = static_cast<float>(_mm_cvtsd_f64(_mm_unpackhi_pd(lo, lo)));
+                        auxL2[i] = static_cast<float>(_mm_cvtsd_f64(hi));
+                    }
+                    alignas(32) double z1A[4], z2A[4];
+                    _mm256_store_pd(z1A, vz1);
+                    _mm256_store_pd(z2A, vz2);
+                    deEssSib1_.z1L = z1A[0]; deEssSib1_.z2L = z2A[0];
+                    deEssSib2_.z1L = z1A[1]; deEssSib2_.z2L = z2A[1];
+                    deEssBodyLP_.z1L = z1A[2]; deEssBodyLP_.z2L = z2A[2];
+
+                    double ySib2Last = deEssSib2_.b0 * prevSib1 + deEssSib2_.z1L;
+                    deEssSib2_.z1L = deEssSib2_.b1 * prevSib1 - deEssSib2_.a1 * ySib2Last + deEssSib2_.z2L;
+                    deEssSib2_.z2L = deEssSib2_.b2 * prevSib1 - deEssSib2_.a2 * ySib2Last;
+                    auxL1[n - 1] = static_cast<float>(ySib2Last);
+                } else {
+                    for (size_t i = 0; i < n; ++i) {
+                        float sb = tileL[i]; deEssSib1_.processMono(sb); deEssSib2_.processMono(sb); auxL1[i] = sb;
+                        float bd = tileL[i]; deEssBodyLP_.processMono(bd); auxL2[i] = bd;
+                    }
+                }
+                deEssSib1_.sanitizeState(); deEssSib2_.sanitizeState(); deEssBodyLP_.sanitizeState();
 
                 if (deEssListen) {
-                    m = sib * 1.4f;
+                    for (size_t i = 0; i < n; ++i) tileL[i] = auxL1[i] * 1.4f;
                 } else {
-                    const float effThresh = std::max(deEssThreshLin, deEssBodyEnv_ * 0.22f);
-                    float targetGrDb = 0.0f;
-                    if (deEssSibEnv_ > effThresh) {
-                        const float overDb = fastLinToDb(deEssSibEnv_ / std::max(effThresh, kMinLinear));
-                        targetGrDb = -std::min(overDb * 0.78f, deEssMaxRangeDb);
-                    }
+                    float sibEnv = deEssSibEnv_;
+                    float bodyEnv = deEssBodyEnv_;
+                    float grDb = deEssGrDb_;
+                    float lastFiltDb = deEssLastFilterDb_;
+                    int updCnt = deEssUpdateCounter_;
+                    const float oneMinusBody = 1.0f - deEssBodyCoeff;
+                    for (size_t i = 0; i < n; ++i) {
+                        const float sibPeak = std::fabs(auxL1[i]);
+                        const float bodyPeak = std::fabs(auxL2[i]);
+                        const float scC = (sibPeak > sibEnv) ? deEssAtk : deEssRel;
+                        sibEnv = scC * sibEnv + (1.0f - scC) * sibPeak;
+                        bodyEnv = deEssBodyCoeff * bodyEnv + oneMinusBody * bodyPeak;
 
-                    const float grC = (targetGrDb < deEssGrDb_) ? deEssAtk : deEssRel;
-                    deEssGrDb_ = grC * deEssGrDb_ + (1.0f - grC) * targetGrDb;
-                    if (deEssGrDb_ < worstDeEssGr) worstDeEssGr = deEssGrDb_;
+                        const float effThresh = std::max(deEssThreshLin, bodyEnv * 0.22f);
+                        float targetGrDb = 0.0f;
+                        if (sibEnv > effThresh) {
+                            const float overDb = fastLinToDb(sibEnv / std::max(effThresh, kMinLinear));
+                            targetGrDb = -std::min(overDb * 0.78f, deEssMaxRangeDb);
+                        }
+                        const float grC = (targetGrDb < grDb) ? deEssAtk : deEssRel;
+                        grDb = grC * grDb + (1.0f - grC) * targetGrDb;
+                        if (grDb < worstDeEssGr) worstDeEssGr = grDb;
 
-                    if (deEssSplitBand) {
-                        if ((++deEssUpdateCounter_ & 15) == 0) {
-                            if (std::fabs(deEssGrDb_ - deEssLastFilterDb_) > 0.08f) {
-                                if (deEssGrDb_ > -0.05f) {
-                                    deEssDynFilter_.setBypass();
-                                    deEssLastFilterDb_ = 0.0f;
-                                } else {
-                                    deEssDynFilter_.setPeaking(sampleRate_, deEssFreqHz_, deEssGrDb_, deEssBandwidthQ_);
-                                    deEssLastFilterDb_ = deEssGrDb_;
+                        if (deEssSplitBand) {
+                            if ((++updCnt & 15) == 0) {
+                                if (std::fabs(grDb - lastFiltDb) > 0.08f) {
+                                    if (grDb > -0.05f) {
+                                        deEssDynFilter_.setBypass();
+                                        lastFiltDb = 0.0f;
+                                    } else {
+                                        setPeakingFastCached(deEssDynFilter_, deEssCosW_, deEssAlphaBase_, grDb);
+                                        lastFiltDb = grDb;
+                                    }
                                 }
                             }
+                            if (lastFiltDb < -0.05f) {
+                                deEssDynFilter_.processMono(tileL[i]);
+                            }
+                        } else if (grDb < -0.05f) {
+                            tileL[i] *= fastDbToLin(grDb);
                         }
-                        if (deEssLastFilterDb_ < -0.05f) {
-                            deEssDynFilter_.processMono(m);
-                        }
-                    } else if (deEssGrDb_ < -0.05f) {
-                        m *= fastDbToLin(deEssGrDb_);
                     }
+                    deEssSibEnv_ = sibEnv;
+                    deEssBodyEnv_ = bodyEnv;
+                    deEssGrDb_ = grDb;
+                    deEssLastFilterDb_ = lastFiltDb;
+                    deEssUpdateCounter_ = updCnt;
+                    deEssDynFilter_.sanitizeState();
                 }
             } else {
                 deEssGrDb_ = 0.0f;
             }
 
-            // 6. Pro Broadcast Compressor (mono)
+            // Stage 6: Pro Broadcast Compressor (tight decoupled SC HPF + envelope + lookahead!)
             if (doComp) {
-                float sc = m;
+                const float* scSrc = tileL;
                 if (compUseScHpf) {
-                    compScHpf_.processMono(sc);
-                }
-                const float scPeak = std::fabs(sc);
-                const float scEnergy = sc * sc;
-                compRmsSq_ = compRmsCoeff * compRmsSq_ + (1.0f - compRmsCoeff) * scEnergy;
-                const float detLin = 0.70f * std::sqrt(std::max(compRmsSq_, 1e-12f)) + 0.30f * scPeak;
-                const float inDb = fastLinToDb(detLin);
-                if (inDb > peakCompInDb) peakCompInDb = inDb;
-
-                float desiredGrDb = 0.0f;
-                const float over = inDb - compThresh;
-                if (compKnee > 0.01f && over > -compHalfKnee && over < compHalfKnee) {
-                    const float x = over + compHalfKnee;
-                    desiredGrDb = -compSlope * (x * x) * compInvTwoKnee;
-                } else if (over >= compHalfKnee) {
-                    desiredGrDb = -compSlope * over;
+                    double z1 = compScHpf_.z1L, z2 = compScHpf_.z2L;
+                    const double b0 = compScHpf_.b0, b1 = compScHpf_.b1, b2 = compScHpf_.b2, a1 = compScHpf_.a1, a2 = compScHpf_.a2;
+                    for (size_t i = 0; i < n; ++i) {
+                        const double x = static_cast<double>(tileL[i]);
+                        const double y = b0 * x + z1;
+                        z1 = b1 * x - a1 * y + z2;
+                        z2 = b2 * x - a2 * y;
+                        auxL1[i] = static_cast<float>(y);
+                    }
+                    compScHpf_.z1L = z1; compScHpf_.z2L = z2;
+                    compScHpf_.sanitizeState();
+                    scSrc = auxL1;
                 }
 
-                const float relCoeff = (compGrSmoothDb_ < -6.0f && desiredGrDb > compGrSmoothDb_ + 3.0f)
-                    ? compFastRelCoeff
-                    : compRelCoeff;
-                const float c = (desiredGrDb < compGrSmoothDb_) ? compAtkCoeff : relCoeff;
-                compGrSmoothDb_ = c * compGrSmoothDb_ + (1.0f - c) * desiredGrDb;
-                if (compGrSmoothDb_ < worstCompGr) worstCompGr = compGrSmoothDb_;
+                float rmsSq = compRmsSq_;
+                float grSmooth = compGrSmoothDb_;
+                int wIdx = compDelayWriteIdx_;
+                const float oneMinusRms = 1.0f - compRmsCoeff;
+                const float dryWeight = 1.0f - compMix;
+                for (size_t i = 0; i < n; ++i) {
+                    const float sc = scSrc[i];
+                    const float scPeak = std::fabs(sc);
+                    rmsSq = compRmsCoeff * rmsSq + oneMinusRms * (sc * sc);
+                    const float detLin = 0.70f * std::sqrt(std::max(rmsSq, 1e-12f)) + 0.30f * scPeak;
+                    const float inDb = fastLinToDb(detLin);
+                    if (inDb > peakCompInDb) peakCompInDb = inDb;
 
-                float dryM = m;
-                if (compLa > 0) {
-                    compDelayL_[compDelayWriteIdx_] = m;
-                    compDelayR_[compDelayWriteIdx_] = m;
-                    const int readIdx = (compDelayWriteIdx_ + kMaxLookaheadSamples - compLa) & (kMaxLookaheadSamples - 1);
-                    dryM = compDelayL_[readIdx];
-                    compDelayWriteIdx_ = (compDelayWriteIdx_ + 1) & (kMaxLookaheadSamples - 1);
+                    float desiredGrDb = 0.0f;
+                    const float over = inDb - compThresh;
+                    if (compKnee > 0.01f && over > -compHalfKnee && over < compHalfKnee) {
+                        const float x = over + compHalfKnee;
+                        desiredGrDb = -compSlope * (x * x) * compInvTwoKnee;
+                    } else if (over >= compHalfKnee) {
+                        desiredGrDb = -compSlope * over;
+                    }
+
+                    const float relCoeff = (grSmooth < -6.0f && desiredGrDb > grSmooth + 3.0f) ? compFastRelCoeff : compRelCoeff;
+                    const float c = (desiredGrDb < grSmooth) ? compAtkCoeff : relCoeff;
+                    grSmooth = c * grSmooth + (1.0f - c) * desiredGrDb;
+                    if (grSmooth < worstCompGr) worstCompGr = grSmooth;
+
+                    float dryM = tileL[i];
+                    if (compLa > 0) {
+                        compDelayL_[wIdx] = dryM;
+                        compDelayR_[wIdx] = dryM;
+                        const int rIdx = (wIdx + kMaxLookaheadSamples - compLa) & (kMaxLookaheadSamples - 1);
+                        dryM = compDelayL_[rIdx];
+                        wIdx = (wIdx + 1) & (kMaxLookaheadSamples - 1);
+                    }
+                    const float g = (grSmooth < -0.001f ? fastDbToLin(grSmooth) : 1.0f) * compMakeupLin;
+                    tileL[i] = dryM * (dryWeight + g * compMix);
                 }
-
-                const float g = (compGrSmoothDb_ < -0.001f ? fastDbToLin(compGrSmoothDb_) : 1.0f) * compMakeupLin;
-                m = dryM * ((1.0f - compMix) + g * compMix);
+                compRmsSq_ = rmsSq;
+                compGrSmoothDb_ = grSmooth;
+                compDelayWriteIdx_ = wIdx;
             } else {
                 compGrSmoothDb_ = 0.0f;
             }
 
-            // 7. True 1.5 ms Lookahead Brickwall Limiter (Clipguard — smooth gain anticipation, zero flat-top clipping!)
+            // Stage 7: True 1.5 ms Lookahead Brickwall Limiter (Clipguard)
             if (doLimiter) {
-                limDelayL_[limWriteIdx_] = m;
-                limDelayR_[limWriteIdx_] = m;
-                const int readIdx = (limWriteIdx_ + kLimRingSize - limLa) & (kLimRingSize - 1);
-                const float dM = limDelayL_[readIdx];
-                limWriteIdx_ = (limWriteIdx_ + 1) & (kLimRingSize - 1);
+                float lg = limiterGain_;
+                int wIdx = limWriteIdx_;
+                for (size_t i = 0; i < n; ++i) {
+                    const float m = tileL[i];
+                    limDelayL_[wIdx] = m;
+                    limDelayR_[wIdx] = m;
+                    const int rIdx = (wIdx + kLimRingSize - limLa) & (kLimRingSize - 1);
+                    const float dM = limDelayL_[rIdx];
+                    wIdx = (wIdx + 1) & (kLimRingSize - 1);
 
-                const float windowPeak = updateLimiterWindowPeak(std::fabs(m));
-                const float desiredGain = (windowPeak > limCeiling) ? (limCeiling / windowPeak) : 1.0f;
-                const float lc = (desiredGain < limiterGain_) ? limAtkCoeff : limRelCoeff;
-                limiterGain_ = lc * limiterGain_ + (1.0f - lc) * desiredGain;
+                    const float windowPeak = updateLimiterWindowPeak(std::fabs(m));
+                    const float desiredGain = (windowPeak > limCeiling) ? (limCeiling / windowPeak) : 1.0f;
+                    const float lc = (desiredGain < lg) ? limAtkCoeff : limRelCoeff;
+                    lg = lc * lg + (1.0f - lc) * desiredGain;
 
-                m = softCeilingGuard(dM * limiterGain_, limCeiling);
-
-                if (limiterGain_ < 0.999f) {
-                    const float lgr = fastLinToDb(limiterGain_);
-                    if (lgr < worstLimGr) worstLimGr = lgr;
+                    tileL[i] = softCeilingGuard(dM * lg, limCeiling);
+                    if (lg < 0.999f) {
+                        const float lgr = fastLinToDb(lg);
+                        if (lgr < worstLimGr) worstLimGr = lgr;
+                    }
                 }
+                limiterGain_ = lg;
+                limWriteIdx_ = wIdx;
             } else {
                 limiterGain_ = 1.0f;
             }
 
-            if (std::fabs(m) >= 0.995f) clipped = true;
-            buf[i * 2] = m;
-            buf[i * 2 + 1] = m;
+            // Re-interleave L -> [L, L] + clip check
+            for (size_t i = 0; i < n; ++i) {
+                const float m = tileL[i];
+                if (std::fabs(m) >= 0.995f) clipped = true;
+                io[i * 2] = m;
+                io[i * 2 + 1] = m;
+            }
         }
 
         // Keep Right biquad states synced so any future stereo transition (e.g. panning) is click-free
-        for (int k = 0; k < activeEqCount; ++k) {
-            const int b = activeEqIdx[k];
-            eqFilters_[b].syncRightFromLeft();
-            if (activeEqDual[k]) eqFiltersStage2_[b].syncRightFromLeft();
-        }
+        for (int s = 0; s < eqStageCount; ++s) eqStages[s]->syncRightFromLeft();
         if (doDeEss) {
             deEssSib1_.syncRightFromLeft();
             deEssSib2_.syncRightFromLeft();
@@ -1009,196 +1350,235 @@ void ChannelDspChain::process(float* buf, size_t frames) {
             compScHpf_.syncRightFromLeft();
         }
     } else {
-    for (size_t i = 0; i < frames; ++i) {
-        float l = buf[i * 2];
-        float r = buf[i * 2 + 1];
-
-        // 3. Noise Gate (with hysteresis + hold)
-        if (doGate) {
-            const float peak = std::max(std::fabs(l), std::fabs(r));
-            gateEnv_ = gateEnvCoeff * gateEnv_ + (1.0f - gateEnvCoeff) * peak;
-
-            bool open = (gateHoldSamples_ > 0);
-            if (gateEnv_ >= gateThreshLin) {
-                open = true;
-                gateHoldSamples_ = gateHoldMax;
-            } else if (gateEnv_ >= gateCloseThreshLin && gateHoldSamples_ > 0) {
-                gateHoldSamples_ = gateHoldMax;
-            } else if (gateHoldSamples_ > 0) {
-                --gateHoldSamples_;
+        for (size_t base = 0; base < frames; base += kTile) {
+            const size_t n = std::min(kTile, frames - base);
+            float* io = buf + base * 2;
+            for (size_t i = 0; i < n; ++i) {
+                tileL[i] = io[i * 2];
+                tileR[i] = io[i * 2 + 1];
             }
 
-            const float target = open ? 1.0f : gateFloorLin;
-            const float c = (target > gateGain_) ? gateAtkCoeff : gateRelCoeff;
-            gateGain_ = c * gateGain_ + (1.0f - c) * target;
-
-            l *= gateGain_;
-            r *= gateGain_;
-        } else {
-            gateGain_ = 1.0f;
-        }
-
-        // 4. Pro 8-Band 64-bit Parametric EQ (hoisted active bands)
-        for (int k = 0; k < activeEqCount; ++k) {
-            const int b = activeEqIdx[k];
-            eqFilters_[b].processStereo(l, r);
-            if (activeEqDual[k]) {
-                eqFiltersStage2_[b].processStereo(l, r);
-            }
-        }
-
-        // Feed demand-driven RTA spectrum post-EQ (zero cost when FX Rack closed!)
-        if (doRta) {
-            rtaRing_[rtaWriteIdx_] = 0.5f * (l + r);
-            rtaWriteIdx_ = (rtaWriteIdx_ + 1) & (kRtaFftSize - 1);
-        }
-
-        // 5. Pro Relative-Sibilance Split-Band De-Esser (before Compressor so comp doesn't amplify harsh "S"!)
-        if (doDeEss) {
-            float sibL = l, sibR = r;
-            deEssSib1_.processStereo(sibL, sibR);
-            deEssSib2_.processStereo(sibL, sibR);
-            const float sibPeak = std::max(std::fabs(sibL), std::fabs(sibR));
-
-            float bodyL = l, bodyR = r;
-            deEssBodyLP_.processStereo(bodyL, bodyR);
-            const float bodyPeak = std::max(std::fabs(bodyL), std::fabs(bodyR));
-
-            const float scC = (sibPeak > deEssSibEnv_) ? deEssAtk : deEssRel;
-            deEssSibEnv_ = scC * deEssSibEnv_ + (1.0f - scC) * sibPeak;
-            deEssBodyEnv_ = deEssBodyCoeff * deEssBodyEnv_ + (1.0f - deEssBodyCoeff) * bodyPeak;
-
-            if (deEssListen) {
-                // Audition mode: listen strictly to detected sibilance band while sweeping Freq/Q!
-                l = sibL * 1.4f;
-                r = sibR * 1.4f;
-            } else {
-                // True relative sibilance detector:
-                // Only triggers when sibilant energy exceeds BOTH absolute threshold AND vocal body ratio
-                const float effThresh = std::max(deEssThreshLin, deEssBodyEnv_ * 0.22f);
-                float targetGrDb = 0.0f;
-                if (deEssSibEnv_ > effThresh) {
-                    const float overDb = fastLinToDb(deEssSibEnv_ / std::max(effThresh, kMinLinear));
-                    // Smooth 3.5:1 knee curve capped at deEssMaxRangeDb
-                    targetGrDb = -std::min(overDb * 0.78f, deEssMaxRangeDb);
+            // Stage 3: Noise Gate (Stereo)
+            if (doGate) {
+                float env = gateEnv_;
+                float gain = gateGain_;
+                int hold = gateHoldSamples_;
+                const float oneMinusEnv = 1.0f - gateEnvCoeff;
+                for (size_t i = 0; i < n; ++i) {
+                    const float peak = std::max(std::fabs(tileL[i]), std::fabs(tileR[i]));
+                    env = gateEnvCoeff * env + oneMinusEnv * peak;
+                    bool open = (hold > 0);
+                    if (env >= gateThreshLin) {
+                        open = true;
+                        hold = gateHoldMax;
+                    } else if (env >= gateCloseThreshLin && hold > 0) {
+                        hold = gateHoldMax;
+                    } else if (hold > 0) {
+                        --hold;
+                    }
+                    const float target = open ? 1.0f : gateFloorLin;
+                    const float c = (target > gain) ? gateAtkCoeff : gateRelCoeff;
+                    gain = c * gain + (1.0f - c) * target;
+                    tileL[i] *= gain;
+                    tileR[i] *= gain;
                 }
+                gateEnv_ = env;
+                gateGain_ = gain;
+                gateHoldSamples_ = hold;
+            } else {
+                gateGain_ = 1.0f;
+            }
 
-                const float grC = (targetGrDb < deEssGrDb_) ? deEssAtk : deEssRel;
-                deEssGrDb_ = grC * deEssGrDb_ + (1.0f - grC) * targetGrDb;
+            // Stage 4: Pro 8-Band 64-bit Parametric EQ (4-Wide AVX2 2-Stage Stereo Wavefront Cascade!)
+            int s = 0;
+            for (; s + 2 <= eqStageCount; s += 2) {
+                processBiquadWavefront2Stereo(eqStages[s], eqStages[s + 1], tileL, tileR, n);
+            }
+            if (s < eqStageCount) {
+                processBiquad1Stereo(eqStages[s], tileL, tileR, n);
+            }
 
-                if (deEssGrDb_ < worstDeEssGr) worstDeEssGr = deEssGrDb_;
+            // Demand-driven RTA spectrum feed (post-EQ)
+            if (doRta) {
+                int w = rtaWriteIdx_;
+                for (size_t i = 0; i < n; ++i) {
+                    rtaRing_[w] = 0.5f * (tileL[i] + tileR[i]);
+                    w = (w + 1) & (kRtaFftSize - 1);
+                }
+                rtaWriteIdx_ = w;
+            }
 
-                if (deEssSplitBand) {
-                    // Zero-phase-artifact Dynamic Peaking Biquad cut (updated every 16 samples = 0.33 ms)
-                    if ((++deEssUpdateCounter_ & 15) == 0) {
-                        if (std::fabs(deEssGrDb_ - deEssLastFilterDb_) > 0.08f) {
-                            if (deEssGrDb_ > -0.05f) {
-                                deEssDynFilter_.setBypass();
-                                deEssLastFilterDb_ = 0.0f;
-                            } else {
-                                deEssDynFilter_.setPeaking(sampleRate_, deEssFreqHz_, deEssGrDb_, deEssBandwidthQ_);
-                                deEssLastFilterDb_ = deEssGrDb_;
+            // Stage 5: Pro Relative-Sibilance Split-Band De-Esser (AVX2 2-Stage Wavefront Sib + SSE2 Body + Zero-Transcendental EQ!)
+            if (doDeEss) {
+                std::memcpy(auxL1, tileL, n * sizeof(float));
+                std::memcpy(auxR1, tileR, n * sizeof(float));
+                processBiquadWavefront2Stereo(&deEssSib1_, &deEssSib2_, auxL1, auxR1, n);
+
+                if (deEssListen) {
+                    for (size_t i = 0; i < n; ++i) {
+                        tileL[i] = auxL1[i] * 1.4f;
+                        tileR[i] = auxR1[i] * 1.4f;
+                    }
+                } else {
+                    std::memcpy(auxL2, tileL, n * sizeof(float));
+                    std::memcpy(auxR2, tileR, n * sizeof(float));
+                    processBiquad1Stereo(&deEssBodyLP_, auxL2, auxR2, n);
+
+                    float sibEnv = deEssSibEnv_;
+                    float bodyEnv = deEssBodyEnv_;
+                    float grDb = deEssGrDb_;
+                    float lastFiltDb = deEssLastFilterDb_;
+                    int updCnt = deEssUpdateCounter_;
+                    const float oneMinusBody = 1.0f - deEssBodyCoeff;
+                    for (size_t i = 0; i < n; ++i) {
+                        const float sibPeak = std::max(std::fabs(auxL1[i]), std::fabs(auxR1[i]));
+                        const float bodyPeak = std::max(std::fabs(auxL2[i]), std::fabs(auxR2[i]));
+                        const float scC = (sibPeak > sibEnv) ? deEssAtk : deEssRel;
+                        sibEnv = scC * sibEnv + (1.0f - scC) * sibPeak;
+                        bodyEnv = deEssBodyCoeff * bodyEnv + oneMinusBody * bodyPeak;
+
+                        const float effThresh = std::max(deEssThreshLin, bodyEnv * 0.22f);
+                        float targetGrDb = 0.0f;
+                        if (sibEnv > effThresh) {
+                            const float overDb = fastLinToDb(sibEnv / std::max(effThresh, kMinLinear));
+                            targetGrDb = -std::min(overDb * 0.78f, deEssMaxRangeDb);
+                        }
+                        const float grC = (targetGrDb < grDb) ? deEssAtk : deEssRel;
+                        grDb = grC * grDb + (1.0f - grC) * targetGrDb;
+                        if (grDb < worstDeEssGr) worstDeEssGr = grDb;
+
+                        if (deEssSplitBand) {
+                            if ((++updCnt & 15) == 0) {
+                                if (std::fabs(grDb - lastFiltDb) > 0.08f) {
+                                    if (grDb > -0.05f) {
+                                        deEssDynFilter_.setBypass();
+                                        lastFiltDb = 0.0f;
+                                    } else {
+                                        setPeakingFastCached(deEssDynFilter_, deEssCosW_, deEssAlphaBase_, grDb);
+                                        lastFiltDb = grDb;
+                                    }
+                                }
                             }
+                            if (lastFiltDb < -0.05f) {
+                                deEssDynFilter_.processStereo(tileL[i], tileR[i]);
+                            }
+                        } else if (grDb < -0.05f) {
+                            const float g = fastDbToLin(grDb);
+                            tileL[i] *= g;
+                            tileR[i] *= g;
                         }
                     }
-                    if (deEssLastFilterDb_ < -0.05f) {
-                        deEssDynFilter_.processStereo(l, r);
-                    }
-                } else if (deEssGrDb_ < -0.05f) {
-                    // Wideband smooth de-essing mode
-                    const float g = fastDbToLin(deEssGrDb_);
-                    l *= g;
-                    r *= g;
+                    deEssSibEnv_ = sibEnv;
+                    deEssBodyEnv_ = bodyEnv;
+                    deEssGrDb_ = grDb;
+                    deEssLastFilterDb_ = lastFiltDb;
+                    deEssUpdateCounter_ = updCnt;
+                    deEssDynFilter_.sanitizeState();
                 }
+            } else {
+                deEssGrDb_ = 0.0f;
             }
-        } else {
-            deEssGrDb_ = 0.0f;
+
+            // Stage 6: Pro Broadcast Compressor (Stereo)
+            if (doComp) {
+                const float* scSrcL = tileL;
+                const float* scSrcR = tileR;
+                if (compUseScHpf) {
+                    std::memcpy(auxL1, tileL, n * sizeof(float));
+                    std::memcpy(auxR1, tileR, n * sizeof(float));
+                    processBiquad1Stereo(&compScHpf_, auxL1, auxR1, n);
+                    scSrcL = auxL1;
+                    scSrcR = auxR1;
+                }
+
+                float rmsSq = compRmsSq_;
+                float grSmooth = compGrSmoothDb_;
+                int wIdx = compDelayWriteIdx_;
+                const float oneMinusRms = 1.0f - compRmsCoeff;
+                const float dryWeight = 1.0f - compMix;
+                for (size_t i = 0; i < n; ++i) {
+                    const float scL = scSrcL[i], scR = scSrcR[i];
+                    const float scPeak = std::max(std::fabs(scL), std::fabs(scR));
+                    const float scEnergy = 0.5f * (scL * scL + scR * scR);
+                    rmsSq = compRmsCoeff * rmsSq + oneMinusRms * scEnergy;
+                    const float detLin = 0.70f * std::sqrt(std::max(rmsSq, 1e-12f)) + 0.30f * scPeak;
+                    const float inDb = fastLinToDb(detLin);
+                    if (inDb > peakCompInDb) peakCompInDb = inDb;
+
+                    float desiredGrDb = 0.0f;
+                    const float over = inDb - compThresh;
+                    if (compKnee > 0.01f && over > -compHalfKnee && over < compHalfKnee) {
+                        const float x = over + compHalfKnee;
+                        desiredGrDb = -compSlope * (x * x) * compInvTwoKnee;
+                    } else if (over >= compHalfKnee) {
+                        desiredGrDb = -compSlope * over;
+                    }
+
+                    const float relCoeff = (grSmooth < -6.0f && desiredGrDb > grSmooth + 3.0f) ? compFastRelCoeff : compRelCoeff;
+                    const float c = (desiredGrDb < grSmooth) ? compAtkCoeff : relCoeff;
+                    grSmooth = c * grSmooth + (1.0f - c) * desiredGrDb;
+                    if (grSmooth < worstCompGr) worstCompGr = grSmooth;
+
+                    float dryL = tileL[i], dryR = tileR[i];
+                    if (compLa > 0) {
+                        compDelayL_[wIdx] = dryL;
+                        compDelayR_[wIdx] = dryR;
+                        const int rIdx = (wIdx + kMaxLookaheadSamples - compLa) & (kMaxLookaheadSamples - 1);
+                        dryL = compDelayL_[rIdx];
+                        dryR = compDelayR_[rIdx];
+                        wIdx = (wIdx + 1) & (kMaxLookaheadSamples - 1);
+                    }
+                    const float g = (grSmooth < -0.001f ? fastDbToLin(grSmooth) : 1.0f) * compMakeupLin;
+                    const float eff = dryWeight + g * compMix;
+                    tileL[i] = dryL * eff;
+                    tileR[i] = dryR * eff;
+                }
+                compRmsSq_ = rmsSq;
+                compGrSmoothDb_ = grSmooth;
+                compDelayWriteIdx_ = wIdx;
+            } else {
+                compGrSmoothDb_ = 0.0f;
+            }
+
+            // Stage 7: True 1.5 ms Lookahead Brickwall Limiter (Clipguard)
+            if (doLimiter) {
+                float lg = limiterGain_;
+                int wIdx = limWriteIdx_;
+                for (size_t i = 0; i < n; ++i) {
+                    const float l = tileL[i], r = tileR[i];
+                    limDelayL_[wIdx] = l;
+                    limDelayR_[wIdx] = r;
+                    const int rIdx = (wIdx + kLimRingSize - limLa) & (kLimRingSize - 1);
+                    const float dL = limDelayL_[rIdx];
+                    const float dR = limDelayR_[rIdx];
+                    wIdx = (wIdx + 1) & (kLimRingSize - 1);
+
+                    const float windowPeak = updateLimiterWindowPeak(std::max(std::fabs(l), std::fabs(r)));
+                    const float desiredGain = (windowPeak > limCeiling) ? (limCeiling / windowPeak) : 1.0f;
+                    const float lc = (desiredGain < lg) ? limAtkCoeff : limRelCoeff;
+                    lg = lc * lg + (1.0f - lc) * desiredGain;
+
+                    tileL[i] = softCeilingGuard(dL * lg, limCeiling);
+                    tileR[i] = softCeilingGuard(dR * lg, limCeiling);
+                    if (lg < 0.999f) {
+                        const float lgr = fastLinToDb(lg);
+                        if (lgr < worstLimGr) worstLimGr = lgr;
+                    }
+                }
+                limiterGain_ = lg;
+                limWriteIdx_ = wIdx;
+            } else {
+                limiterGain_ = 1.0f;
+            }
+
+            // Re-interleave + clip check
+            for (size_t i = 0; i < n; ++i) {
+                const float l = tileL[i], r = tileR[i];
+                if (std::fabs(l) >= 0.995f || std::fabs(r) >= 0.995f) clipped = true;
+                io[i * 2] = l;
+                io[i * 2 + 1] = r;
+            }
         }
-
-        // 6. Pro Broadcast Compressor (SC HPF + RMS/Peak Hybrid + Program Release + Lookahead + Parallel Mix)
-        if (doComp) {
-            // Sidechain path (HPF protects against plosives triggering vocal pumping)
-            float scL = l, scR = r;
-            if (compUseScHpf) {
-                compScHpf_.processStereo(scL, scR);
-            }
-            const float scPeak = std::max(std::fabs(scL), std::fabs(scR));
-            const float scEnergy = 0.5f * (scL * scL + scR * scR);
-            compRmsSq_ = compRmsCoeff * compRmsSq_ + (1.0f - compRmsCoeff) * scEnergy;
-            // Hybrid RMS (70%) + Peak (30%) for warm broadcast body + crisp shout control
-            const float detLin = 0.70f * std::sqrt(std::max(compRmsSq_, 1e-12f)) + 0.30f * scPeak;
-            const float inDb = fastLinToDb(detLin);
-            if (inDb > peakCompInDb) peakCompInDb = inDb;
-
-            // Compute desired static transfer-curve GR (soft knee)
-            float desiredGrDb = 0.0f;
-            const float over = inDb - compThresh;
-            if (compKnee > 0.01f && over > -compHalfKnee && over < compHalfKnee) {
-                const float x = over + compHalfKnee;
-                desiredGrDb = -compSlope * (x * x) * compInvTwoKnee;
-            } else if (over >= compHalfKnee) {
-                desiredGrDb = -compSlope * over;
-            }
-
-            // Program-dependent release (faster recovery on sudden transient spikes, musical base release on sustain)
-            const float relCoeff = (compGrSmoothDb_ < -6.0f && desiredGrDb > compGrSmoothDb_ + 3.0f)
-                ? compFastRelCoeff
-                : compRelCoeff;
-            const float c = (desiredGrDb < compGrSmoothDb_) ? compAtkCoeff : relCoeff;
-            compGrSmoothDb_ = c * compGrSmoothDb_ + (1.0f - c) * desiredGrDb;
-            if (compGrSmoothDb_ < worstCompGr) worstCompGr = compGrSmoothDb_;
-
-            // Phase-aligned lookahead delay line
-            float dryL = l, dryR = r;
-            if (compLa > 0) {
-                compDelayL_[compDelayWriteIdx_] = l;
-                compDelayR_[compDelayWriteIdx_] = r;
-                const int readIdx = (compDelayWriteIdx_ + kMaxLookaheadSamples - compLa) & (kMaxLookaheadSamples - 1);
-                dryL = compDelayL_[readIdx];
-                dryR = compDelayR_[readIdx];
-                compDelayWriteIdx_ = (compDelayWriteIdx_ + 1) & (kMaxLookaheadSamples - 1);
-            }
-
-            const float g = (compGrSmoothDb_ < -0.001f ? fastDbToLin(compGrSmoothDb_) : 1.0f) * compMakeupLin;
-            const float wetL = dryL * g;
-            const float wetR = dryR * g;
-            // Phase-aligned parallel compression mix
-            l = dryL * (1.0f - compMix) + wetL * compMix;
-            r = dryR * (1.0f - compMix) + wetR * compMix;
-        } else {
-            compGrSmoothDb_ = 0.0f;
-        }
-
-        // 7. True 1.5 ms Lookahead Brickwall Limiter (Clipguard — smooth gain anticipation, zero flat-top clipping!)
-        if (doLimiter) {
-            limDelayL_[limWriteIdx_] = l;
-            limDelayR_[limWriteIdx_] = r;
-            const int readIdx = (limWriteIdx_ + kLimRingSize - limLa) & (kLimRingSize - 1);
-            const float dL = limDelayL_[readIdx];
-            const float dR = limDelayR_[readIdx];
-            limWriteIdx_ = (limWriteIdx_ + 1) & (kLimRingSize - 1);
-
-            const float windowPeak = updateLimiterWindowPeak(std::max(std::fabs(l), std::fabs(r)));
-            const float desiredGain = (windowPeak > limCeiling) ? (limCeiling / windowPeak) : 1.0f;
-            const float lc = (desiredGain < limiterGain_) ? limAtkCoeff : limRelCoeff;
-            limiterGain_ = lc * limiterGain_ + (1.0f - lc) * desiredGain;
-
-            l = softCeilingGuard(dL * limiterGain_, limCeiling);
-            r = softCeilingGuard(dR * limiterGain_, limCeiling);
-
-            if (limiterGain_ < 0.999f) {
-                const float lgr = fastLinToDb(limiterGain_);
-                if (lgr < worstLimGr) worstLimGr = lgr;
-            }
-        } else {
-            limiterGain_ = 1.0f;
-        }
-
-        if (std::fabs(l) >= 0.995f || std::fabs(r) >= 0.995f) clipped = true;
-
-        buf[i * 2] = l;
-        buf[i * 2 + 1] = r;
-    }
     }
 
     if (doRta && ++rtaBlockDecim_ >= 3) {

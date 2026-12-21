@@ -69,17 +69,20 @@ void WasapiRenderStream::writeToDeviceFormat(
         const size_t totalFloats = frames * 2;
         const __m256 vMin = _mm256_set1_ps(-1.0f);
         const __m256 vMax = _mm256_set1_ps(1.0f);
+        const __m256i expMask = _mm256_set1_epi32(0x7F800000);
         size_t i = 0;
         for (; i + 8 <= totalFloats; i += 8) {
-            __m256 v = _mm256_loadu_ps(stereoIn + i);
-            __m256 validMask = _mm256_cmp_ps(v, v, _CMP_ORD_Q);
-            v = _mm256_and_ps(v, validMask);
+            __m256i vi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(stereoIn + i));
+            __m256i nonFin = _mm256_cmpeq_epi32(_mm256_and_si256(vi, expMask), expMask);
+            __m256 v = _mm256_castsi256_ps(_mm256_andnot_si256(nonFin, vi));
             v = _mm256_max_ps(vMin, _mm256_min_ps(vMax, v));
             _mm256_storeu_ps(dst + i, v);
         }
         for (; i < totalFloats; ++i) {
             float s = stereoIn[i];
-            dst[i] = std::isfinite(s) ? std::clamp(s, -1.0f, 1.0f) : 0.0f;
+            uint32_t bits;
+            std::memcpy(&bits, &s, sizeof(bits));
+            dst[i] = ((bits & 0x7F800000u) != 0x7F800000u) ? std::clamp(s, -1.0f, 1.0f) : 0.0f;
         }
         return;
     }

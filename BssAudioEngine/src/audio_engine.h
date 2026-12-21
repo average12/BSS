@@ -171,9 +171,32 @@ private:
         return (static_cast<uint64_t>(static_cast<uint32_t>(chId)) << 32) | static_cast<uint32_t>(mixId);
     }
 
+    struct CompiledCellRef {
+        ChannelNode* ch = nullptr;
+        MatrixCellState* cell = nullptr;
+    };
+    struct CompiledMixPlan {
+        MixNode* mix = nullptr;
+        std::vector<CompiledCellRef> cells;
+        std::vector<std::vector<float>*> outputAccumBufs;
+    };
+    struct CompiledRenderPlan {
+        WasapiRenderStream* stream = nullptr;
+        std::vector<float>* accumBuf = nullptr;
+    };
+    struct CompiledPlan {
+        std::vector<ChannelNode*> channels;
+        std::vector<CompiledMixPlan> mixes;
+        std::vector<std::vector<float>*> allAccumBufs;
+        MixNode* monitorMix = nullptr;
+        std::vector<float>* monitorAccumBuf = nullptr;
+        std::vector<CompiledRenderPlan> renders;
+    };
+
     void mixerThreadMain();
     void discoveryThreadMain();
     void syncRenderStreamsLocked(std::vector<std::unique_ptr<WasapiRenderStream>>& outStale);
+    void rebuildCompiledPlanLocked();
     void processAudioBlock(size_t frames);
 
     int32_t sampleRate_ = 48000;
@@ -209,6 +232,7 @@ private:
     // Shared render streams keyed by Windows endpoint device ID
     std::unordered_map<std::wstring, std::unique_ptr<WasapiRenderStream>> renderStreams_;
     std::unordered_map<std::wstring, std::vector<float>> deviceAccumBuffers_;
+    CompiledPlan compiledPlan_;
     std::vector<float> tmpCapBuf_;
 
     // Cached session snapshot for fast UI polling

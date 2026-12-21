@@ -1,15 +1,17 @@
-use crate::config::ChannelModel;
 use crate::controller::AudioController;
 use crate::icons::{draw_icon, Icon};
 use crate::theme::*;
 use crate::views::TextureCache;
 use egui::{pos2, vec2, Align, Color32, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct MixerViewState {
     pub output_popover_open: bool,
     pub mix_popover_open: bool,
     pub show_hidden_devices_in_pop: bool,
+    // Reused O(1) cell lookup cache across frames (zero per-frame HashMap heap allocs!)
+    cell_cache: HashMap<(i32, i32), (bool, f32, bool)>,
 }
 
 pub enum MixerAction {
@@ -509,13 +511,25 @@ pub fn render_mixer_view(
         ui.add_space(10.0);
     }
 
-    // 2. Fluid Full-Screen Matrix Grid (Channels x Mixes)
+    // 2. Fluid Full-Screen Matrix Grid (Channels x Mixes) — ZERO per-frame deep clones, O(1) cell index!
     let shrunk = ctrl.config.settings.shrink_mixes_view;
     let max_vol = if ctrl.config.settings.allow_volume_boost { 1.5 } else { 1.0 };
-    let mixes_snapshot = ctrl.config.mixes.clone();
-    let channels_snapshot = ctrl.config.channels.clone();
-    let mix_count = mixes_snapshot.len().max(1);
-    let ch_count = channels_snapshot.len().max(1);
+    let mix_count = ctrl.config.mixes.len().max(1);
+    let ch_count = ctrl.config.channels.len().max(1);
+
+    // Populate reused O(1) matrix cell cache (zero heap allocations after first frame!)
+    state.cell_cache.clear();
+    for cell in &ctrl.config.cells {
+        state.cell_cache.insert((cell.channel_id, cell.mix_id), (cell.routed, cell.volume, cell.muted));
+    }
+
+    enum GridMutation {
+        ToggleMixMute(i32),
+        ListenToMix(i32),
+        UpdateChannelVol(i32, f32, bool),
+        SetMatrixCell(i32, i32, bool, f32, bool),
+    }
+    let mut deferred_mut: Option<GridMutation> = None;
 
     let avail_w = ui.available_width();
     let avail_h = ui.available_height();
@@ -556,6 +570,9 @@ pub fn render_mixer_view(
     let track_h = if shrunk { 8.0 } else { (9.0 * scale).clamp(8.5, 11.5) };
     let thumb_r = if shrunk { 6.5 } else { (7.2 * scale).clamp(7.0, 8.8) };
 
+    let monitor_mix_id = ctrl.config.monitor_mix_id;
+    let cell_cache = &state.cell_cache;
+
     ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
         // --- Mix Headers Row ---
         ui.horizontal(|ui| {
@@ -563,9 +580,9 @@ pub fn render_mixer_view(
             // Empty top-left corner spacer above Channel column
             ui.allocate_space(vec2(ch_col_w, header_h));
 
-            for mix in &mixes_snapshot {
+            for mix in &ctrl.config.mixes {
                 let mix_lvl = ctrl.smooth_mix_level(mix.id);
-                let is_mon = ctrl.config.monitor_mix_id == mix.id;
+                let is_mon = monitor_mix_id == mix.id;
                 let (rect, resp) = ui.allocate_exact_size(vec2(mix_col_w, header_h), Sense::click());
                 let mute_sz = if shrunk { 22.0 } else { 26.0 };
                 let mute_rect = Rect::from_min_size(
@@ -611,25 +628,25 @@ pub fn render_mixer_view(
                         egui::FontId::proportional(title_font),
                         TEXT_PRIMARY,
                     );
-                    let sub = if mix.use_usb_virtual_mic {
-                        "BSS Virtual Mic".to_string()
+                    let sub_cow: std::borrow::Cow<'_, str> = if mix.use_usb_virtual_mic {
+                        std::borrow::Cow::Borrowed("BSS Virtual Mic")
                     } else if !mix.output_device_ids.is_empty() {
                         let first = &mix.output_device_ids[0];
                         if ctrl.virtual_pairs.iter().any(|vp| vp.render_id.eq_ignore_ascii_case(first)) {
-                            "BSS Virtual Mic".to_string()
+                            std::borrow::Cow::Borrowed("BSS Virtual Mic")
                         } else if mix.output_device_ids.len() == 1 {
-                            "1 output".to_string()
+                            std::borrow::Cow::Borrowed("1 output")
                         } else {
-                            format!("{} outputs", mix.output_device_ids.len())
+                            std::borrow::Cow::Owned(format!("{} outputs", mix.output_device_ids.len()))
                         }
                     } else {
-                        "No output".to_string()
+                        std::borrow::Cow::Borrowed("No output")
                     };
                     let sub_col = if mix.use_usb_virtual_mic { ACCENT_TEAL } else { TEXT_MUTED };
                     cp.text(
                         pos2(tx, rect.center().y + dy),
                         egui::Align2::LEFT_CENTER,
-                        sub,
+                        sub_cow.as_ref(),
                         egui::FontId::proportional(sub_font),
                         sub_col,
                     );
@@ -653,25 +670,18 @@ pub fn render_mixer_view(
                 }
                 if resp.clicked() {
                     if ptr_over_mute {
-                        if let Some(m) = ctrl.config.mixes.iter_mut().find(|m| m.id == mix.id) {
-                            m.muted = !m.muted;
-                        }
-                        ctrl.sync_mix_to_engine(mix.id);
+                        deferred_mut = Some(GridMutation::ToggleMixMute(mix.id));
                     } else {
                         action = Some(MixerAction::OpenMixEditor(mix.id));
                     }
                 }
                 resp.context_menu(|ui| {
                     if !is_mon && ui.button("Listen to Mix").clicked() {
-                        ctrl.config.monitor_mix_id = mix.id;
-                        ctrl.sync_monitor_to_engine();
+                        deferred_mut = Some(GridMutation::ListenToMix(mix.id));
                         ui.close_menu();
                     }
                     if ui.button(if mix.muted { "Unmute Mix" } else { "Mute Mix" }).clicked() {
-                        if let Some(m) = ctrl.config.mixes.iter_mut().find(|m| m.id == mix.id) {
-                            m.muted = !m.muted;
-                        }
-                        ctrl.sync_mix_to_engine(mix.id);
+                        deferred_mut = Some(GridMutation::ToggleMixMute(mix.id));
                         ui.close_menu();
                     }
                     ui.separator();
@@ -680,16 +690,17 @@ pub fn render_mixer_view(
                         ui.close_menu();
                     }
                 });
-                let tip = if ptr_over_mute {
-                    if mix.mute_hotkey.is_empty() {
-                        if mix.muted { format!("Unmute '{}'", mix.name) } else { format!("Mute '{}'", mix.name) }
+                resp.on_hover_ui(|ui| {
+                    if ptr_over_mute {
+                        if mix.mute_hotkey.is_empty() {
+                            ui.label(if mix.muted { format!("Unmute '{}'", mix.name) } else { format!("Mute '{}'", mix.name) });
+                        } else {
+                            ui.label(format!("{} '{}' ({})", if mix.muted { "Unmute" } else { "Mute" }, mix.name, mix.mute_hotkey));
+                        }
                     } else {
-                        format!("{} '{}' ({})", if mix.muted { "Unmute" } else { "Mute" }, mix.name, mix.mute_hotkey)
+                        ui.label(format!("Click to configure '{}' outputs & virtual mic (Right-click for quick actions)", mix.name));
                     }
-                } else {
-                    format!("Click to configure '{}' outputs & virtual mic (Right-click for quick actions)", mix.name)
-                };
-                resp.on_hover_text(tip);
+                });
             }
 
             // "+" Create Output Mix button (supports unlimited mixes via Direct BSS Virtual USB Mics!)
@@ -714,7 +725,7 @@ pub fn render_mixer_view(
         ui.add_space(gap);
 
         // --- Channel Rows ---
-        for ch in &channels_snapshot {
+        for ch in &ctrl.config.channels {
             let ch_lvl = ctrl.smooth_channel_level(ch.id);
 
             ui.horizontal(|ui| {
@@ -750,15 +761,15 @@ pub fn render_mixer_view(
 
                     let name_col = if id_resp.hovered() { Color32::WHITE } else { TEXT_PRIMARY };
                     let max_ch_chars = ((name_w / (title_font * 0.56)) as usize).max(8);
-                    let short_name = if ch.name.chars().count() > max_ch_chars {
-                        format!("{}…", ch.name.chars().take(max_ch_chars - 1).collect::<String>())
+                    let short_name: std::borrow::Cow<'_, str> = if ch.name.chars().count() > max_ch_chars {
+                        std::borrow::Cow::Owned(format!("{}…", ch.name.chars().take(max_ch_chars - 1).collect::<String>()))
                     } else {
-                        ch.name.clone()
+                        std::borrow::Cow::Borrowed(&ch.name)
                     };
                     child_ui.painter().text(
                         pos2(brect.right() + 10.0, id_rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        short_name,
+                        short_name.as_ref(),
                         egui::FontId::proportional(title_font),
                         name_col,
                     );
@@ -766,16 +777,20 @@ pub fn render_mixer_view(
                 if id_resp.clicked() {
                     action = Some(MixerAction::OpenChannelInspector(ch.id));
                 }
-                id_resp.on_hover_text(format!("Click to inspect '{}' apps & source", ch.name));
+                id_resp.on_hover_ui(|ui| {
+                    ui.label(format!("Click to inspect '{}' apps & source", ch.name));
+                });
 
-                // Channel Mute Button (shows assigned global hotkey in tooltip!)
-                let ch_mute_tip = if ch.mute_hotkey.is_empty() {
-                    if ch.muted { format!("Unmute {}", ch.name) } else { format!("Mute {}", ch.name) }
-                } else {
-                    format!("{} {} ({})", if ch.muted { "Unmute" } else { "Mute" }, ch.name, ch.mute_hotkey)
-                };
-                if mute_button(&mut child_ui, ch.muted, btn_sz).on_hover_text(ch_mute_tip).clicked() {
-                    ctrl.update_channel_volume(ch.id, ch.master_volume, !ch.muted);
+                // Channel Mute Button (lazy hover tooltip — zero per-frame String allocs!)
+                let m_resp = mute_button(&mut child_ui, ch.muted, btn_sz).on_hover_ui(|ui| {
+                    if ch.mute_hotkey.is_empty() {
+                        ui.label(if ch.muted { format!("Unmute {}", ch.name) } else { format!("Mute {}", ch.name) });
+                    } else {
+                        ui.label(format!("{} {} ({})", if ch.muted { "Unmute" } else { "Mute" }, ch.name, ch.mute_hotkey));
+                    }
+                });
+                if m_resp.clicked() {
+                    deferred_mut = Some(GridMutation::UpdateChannelVol(ch.id, ch.master_volume, !ch.muted));
                 }
 
                 // Channel Master Volume MeterSlider (default 85% on double-click!)
@@ -784,7 +799,7 @@ pub fn render_mixer_view(
                 let mut vol = ch.master_volume;
                 let slider_w = (inner.width() - id_w - btn_sz * 2.0 - item_sp * 3.0 - clip_reserve).max(54.0);
                 if meter_slider_full(&mut child_ui, &mut vol, max_vol, 0.85, ch_lvl, ch.muted, slider_w, track_h, thumb_r) {
-                    ctrl.update_channel_volume(ch.id, vol, ch.muted);
+                    deferred_mut = Some(GridMutation::UpdateChannelVol(ch.id, vol, ch.muted));
                 }
                 if is_clip {
                     draw_clip_led(&mut child_ui, true);
@@ -797,12 +812,12 @@ pub fn render_mixer_view(
                     action = Some(MixerAction::OpenFxRack(ch.id));
                 }
 
-                // Matrix Cells for each Mix
-                for mix in &mixes_snapshot {
-                    let cell_opt = ctrl.config.find_cell(ch.id, mix.id).cloned();
-                    let routed = cell_opt.as_ref().map(|c| c.routed).unwrap_or(false);
-                    let c_vol = cell_opt.as_ref().map(|c| c.volume).unwrap_or(0.80);
-                    let c_muted = cell_opt.as_ref().map(|c| c.muted).unwrap_or(false);
+                // Matrix Cells for each Mix — O(1) lookup via reused cell_cache!
+                for mix in &ctrl.config.mixes {
+                    let (routed, c_vol, c_muted) = cell_cache
+                        .get(&(ch.id, mix.id))
+                        .copied()
+                        .unwrap_or((false, 0.80, false));
 
                     let (cell_rect, cell_resp) = ui.allocate_exact_size(vec2(mix_col_w, row_h), Sense::click());
                     if !routed {
@@ -820,7 +835,7 @@ pub fn render_mixer_view(
                             );
                         }
                         if cell_resp.clicked() {
-                            ctrl.set_matrix_cell(ch.id, mix.id, true, c_vol, false);
+                            deferred_mut = Some(GridMutation::SetMatrixCell(ch.id, mix.id, true, c_vol, false));
                         }
                     } else {
                         let eff_muted = c_muted || ch.muted || mix.muted;
@@ -836,28 +851,28 @@ pub fn render_mixer_view(
                         cui.spacing_mut().item_spacing.x = cell_sp;
 
                         if mute_button(&mut cui, c_muted, btn_sz).clicked() {
-                            ctrl.set_matrix_cell(ch.id, mix.id, true, c_vol, !c_muted);
+                            deferred_mut = Some(GridMutation::SetMatrixCell(ch.id, mix.id, true, c_vol, !c_muted));
                         }
                         let mut nv = c_vol;
                         let sw = (ci.width() - btn_sz - cell_sp).max(54.0);
                         let cell_lvl = if eff_muted { 0.0 } else { (ch_lvl * c_vol.clamp(0.0, 1.0)).clamp(0.0, 1.0) };
                         if meter_slider_full(&mut cui, &mut nv, max_vol, 0.80, cell_lvl, eff_muted, sw, track_h, thumb_r) {
-                            ctrl.set_matrix_cell(ch.id, mix.id, true, nv, c_muted);
+                            deferred_mut = Some(GridMutation::SetMatrixCell(ch.id, mix.id, true, nv, c_muted));
                         }
 
                         // Right-click on routed cell to unroute cleanly
                         cell_resp.context_menu(|ui| {
                             if ui.button(if c_muted { "Unmute Cell" } else { "Mute Cell" }).clicked() {
-                                ctrl.set_matrix_cell(ch.id, mix.id, true, c_vol, !c_muted);
+                                deferred_mut = Some(GridMutation::SetMatrixCell(ch.id, mix.id, true, c_vol, !c_muted));
                                 ui.close_menu();
                             }
                             if ui.button("Reset Volume (80%)").clicked() {
-                                ctrl.set_matrix_cell(ch.id, mix.id, true, 0.80, c_muted);
+                                deferred_mut = Some(GridMutation::SetMatrixCell(ch.id, mix.id, true, 0.80, c_muted));
                                 ui.close_menu();
                             }
                             ui.separator();
                             if ui.button(RichText::new("Unroute from Mix").color(ACCENT_RED)).clicked() {
-                                ctrl.set_matrix_cell(ch.id, mix.id, false, c_vol, c_muted);
+                                deferred_mut = Some(GridMutation::SetMatrixCell(ch.id, mix.id, false, c_vol, c_muted));
                                 ui.close_menu();
                             }
                         });
@@ -888,6 +903,27 @@ pub fn render_mixer_view(
             action = Some(MixerAction::CreateChannel);
         }
     });
+
+    if let Some(m) = deferred_mut {
+        match m {
+            GridMutation::ToggleMixMute(mid) => {
+                if let Some(mix) = ctrl.config.mixes.iter_mut().find(|m| m.id == mid) {
+                    mix.muted = !mix.muted;
+                }
+                ctrl.sync_mix_to_engine(mid);
+            }
+            GridMutation::ListenToMix(mid) => {
+                ctrl.config.monitor_mix_id = mid;
+                ctrl.sync_monitor_to_engine();
+            }
+            GridMutation::UpdateChannelVol(cid, vol, muted) => {
+                ctrl.update_channel_volume(cid, vol, muted);
+            }
+            GridMutation::SetMatrixCell(cid, mid, routed, vol, muted) => {
+                ctrl.set_matrix_cell(cid, mid, routed, vol, muted);
+            }
+        }
+    }
 
     action
 }
@@ -990,8 +1026,8 @@ pub fn render_compact_window(
     );
     ui.add_space(8.0);
 
-    let channels: Vec<ChannelModel> = ctrl.config.channels.clone();
-    let n_ch = channels.len().max(1);
+    let n_ch = ctrl.config.channels.len().max(1);
+    let mut compact_vol_update: Option<(i32, f32, bool)> = None;
 
     if horiz {
         // Perfectly aligned equal-height, equal-width channel tiles (zero vertical stagger!)
@@ -1004,7 +1040,7 @@ pub fn render_compact_window(
         ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
             ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for ch in &channels {
+                for ch in &ctrl.config.channels {
                     let lvl = ctrl.smooth_channel_level(ch.id);
                     let (card_rect, _) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
                     let bg = if ch.muted { BG_MUTED_CARD } else { BG_CARD };
@@ -1022,15 +1058,15 @@ pub fn render_compact_window(
 
                     let name_avail = card_w - pad * 2.0 - badge_sz - 8.0 - if ch.has_any_fx() { 10.0 } else { 0.0 };
                     let max_chars = ((name_avail / 7.2) as usize).max(5);
-                    let short_name = if ch.name.chars().count() > max_chars {
-                        format!("{}…", ch.name.chars().take(max_chars - 1).collect::<String>())
+                    let short_name: std::borrow::Cow<'_, str> = if ch.name.chars().count() > max_chars {
+                        std::borrow::Cow::Owned(format!("{}…", ch.name.chars().take(max_chars - 1).collect::<String>()))
                     } else {
-                        ch.name.clone()
+                        std::borrow::Cow::Borrowed(&ch.name)
                     };
                     ui.painter().text(
                         pos2(brect.right() + 7.0, top_y),
                         egui::Align2::LEFT_CENTER,
-                        short_name,
+                        short_name.as_ref(),
                         egui::FontId::proportional(12.5),
                         TEXT_PRIMARY,
                     );
@@ -1046,12 +1082,12 @@ pub fn render_compact_window(
                     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(bot_rect).layout(Layout::left_to_right(Align::Center)));
                     bui.spacing_mut().item_spacing.x = 6.0;
                     if mute_button(&mut bui, ch.muted, 26.0).clicked() {
-                        ctrl.update_channel_volume(ch.id, ch.master_volume, !ch.muted);
+                        compact_vol_update = Some((ch.id, ch.master_volume, !ch.muted));
                     }
                     let mut v = ch.master_volume;
                     let sw = (bot_rect.width() - 32.0).max(52.0);
                     if meter_slider_full(&mut bui, &mut v, max_vol, 0.85, lvl, ch.muted, sw, 8.0, 6.4) {
-                        ctrl.update_channel_volume(ch.id, v, ch.muted);
+                        compact_vol_update = Some((ch.id, v, ch.muted));
                     }
                 }
             });
@@ -1062,7 +1098,7 @@ pub fn render_compact_window(
         let row_h = 52.0;
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let row_w = (ui.available_width() - 2.0).max(220.0);
-            for ch in &channels {
+            for ch in &ctrl.config.channels {
                 let lvl = ctrl.smooth_channel_level(ch.id);
                 let (card_rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
                 let bg = if ch.muted { BG_MUTED_CARD } else { BG_CARD };
@@ -1082,15 +1118,15 @@ pub fn render_compact_window(
                 let name_w = (row_w * 0.28).clamp(72.0, 108.0);
                 let (nrect, _) = rui.allocate_exact_size(vec2(name_w, 24.0), Sense::hover());
                 let max_chars = ((name_w / 7.4) as usize).max(6);
-                let short_name = if ch.name.chars().count() > max_chars {
-                    format!("{}…", ch.name.chars().take(max_chars - 1).collect::<String>())
+                let short_name: std::borrow::Cow<'_, str> = if ch.name.chars().count() > max_chars {
+                    std::borrow::Cow::Owned(format!("{}…", ch.name.chars().take(max_chars - 1).collect::<String>()))
                 } else {
-                    ch.name.clone()
+                    std::borrow::Cow::Borrowed(&ch.name)
                 };
                 rui.painter().text(
                     pos2(nrect.left(), nrect.center().y),
                     egui::Align2::LEFT_CENTER,
-                    short_name,
+                    short_name.as_ref(),
                     egui::FontId::proportional(13.0),
                     TEXT_PRIMARY,
                 );
@@ -1099,16 +1135,19 @@ pub fn render_compact_window(
                 }
 
                 if mute_button(&mut rui, ch.muted, 28.0).clicked() {
-                    ctrl.update_channel_volume(ch.id, ch.master_volume, !ch.muted);
+                    compact_vol_update = Some((ch.id, ch.master_volume, !ch.muted));
                 }
                 let mut v = ch.master_volume;
                 let sw = (inner.width() - badge_sz - name_w - 28.0 - 24.0).max(64.0);
                 if meter_slider_full(&mut rui, &mut v, max_vol, 0.85, lvl, ch.muted, sw, 8.5, 6.8) {
-                    ctrl.update_channel_volume(ch.id, v, ch.muted);
+                    compact_vol_update = Some((ch.id, v, ch.muted));
                 }
 
                 ui.add_space(gap);
             }
         });
+    }
+    if let Some((cid, vol, muted)) = compact_vol_update {
+        ctrl.update_channel_volume(cid, vol, muted);
     }
 }

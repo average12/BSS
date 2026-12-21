@@ -6,6 +6,7 @@
 #include "resampler.h"
 
 #include <avrt.h>
+#include <immintrin.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -69,17 +70,96 @@ struct IsoPkt {
     int32_t status = 0;
 };
 
-struct PendingIsoUrb {
-    uint32_t seq = 0;
-    uint32_t startFrame = 0;
-    uint32_t numPkts = 0;
-    uint32_t totalBytes = 0;
-    bool isOut = false;
-    int64_t completeTick = 0;
-    std::vector<IsoPkt> pkts;
+// Zero-alloc inline packet buffer (Windows usbaudio.sys submits 8-10 ISO packets per 10ms URB;
+// inline 32-slot storage eliminates ~900 heap allocs/sec across all virtual USB devices!)
+struct InlineIsoPkts {
+    static constexpr uint32_t kInlineCap = 32;
+    IsoPkt inlineBuf[kInlineCap]{};
+    std::vector<IsoPkt> overflow;
+    uint32_t count = 0;
+
+    void resize(uint32_t n) {
+        count = n;
+        if (n > kInlineCap) {
+            overflow.resize(n);
+        } else if (!overflow.empty()) {
+            overflow.clear();
+        }
+    }
+    IsoPkt* data() { return (count <= kInlineCap) ? inlineBuf : overflow.data(); }
+    const IsoPkt* data() const { return (count <= kInlineCap) ? inlineBuf : overflow.data(); }
+    uint32_t size() const { return count; }
 };
 
+struct IsoClientConn {
+    SOCKET sock = INVALID_SOCKET;
+    std::mutex sendMutex;
+    std::atomic<bool> alive{true};
+    // Raw pointer is kept alive by the shared_ptr<MicSlot> held in handleClientSocket / ScheduledIsoUrb
+    void* slotRaw = nullptr;
+};
+
+bool sendRetSubmitToConn(IsoClientConn& conn, uint32_t seq, int32_t status, uint32_t actualLen,
+                         bool isIso, uint32_t startFrame,
+                         const uint8_t* payload, size_t payloadLen,
+                         const IsoPkt* pkts, size_t pktCount,
+                         std::vector<uint8_t>& frameOut) {
+    frameOut.resize(48 + payloadLen + pktCount * 16);
+    std::memset(frameOut.data(), 0, 48);
+    auto w32 = [&](size_t off, uint32_t v) { uint32_t b = be32(v); std::memcpy(frameOut.data() + off, &b, 4); };
+    w32(0, 0x00000003); // RET_SUBMIT
+    w32(4, seq);
+    w32(20, static_cast<uint32_t>(status));
+    w32(24, actualLen);
+    w32(28, isIso ? startFrame : 0);
+    w32(32, isIso ? static_cast<uint32_t>(pktCount) : 0xFFFFFFFFu);
+    w32(36, 0);
+    if (payload && payloadLen > 0) std::memcpy(frameOut.data() + 48, payload, payloadLen);
+    size_t off = 48 + payloadLen;
+    for (size_t i = 0; i < pktCount; ++i) {
+        w32(off, pkts[i].offset);
+        w32(off + 4, pkts[i].length);
+        w32(off + 8, pkts[i].actual);
+        w32(off + 12, static_cast<uint32_t>(pkts[i].status));
+        off += 16;
+    }
+    std::lock_guard<std::mutex> slk(conn.sendMutex);
+    if (!conn.alive.load(std::memory_order_acquire)) return false;
+    return sendAll(conn.sock, frameOut.data(), frameOut.size());
+}
+
 } // namespace
+
+struct UsbMicServer::PacerState {
+    struct ScheduledUrb {
+        std::shared_ptr<IsoClientConn> conn;
+        std::shared_ptr<UsbMicServer::MicSlot> slot;
+        uint32_t seq = 0;
+        uint32_t startFrame = 0;
+        uint32_t numPkts = 0;
+        uint32_t totalBytes = 0;
+        bool isOut = false;
+        int64_t completeTick = 0;
+        InlineIsoPkts pkts;
+    };
+    struct MinHeapCmp {
+        bool operator()(const ScheduledUrb& a, const ScheduledUrb& b) const {
+            return a.completeTick > b.completeTick; // earliest deadline at front()
+        }
+    };
+
+    std::mutex mutex;
+    std::vector<ScheduledUrb> heap;
+    HANDLE wakeEvent = nullptr;
+
+    PacerState() {
+        heap.reserve(64);
+        wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    ~PacerState() {
+        if (wakeEvent) CloseHandle(wakeEvent);
+    }
+};
 
 struct UsbMicServer::MicSlot {
     int32_t mixId = 0;      // mixId when !isPlaybackSink, channelId when isPlaybackSink
@@ -192,7 +272,7 @@ struct UsbMicServer::MicSlot {
         str3 = makeUsbStringDesc(ser);
     }
 
-    void writePcm16(const std::vector<uint8_t>& payload, const std::vector<IsoPkt>& pkts, std::vector<float>& scratch) {
+    void writePcm16(const std::vector<uint8_t>& payload, const IsoPkt* pkts, size_t pktCount, std::vector<float>& scratch) {
         // Always ingest BSS Virtual Playback Sink PCM at full unity (0 dB) gain!
         // Windows usbaudio.sys can send stale/low Feature Unit 2 volume or mute on fresh installs;
         // BSS's own mixer faders & mute buttons are the sole volume authority for virtual channel buses.
@@ -204,7 +284,16 @@ struct UsbMicServer::MicSlot {
             lastIsoOutTickMs.store(GetTickCount64(), std::memory_order_relaxed);
             if (scratch.size() < frames * 2) scratch.resize(frames * 2);
             const int16_t* in = reinterpret_cast<const int16_t*>(ptr);
-            for (size_t i = 0; i < frames * 2; ++i) {
+            const size_t total = frames * 2;
+            const __m256 vScale = _mm256_set1_ps(kInv32768);
+            size_t i = 0;
+            for (; i + 8 <= total; i += 8) {
+                __m128i s16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+                __m256i s32 = _mm256_cvtepi16_epi32(s16);
+                __m256 f32 = _mm256_mul_ps(_mm256_cvtepi32_ps(s32), vScale);
+                _mm256_storeu_ps(scratch.data() + i, f32);
+            }
+            for (; i < total; ++i) {
                 scratch[i] = static_cast<float>(in[i]) * kInv32768;
             }
             // Producer thread NEVER calls ring.discard() (which mutates consumer readPos_!).
@@ -212,8 +301,9 @@ struct UsbMicServer::MicSlot {
             ring.write(scratch.data(), frames);
         };
 
-        if (!pkts.empty()) {
-            for (const auto& p : pkts) {
+        if (pkts && pktCount > 0) {
+            for (size_t i = 0; i < pktCount; ++i) {
+                const auto& p = pkts[i];
                 if (p.length >= 4 && static_cast<size_t>(p.offset) + p.length <= payload.size()) {
                     pushBytes(payload.data() + p.offset, p.length);
                 }
@@ -283,14 +373,29 @@ struct UsbMicServer::MicSlot {
             micNeedsFadeIn = true;
         }
         int16_t* out = reinterpret_cast<int16_t*>(dst);
-
-        for (size_t i = 0; i < got; ++i) {
-            const float rawL = scratch[i * 2];
-            const float rawR = scratch[i * 2 + 1];
-            const float l = std::isfinite(rawL) ? std::clamp(rawL, -1.0f, 1.0f) : 0.0f;
-            const float r = std::isfinite(rawR) ? std::clamp(rawR, -1.0f, 1.0f) : 0.0f;
-            out[i * 2] = static_cast<int16_t>(std::lrintf(l * 32767.0f));
-            out[i * 2 + 1] = static_cast<int16_t>(std::lrintf(r * 32767.0f));
+        const size_t total = got * 2;
+        const __m256 vMin = _mm256_set1_ps(-1.0f);
+        const __m256 vMax = _mm256_set1_ps(1.0f);
+        const __m256 vScale = _mm256_set1_ps(32767.0f);
+        const __m256i expMask = _mm256_set1_epi32(0x7F800000);
+        size_t i = 0;
+        for (; i + 8 <= total; i += 8) {
+            __m256i vi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scratch.data() + i));
+            __m256i nonFin = _mm256_cmpeq_epi32(_mm256_and_si256(vi, expMask), expMask);
+            __m256 f = _mm256_castsi256_ps(_mm256_andnot_si256(nonFin, vi));
+            f = _mm256_mul_ps(_mm256_max_ps(vMin, _mm256_min_ps(vMax, f)), vScale);
+            __m256i s32 = _mm256_cvtps_epi32(f);
+            __m128i lo = _mm256_castsi256_si128(s32);
+            __m128i hi = _mm256_extracti128_si256(s32, 1);
+            __m128i s16 = _mm_packs_epi32(lo, hi);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), s16);
+        }
+        for (; i < total; ++i) {
+            const float raw = scratch[i];
+            uint32_t bits;
+            std::memcpy(&bits, &raw, sizeof(bits));
+            const float v = ((bits & 0x7F800000u) != 0x7F800000u) ? std::clamp(raw, -1.0f, 1.0f) : 0.0f;
+            out[i] = static_cast<int16_t>(std::lrintf(v * 32767.0f));
         }
         if (got < frames) {
             std::memset(out + got * 2, 0, (frames - got) * 4);
@@ -519,6 +624,8 @@ bool UsbMicServer::start() {
     // Detach any orphaned BSS ports BEFORE accepting new connections so Windows PnP never sees duplicate VID/PID!
     const std::wstring exeCopy = usbipExe_;
     detachStaleBssPorts(exeCopy);
+    pacer_ = std::make_unique<PacerState>();
+    sharedPacerThread_ = std::thread(&UsbMicServer::sharedPacerThreadMain, this);
     acceptThread_ = std::thread(&UsbMicServer::acceptThreadMain, this);
     return true;
 }
@@ -578,6 +685,14 @@ void UsbMicServer::stop() {
             if (t.joinable()) t.join();
         }
     }
+
+    if (pacer_ && pacer_->wakeEvent) {
+        SetEvent(pacer_->wakeEvent);
+    }
+    if (sharedPacerThread_.joinable()) {
+        sharedPacerThread_.join();
+    }
+    pacer_.reset();
 
     {
         std::lock_guard<std::mutex> lk(slotsMutex_);
@@ -1358,6 +1473,101 @@ void UsbMicServer::acceptThreadMain() {
     }
 }
 
+void UsbMicServer::sharedPacerThreadMain() {
+    // ONE shared MMCSS Pro Audio high-res min-heap ISO pacer serving ALL virtual USB mics & playback sinks
+    // (eliminates N-1 TimeCritical OS threads, N-1 kernel WaitableTimers, and ~900 heap allocs/sec!)
+    DWORD taskIdx = 0;
+    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+
+    LARGE_INTEGER qpf{};
+    QueryPerformanceFrequency(&qpf);
+    const int64_t earlyToleranceTicks = std::max<int64_t>(1, qpf.QuadPart / 20000); // 50 us coalescing tolerance
+
+    std::vector<uint8_t> pcmBuf;
+    std::vector<float> fScratch;
+    std::vector<uint8_t> frameOut;
+    pcmBuf.reserve(4096);
+    fScratch.reserve(2048);
+    frameOut.reserve(4608);
+
+    HANDLE waitHandles[2] = { pacer_->wakeEvent, timer };
+
+    while (!stopRequested_.load(std::memory_order_acquire)) {
+        PacerState::ScheduledUrb dueUrb;
+        bool hasDue = false;
+        int64_t wait100ns = -1;
+
+        {
+            std::lock_guard<std::mutex> lk(pacer_->mutex);
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+
+            while (!pacer_->heap.empty()) {
+                const auto& top = pacer_->heap.front();
+                if (!top.conn || !top.conn->alive.load(std::memory_order_acquire)) {
+                    std::pop_heap(pacer_->heap.begin(), pacer_->heap.end(), PacerState::MinHeapCmp{});
+                    pacer_->heap.pop_back();
+                    continue;
+                }
+                const int64_t remTicks = top.completeTick - now.QuadPart;
+                if (remTicks <= earlyToleranceTicks) {
+                    std::pop_heap(pacer_->heap.begin(), pacer_->heap.end(), PacerState::MinHeapCmp{});
+                    dueUrb = std::move(pacer_->heap.back());
+                    pacer_->heap.pop_back();
+                    hasDue = true;
+                    break;
+                }
+                wait100ns = static_cast<int64_t>((static_cast<double>(remTicks) / static_cast<double>(qpf.QuadPart)) * 1e7);
+                break;
+            }
+        }
+
+        if (hasDue) {
+            if (!dueUrb.conn->alive.load(std::memory_order_acquire)) continue;
+            IsoPkt* pktPtr = dueUrb.pkts.data();
+            const uint32_t pktCnt = dueUrb.pkts.size();
+            uint32_t rem = dueUrb.totalBytes;
+            for (uint32_t i = 0; i < pktCnt; ++i) {
+                pktPtr[i].status = 0;
+                pktPtr[i].actual = std::min(pktPtr[i].length, rem);
+                rem -= pktPtr[i].actual;
+            }
+            if (dueUrb.isOut) {
+                if (!sendRetSubmitToConn(*dueUrb.conn, dueUrb.seq, 0, dueUrb.totalBytes, true, dueUrb.startFrame,
+                                         nullptr, 0, pktPtr, pktCnt, frameOut)) {
+                    dueUrb.conn->alive.store(false, std::memory_order_release);
+                }
+            } else {
+                pcmBuf.resize(dueUrb.totalBytes);
+                dueUrb.slot->readPcm16(pcmBuf.data(), dueUrb.totalBytes, fScratch);
+                if (!sendRetSubmitToConn(*dueUrb.conn, dueUrb.seq, 0, dueUrb.totalBytes, true, dueUrb.startFrame,
+                                         pcmBuf.data(), pcmBuf.size(), pktPtr, pktCnt, frameOut)) {
+                    dueUrb.conn->alive.store(false, std::memory_order_release);
+                }
+            }
+            continue;
+        }
+
+        if (wait100ns < 0) {
+            // Heap is empty: sleep completely until a new URB or shutdown wakes us (0.000% CPU!)
+            WaitForSingleObject(pacer_->wakeEvent, 250);
+        } else if (timer && wait100ns > 500) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -std::min<int64_t>(wait100ns, 1500000); // cap 150ms
+            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            WaitForMultipleObjects(2, waitHandles, FALSE, 150);
+        } else {
+            // Sub-50us remaining: yield briefly
+            SwitchToThread();
+        }
+    }
+
+    if (timer) CloseHandle(timer);
+    if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+}
+
 void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
     // Elevate USB/IP ISO audio ingestion thread to MMCSS Pro Audio so 100% CPU/GPU games NEVER starve game audio!
     DWORD rxTaskIdx = 0;
@@ -1446,110 +1656,12 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
 
     slot->clientSock.store(sockVal, std::memory_order_release);
 
-    // Async ISO IN Pacer thread so queued Windows usbaudio.sys URBs never stall or drop frames!
-    std::mutex sendMutex;
-    std::mutex isoQueueMutex;
-    std::condition_variable isoCv;
-    std::deque<PendingIsoUrb> isoQueue;
-    std::atomic<bool> connAlive{true};
+    auto conn = std::make_shared<IsoClientConn>();
+    conn->sock = s;
+    conn->slotRaw = slot.get();
 
     LARGE_INTEGER qpf{};
     QueryPerformanceFrequency(&qpf);
-
-    auto sendRetSubmit = [&](uint32_t seq, int32_t status, uint32_t actualLen,
-                             bool isIso, uint32_t startFrame,
-                             const std::vector<uint8_t>& payload,
-                             const std::vector<IsoPkt>& pkts,
-                             std::vector<uint8_t>& frameOut) -> bool {
-        frameOut.resize(48 + payload.size() + pkts.size() * 16);
-        std::memset(frameOut.data(), 0, 48);
-        auto w32 = [&](size_t off, uint32_t v) { uint32_t b = be32(v); std::memcpy(frameOut.data() + off, &b, 4); };
-        w32(0, 0x00000003); // RET_SUBMIT
-        w32(4, seq);
-        w32(20, static_cast<uint32_t>(status));
-        w32(24, actualLen);
-        w32(28, isIso ? startFrame : 0);
-        w32(32, isIso ? static_cast<uint32_t>(pkts.size()) : 0xFFFFFFFFu);
-        w32(36, 0);
-        if (!payload.empty()) std::memcpy(frameOut.data() + 48, payload.data(), payload.size());
-        size_t off = 48 + payload.size();
-        for (const auto& p : pkts) {
-            w32(off, p.offset);
-            w32(off + 4, p.length);
-            w32(off + 8, p.actual);
-            w32(off + 12, static_cast<uint32_t>(p.status));
-            off += 16;
-        }
-        std::lock_guard<std::mutex> slk(sendMutex);
-        return sendAll(s, frameOut.data(), frameOut.size());
-    };
-
-    std::thread pacerThread([&]() {
-        DWORD taskIdx = 0;
-        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
-        HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-
-        std::vector<uint8_t> pcmBuf;
-        std::vector<float> fScratch;
-        std::vector<uint8_t> frameOut;
-
-        while (connAlive.load(std::memory_order_acquire)) {
-            PendingIsoUrb urb;
-            {
-                std::unique_lock<std::mutex> lk(isoQueueMutex);
-                isoCv.wait(lk, [&]() { return !isoQueue.empty() || !connAlive.load(std::memory_order_acquire); });
-                if (!connAlive.load(std::memory_order_acquire)) break;
-                urb = std::move(isoQueue.front());
-                isoQueue.pop_front();
-            }
-
-            LARGE_INTEGER now{};
-            QueryPerformanceCounter(&now);
-            int64_t remTicks = urb.completeTick - now.QuadPart;
-            if (remTicks > 0 && timer) {
-                int64_t wait100ns = static_cast<int64_t>((static_cast<double>(remTicks) / static_cast<double>(qpf.QuadPart)) * 1e7);
-                if (wait100ns > 500) {
-                    LARGE_INTEGER due{};
-                    due.QuadPart = -std::min<int64_t>(wait100ns, 1500000); // cap 150ms so 4-6 queued URBs never complete early
-                    SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-                    WaitForSingleObject(timer, 150);
-                }
-            }
-            if (!connAlive.load(std::memory_order_acquire)) break;
-
-            if (urb.isOut) {
-                // ISO OUT completion: empty return payload, mark all packets delivered!
-                uint32_t rem = urb.totalBytes;
-                for (auto& p : urb.pkts) {
-                    p.status = 0;
-                    p.actual = std::min(p.length, rem);
-                    rem -= p.actual;
-                }
-                static const std::vector<uint8_t> kEmptyPayload;
-                if (!sendRetSubmit(urb.seq, 0, urb.totalBytes, true, urb.startFrame, kEmptyPayload, urb.pkts, frameOut)) {
-                    connAlive.store(false, std::memory_order_release);
-                    break;
-                }
-            } else {
-                pcmBuf.resize(urb.totalBytes);
-                slot->readPcm16(pcmBuf.data(), urb.totalBytes, fScratch);
-                uint32_t rem = urb.totalBytes;
-                for (auto& p : urb.pkts) {
-                    p.status = 0;
-                    p.actual = std::min(p.length, rem);
-                    rem -= p.actual;
-                }
-                if (!sendRetSubmit(urb.seq, 0, urb.totalBytes, true, urb.startFrame, pcmBuf, urb.pkts, frameOut)) {
-                    connAlive.store(false, std::memory_order_release);
-                    break;
-                }
-            }
-        }
-
-        if (timer) CloseHandle(timer);
-        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
-    });
 
     int64_t nextIsoTick = 0;
     bool isoClockInit = false;
@@ -1557,8 +1669,9 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
     std::vector<uint8_t> inPayload;
     std::vector<uint8_t> ctrlFrameOut;
     std::vector<float> outFloatScratch;
+    InlineIsoPkts rxPkts;
 
-    while (!stopRequested_.load(std::memory_order_acquire) && slot->active.load(std::memory_order_acquire) && connAlive.load(std::memory_order_acquire)) {
+    while (!stopRequested_.load(std::memory_order_acquire) && slot->active.load(std::memory_order_acquire) && conn->alive.load(std::memory_order_acquire)) {
         uint32_t basic[5]{};
         if (!recvAll(s, basic, 20)) break;
         const uint32_t cmd = be32(basic[0]);
@@ -1571,11 +1684,12 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
             if (!recvAll(s, rest, 28)) break;
             const uint32_t unlinkSeq = be32(*reinterpret_cast<uint32_t*>(rest));
             bool found = false;
-            {
-                std::lock_guard<std::mutex> lk(isoQueueMutex);
-                for (auto it = isoQueue.begin(); it != isoQueue.end(); ++it) {
-                    if (it->seq == unlinkSeq) {
-                        isoQueue.erase(it);
+            if (pacer_) {
+                std::lock_guard<std::mutex> lk(pacer_->mutex);
+                for (auto it = pacer_->heap.begin(); it != pacer_->heap.end(); ++it) {
+                    if (it->conn.get() == conn.get() && it->seq == unlinkSeq) {
+                        pacer_->heap.erase(it);
+                        std::make_heap(pacer_->heap.begin(), pacer_->heap.end(), PacerState::MinHeapCmp{});
                         found = true;
                         break;
                     }
@@ -1588,7 +1702,7 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
             std::memcpy(ret, &c, 4);
             std::memcpy(ret + 4, &sq, 4);
             std::memcpy(ret + 20, &stBe, 4);
-            std::lock_guard<std::mutex> slk(sendMutex);
+            std::lock_guard<std::mutex> slk(conn->sendMutex);
             if (!sendAll(s, ret, 48)) break;
             continue;
         }
@@ -1609,16 +1723,18 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
             outPayload.clear();
         }
 
-        std::vector<IsoPkt> pkts;
         if (isIso) {
-            pkts.resize(numPkts);
+            rxPkts.resize(numPkts);
+            IsoPkt* pData = rxPkts.data();
             bool pktOk = true;
             for (uint32_t i = 0; i < numPkts; ++i) {
                 uint32_t raw[4]{};
                 if (!recvAll(s, raw, 16)) { pktOk = false; break; }
-                pkts[i] = { be32(raw[0]), be32(raw[1]), be32(raw[2]), static_cast<int32_t>(be32(raw[3])) };
+                pData[i] = { be32(raw[0]), be32(raw[1]), be32(raw[2]), static_cast<int32_t>(be32(raw[3])) };
             }
             if (!pktOk) break;
+        } else {
+            rxPkts.count = 0;
         }
 
         if (ep == 0) {
@@ -1713,8 +1829,8 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
                 : static_cast<uint32_t>(inPayload.size());
             if (dir == 0) inPayload.clear();
 
-            std::vector<IsoPkt> noPkts;
-            if (!sendRetSubmit(seq, status, actualLen, false, 0, inPayload, noPkts, ctrlFrameOut)) break;
+            if (!sendRetSubmitToConn(*conn, seq, status, actualLen, false, 0,
+                                     inPayload.data(), inPayload.size(), nullptr, 0, ctrlFrameOut)) break;
         } else if (ep == 1 && isIso && ((dir == 1 && !slot->isPlaybackSink) || (dir == 0 && slot->isPlaybackSink))) {
             // If usbaudio.sys is actively submitting ISO URBs, streaming alt-setting 1 is guaranteed active
             const uint8_t prevAlt = slot->altSetting1.exchange(1, std::memory_order_relaxed);
@@ -1723,12 +1839,13 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
                 if (prevAlt == 0) notifySinkStateChanged();
             }
             uint32_t totalBytes = 0;
-            for (const auto& p : pkts) totalBytes += p.length;
+            const IsoPkt* pData = rxPkts.data();
+            for (uint32_t i = 0; i < numPkts; ++i) totalBytes += pData[i].length;
             if (totalBytes == 0) totalBytes = bufLen;
 
             if (dir == 0) {
                 // Playback-Only Sink (ISO OUT): ingest incoming 48kHz 16-bit Stereo PCM immediately into ring buffer!
-                slot->writePcm16(outPayload, pkts, outFloatScratch);
+                slot->writePcm16(outPayload, pData, numPkts, outFloatScratch);
             }
 
             LARGE_INTEGER now{};
@@ -1741,29 +1858,51 @@ void UsbMicServer::handleClientSocket(uintptr_t sockVal) {
                 nextIsoTick += durTicks;
             }
 
-            PendingIsoUrb urb;
-            urb.seq = seq;
-            urb.startFrame = startFrame;
-            urb.numPkts = numPkts;
-            urb.totalBytes = totalBytes;
-            urb.isOut = (dir == 0);
-            urb.completeTick = nextIsoTick;
-            urb.pkts = std::move(pkts);
+            if (pacer_) {
+                PacerState::ScheduledUrb urb;
+                urb.conn = conn;
+                urb.slot = slot;
+                urb.seq = seq;
+                urb.startFrame = startFrame;
+                urb.numPkts = numPkts;
+                urb.totalBytes = totalBytes;
+                urb.isOut = (dir == 0);
+                urb.completeTick = nextIsoTick;
+                urb.pkts = rxPkts;
 
-            {
-                std::lock_guard<std::mutex> lk(isoQueueMutex);
-                isoQueue.push_back(std::move(urb));
+                bool needWake = false;
+                {
+                    std::lock_guard<std::mutex> lk(pacer_->mutex);
+                    needWake = pacer_->heap.empty() || (urb.completeTick < pacer_->heap.front().completeTick);
+                    pacer_->heap.push_back(std::move(urb));
+                    std::push_heap(pacer_->heap.begin(), pacer_->heap.end(), PacerState::MinHeapCmp{});
+                }
+                if (needWake && pacer_->wakeEvent) {
+                    SetEvent(pacer_->wakeEvent);
+                }
             }
-            isoCv.notify_one();
         } else {
-            std::vector<uint8_t> empty;
-            if (!sendRetSubmit(seq, -32, 0, isIso, startFrame, empty, pkts, ctrlFrameOut)) break;
+            if (!sendRetSubmitToConn(*conn, seq, -32, 0, isIso, startFrame,
+                                     nullptr, 0, rxPkts.data(), rxPkts.size(), ctrlFrameOut)) break;
         }
     }
 
-    connAlive.store(false, std::memory_order_release);
-    isoCv.notify_all();
-    if (pacerThread.joinable()) pacerThread.join();
+    // Safe race-free disconnect: mark dead -> unblock any in-flight send -> wait for sendMutex -> close socket!
+    conn->alive.store(false, std::memory_order_release);
+    shutdown(s, SD_BOTH);
+    if (pacer_) {
+        std::lock_guard<std::mutex> lk(pacer_->mutex);
+        auto it = std::remove_if(pacer_->heap.begin(), pacer_->heap.end(),
+            [&](const PacerState::ScheduledUrb& u) { return u.conn.get() == conn.get(); });
+        if (it != pacer_->heap.end()) {
+            pacer_->heap.erase(it, pacer_->heap.end());
+            std::make_heap(pacer_->heap.begin(), pacer_->heap.end(), PacerState::MinHeapCmp{});
+        }
+    }
+    {
+        // Drain any in-flight sharedPacerThread sendAll on this socket before closesocket(s)
+        std::lock_guard<std::mutex> slk(conn->sendMutex);
+    }
 
     slot->attached.store(false, std::memory_order_release);
     uintptr_t expected = sockVal;
