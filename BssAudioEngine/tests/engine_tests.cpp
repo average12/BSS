@@ -925,6 +925,162 @@ int main() {
         std::printf("PASS: test_dsp_nan_params_and_boundary_frames\n");
     }
 
+    // 24. Regression Test (GitHub Issue #3): ASRC Zero-Crossing (ratio==1.0) & Repeated Drift->Bypass Transitions
+    // Previously, setRatio(1.0) while interpolating flipped bypass_=true without flushing lookahead or updating
+    // histL_/histR_, injecting sharp step discontinuities (audible static crackle) whenever ring fill crossed target!
+    {
+        bss::StereoResampler rs;
+        rs.reset(48000.0, 48000.0);
+        std::vector<float> allOut;
+        std::vector<float> tmp;
+        size_t sampleIdx = 0;
+        const size_t blk = 480;
+        const double ratios[] = {
+            1.0, 1.0, 1.0020, 1.0010, 1.0000, 0.9990, 1.0000, 1.0005, 1.0000, 0.9985,
+            1.0000, 1.0015, 1.0000, 0.9995, 1.0000
+        };
+        for (int b = 0; b < 45; ++b) {
+            std::vector<float> in(blk * 2);
+            for (size_t i = 0; i < blk; ++i) {
+                float s = 0.5f * std::sin(2.0f * kPi * 1000.0f * static_cast<float>(sampleIdx++) / 48000.0f);
+                in[i * 2] = s;
+                in[i * 2 + 1] = -s;
+            }
+            const double r = ratios[b % 15];
+            if (b == 15 || b == 30) {
+                // Explicit flush back to bypass, then bypass block, then back into ASRC
+                rs.flushToBypass(tmp);
+                allOut.insert(allOut.end(), tmp.begin(), tmp.end());
+                CHECK(rs.isBypass(), "flushToBypass restores zero-copy bypass mode");
+                allOut.insert(allOut.end(), in.begin(), in.end());
+                rs.seedHistory(in.data(), blk);
+            } else if (b < 2) {
+                allOut.insert(allOut.end(), in.begin(), in.end());
+                rs.seedHistory(in.data(), blk);
+            } else {
+                const bool wasInterpolating = !rs.isBypass();
+                rs.setRatio(r);
+                // Critical invariant: crossing ratio==1.0 while interpolating MUST NOT snap bypass_=true!
+                if (wasInterpolating || std::fabs(r - 1.0) >= 1e-6) {
+                    CHECK(!rs.isBypass(), "setRatio(1.0) while interpolating stays continuous until flushToBypass()");
+                }
+                rs.process(in.data(), blk, tmp);
+                allOut.insert(allOut.end(), tmp.begin(), tmp.end());
+            }
+        }
+        const size_t totalFrames = allOut.size() / 2;
+        float maxStep = 0.0f;
+        for (size_t i = 10; i < totalFrames; ++i) {
+            const float dL = std::fabs(allOut[i * 2] - allOut[(i - 1) * 2]);
+            const float dR = std::fabs(allOut[i * 2 + 1] - allOut[(i - 1) * 2 + 1]);
+            maxStep = std::max(maxStep, std::max(dL, dR));
+        }
+        CHECK(maxStep < 0.095f, "ASRC zero-crossing (ratio==1.0) produces ZERO static/step clicks");
+        std::printf("PASS: ASRC Zero-Crossing Anti-Static Continuity (%zu frames, maxStep=%.5f vs 0.06545 ideal)\n",
+                    totalFrames, maxStep);
+    }
+
+    // 25. Regression Test (GitHub Issue #3): End-to-End Ring + Hysteresis ASRC Convergence Under Clock Drift
+    // Verifies that driftActive exits cleanly (no permanent stuck state when queue has leftover frames)
+    // and maintains click-free continuity across 200 blocks (2s) with +200 ppm & -200 ppm drift + jitter bursts.
+    {
+        bss::StereoRingBuffer ring(16384);
+        bss::StereoResampler rs;
+        rs.reset(48000.0, 48000.0);
+        std::vector<float> queue;
+        std::vector<float> rawTmp;
+        std::vector<float> resampTmp;
+        std::vector<float> allOut;
+
+        constexpr size_t kTargetFill = 1200;
+        constexpr size_t kLowDrift = 672;
+        constexpr size_t kHighDrift = 2160;
+        bool driftActive = false;
+        int driftEnteredCount = 0;
+        int driftExitedCount = 0;
+
+        size_t prodIdx = 0;
+        auto pushSine = [&](size_t n) {
+            std::vector<float> in(n * 2);
+            for (size_t i = 0; i < n; ++i) {
+                const float s = 0.5f * std::sin(2.0f * kPi * 1000.0f * static_cast<float>(prodIdx++) / 48000.0f);
+                in[i * 2] = s;
+                in[i * 2 + 1] = -s;
+            }
+            ring.write(in.data(), n);
+        };
+
+        // Prime with 25ms (1200 frames)
+        pushSine(1200);
+        // Inject a 25ms sudden burst (+1200 frames -> avail=2400 > kHighDrift) to force ASRC engagement
+        pushSine(1200);
+
+        for (int b = 0; b < 1500; ++b) {
+            if (b > 0) {
+                // Slight clock drift (+1 frame every 10 blocks in first half, -1 in second half)
+                const size_t prodN = (b < 750) ? ((b % 10 == 0) ? 481 : 480) : ((b % 10 == 0) ? 479 : 480);
+                pushSine(prodN);
+            }
+            const size_t avail = ring.availableRead();
+            if (!driftActive && (avail > kHighDrift || avail < kLowDrift)) {
+                driftActive = true;
+                ++driftEnteredCount;
+            } else if (driftActive && avail >= (kTargetFill - 192) && avail <= (kTargetFill + 192)) {
+                driftActive = false;
+                ++driftExitedCount;
+                const size_t fl = rs.flushToBypass(resampTmp);
+                if (fl > 0) queue.insert(queue.end(), resampTmp.begin(), resampTmp.begin() + fl * 2);
+            }
+            if (driftActive) {
+                const double err = static_cast<double>(static_cast<int64_t>(avail) - static_cast<int64_t>(kTargetFill));
+                const double nudge = std::clamp(err / (48000.0 * 4.0), -0.0025, 0.0025);
+                rs.setRatio(1.0 + nudge);
+            }
+
+            float blockOut[480 * 2]{};
+            if (rs.isBypass() && queue.empty()) {
+                const size_t got = ring.read(blockOut, 480);
+                CHECK(got == 480, "drift sim bypass read full 480 frames");
+                rs.seedHistory(blockOut, got);
+            } else {
+                size_t qf = queue.size() / 2;
+                if (qf < 480) {
+                    const size_t needOut = 480 - qf;
+                    const size_t needIn = rs.isBypass()
+                        ? std::min<size_t>(ring.availableRead(), needOut)
+                        : std::min<size_t>(ring.availableRead(), static_cast<size_t>(std::ceil(needOut * rs.ratio())) + 6);
+                    rawTmp.resize(needIn * 2);
+                    const size_t gotIn = ring.read(rawTmp.data(), needIn);
+                    if (rs.isBypass()) {
+                        queue.insert(queue.end(), rawTmp.begin(), rawTmp.begin() + gotIn * 2);
+                        rs.seedHistory(rawTmp.data(), gotIn);
+                    } else {
+                        const size_t rf = rs.process(rawTmp.data(), gotIn, resampTmp);
+                        if (rf > 0) queue.insert(queue.end(), resampTmp.begin(), resampTmp.begin() + rf * 2);
+                    }
+                    qf = queue.size() / 2;
+                }
+                CHECK(qf >= 480, "drift sim resampled queue satisfied 480 frames");
+                std::memcpy(blockOut, queue.data(), 480 * 2 * sizeof(float));
+                queue.erase(queue.begin(), queue.begin() + 480 * 2);
+            }
+            allOut.insert(allOut.end(), blockOut, blockOut + 480 * 2);
+        }
+
+        const size_t totalFrames = allOut.size() / 2;
+        float maxStep = 0.0f;
+        for (size_t i = 10; i < totalFrames; ++i) {
+            const float dL = std::fabs(allOut[i * 2] - allOut[(i - 1) * 2]);
+            const float dR = std::fabs(allOut[i * 2 + 1] - allOut[(i - 1) * 2 + 1]);
+            maxStep = std::max(maxStep, std::max(dL, dR));
+        }
+        CHECK(driftEnteredCount >= 1, "drift sim engaged ASRC on high fill");
+        CHECK(driftExitedCount >= 1, "drift sim exited ASRC cleanly back to bypass (no stuck driftActive!)");
+        CHECK(maxStep < 0.095f, "drift sim maintained click-free continuity across 200 blocks");
+        std::printf("PASS: Hysteresis ASRC Drift Convergence & Clean Bypass Exit (entered=%d, exited=%d, maxStep=%.5f)\n",
+                    driftEnteredCount, driftExitedCount, maxStep);
+    }
+
     std::printf("ALL C++ ENGINE UNIT TESTS PASSED!\n");
     return 0;
 }

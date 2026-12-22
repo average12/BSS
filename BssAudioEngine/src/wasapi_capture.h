@@ -45,9 +45,14 @@ private:
     StereoRingBuffer ring_{16384};
     StereoResampler resampler_;
 
-    // Consumer-side (mixer thread) anti-static jitter cushion & crossfade state
+    // Consumer-side (mixer thread) anti-static jitter cushion, ASRC drift tracking & crossfade state
     bool primed_ = false;
     bool needsFadeIn_ = true;
+    bool driftActive_ = false;
+    StereoResampler driftResampler_;
+    std::vector<float> driftQueue_;
+    std::vector<float> driftRawTmp_;
+    std::vector<float> driftOutTmp_;
 
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> running_{false};

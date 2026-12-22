@@ -46,13 +46,27 @@ void StereoResampler::setRates(double srcRate, double dstRate) {
         srcRate_ = safeSrc;
         dstRate_ = safeDst;
         ratio_ = clampFiniteDouble(srcRate_ / dstRate_, 0.05, 20.0, 1.0);
-        bypass_ = std::fabs(ratio_ - 1.0) < 1e-6;
+        // Never silently snap to bypass while actively interpolating lookahead history;
+        // callers transition cleanly back to zero-copy bypass via flushToBypass().
+        if (!hasHistory_) {
+            bypass_ = std::fabs(ratio_ - 1.0) < 1e-6;
+        } else if (std::fabs(ratio_ - 1.0) >= 1e-6) {
+            bypass_ = false;
+        }
     }
 }
 
 void StereoResampler::setRatio(double ratio) {
     ratio_ = clampFiniteDouble(ratio, 0.05, 20.0, 1.0);
-    bypass_ = std::fabs(ratio_ - 1.0) < 1e-6;
+    // Critical anti-static invariant: once Hermite interpolation is active (hasHistory_ == true),
+    // crossing ratio == 1.0 (e.g. ASRC err == 0) MUST stay in continuous Hermite mode rather than
+    // silently flipping bypass_=true (which would drop buffered lookahead frames and leave stale hist_!).
+    // Callers exit back to zero-copy bypass explicitly via flushToBypass().
+    if (!hasHistory_) {
+        bypass_ = std::fabs(ratio_ - 1.0) < 1e-6;
+    } else if (std::fabs(ratio_ - 1.0) >= 1e-6) {
+        bypass_ = false;
+    }
 }
 
 void StereoResampler::seedHistory(const float* stereoFrames, size_t frames) {
@@ -97,6 +111,7 @@ size_t StereoResampler::process(const float* inStereo, size_t inFrames, std::vec
 
     if (bypass_) {
         outStereo.assign(inStereo, inStereo + inFrames * 2);
+        seedHistory(inStereo, inFrames);
         return inFrames;
     }
 

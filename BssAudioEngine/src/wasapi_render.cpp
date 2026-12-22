@@ -258,14 +258,15 @@ void WasapiRenderStream::threadMain() {
     std::vector<float> outBlock;
 
     // Anti-static clock-drift & jitter parameters:
-    // - 15ms pre-prime cushion absorbs mixer/WASAPI phase offset & game DPC spikes
-    // - Gentle +-0.25% ASRC drift-tracking smoothly keeps ring near 24ms with ZERO hard discards/clicks
-    // - Extreme safety ceiling (120ms) uses a 64-sample overlap crossfade instead of a hard step
-    const size_t minPrimeFrames = static_cast<size_t>(engineSampleRate_ * 15 / 1000);
-    const size_t targetFill = static_cast<size_t>(engineSampleRate_ * 24 / 1000);
-    const size_t lowDriftThresh = static_cast<size_t>(engineSampleRate_ * 12 / 1000);
-    const size_t highDriftThresh = static_cast<size_t>(engineSampleRate_ * 42 / 1000);
+    // - 20ms pre-prime cushion absorbs mixer/WASAPI phase offset & heavy GPU game DPC spikes
+    // - Gentle +-0.25% ASRC drift-tracking smoothly keeps ring near 28ms with ZERO hard discards/clicks
+    // - Extreme safety ceiling (120ms) trims smoothly with 1ms fade-in
+    const size_t minPrimeFrames = static_cast<size_t>(engineSampleRate_ * 20 / 1000);
+    const size_t targetFill = static_cast<size_t>(engineSampleRate_ * 28 / 1000);
+    const size_t lowDriftThresh = static_cast<size_t>(engineSampleRate_ * 14 / 1000);
+    const size_t highDriftThresh = static_cast<size_t>(engineSampleRate_ * 48 / 1000);
     const size_t extremeTrimThresh = static_cast<size_t>(engineSampleRate_ * 120 / 1000);
+    const UINT32 silentChunkFrames = std::max<UINT32>(1, std::min<UINT32>(bufferFrameCount, dstRate / 100));
     bool wasSilent = true;
     bool driftActive = false;
     int consecutiveErrors = 0;
@@ -301,10 +302,15 @@ void WasapiRenderStream::threadMain() {
         size_t ringAvail = ring_.availableRead();
         const size_t queuedFramesNow = resampledQueue.size() / 2;
 
-        // Wait for a small 15ms cushion when starting/recovering so the first block never underruns!
+        // Wait for a 20ms cushion when starting/recovering so the first block never underruns!
+        // Only write a small 10ms silent chunk if WASAPI padding is nearly empty (avoid packing 60ms of dead silence).
         if (wasSilent && queuedFramesNow == 0 && ringAvail < minPrimeFrames) {
+            if (padding > silentChunkFrames) {
+                continue;
+            }
+            const UINT32 toSilence = std::min<UINT32>(availFrames, silentChunkFrames);
             BYTE* dstBuf = nullptr;
-            hr = renderClient->GetBuffer(availFrames, &dstBuf);
+            hr = renderClient->GetBuffer(toSilence, &dstBuf);
             if (FAILED(hr)) {
                 if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
                     failed_.store(true, std::memory_order_release);
@@ -312,7 +318,7 @@ void WasapiRenderStream::threadMain() {
                 }
                 continue;
             }
-            hr = renderClient->ReleaseBuffer(availFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+            hr = renderClient->ReleaseBuffer(toSilence, AUDCLNT_BUFFERFLAGS_SILENT);
             if (FAILED(hr)) {
                 if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
                     failed_.store(true, std::memory_order_release);
@@ -335,17 +341,17 @@ void WasapiRenderStream::threadMain() {
         }
 
         // Hysteresis ASRC clock-drift tracking: eliminates crystal mismatch crackles on USB/BT headsets
-        // while staying in 0.00% CPU zero-copy bypass whenever ring fill is in [12ms, 42ms] and rates match!
+        // while staying in 0.00% CPU zero-copy bypass whenever ring fill is in [14ms, 48ms] and rates match!
+        // Exit driftActive cleanly once ringAvail returns inside target deadband (do NOT wait for
+        // resampledQueue.empty(), which previously deadlocked driftActive forever and caused bypass-flip static!).
         if (!wasSilent) {
             if (!driftActive && (ringAvail > highDriftThresh || ringAvail < lowDriftThresh)) {
                 driftActive = true;
-            } else if (driftActive && ringAvail >= (targetFill - 192) && ringAvail <= (targetFill + 192) && resampledQueue.empty()) {
+            } else if (driftActive && ratesMatch && ringAvail >= (targetFill - 192) && ringAvail <= (targetFill + 192)) {
                 driftActive = false;
-                if (ratesMatch) {
-                    const size_t fl = resampler_.flushToBypass(resampledChunk);
-                    if (fl > 0) {
-                        resampledQueue.insert(resampledQueue.end(), resampledChunk.begin(), resampledChunk.begin() + fl * 2);
-                    }
+                const size_t fl = resampler_.flushToBypass(resampledChunk);
+                if (fl > 0) {
+                    resampledQueue.insert(resampledQueue.end(), resampledChunk.begin(), resampledChunk.begin() + fl * 2);
                 }
             }
             if (driftActive || !ratesMatch) {
@@ -355,29 +361,38 @@ void WasapiRenderStream::threadMain() {
                 resampler_.setRatio(baseRatio * (1.0 + nudge));
             }
         } else {
-            driftActive = false;
-            resampler_.setRatio(baseRatio);
+            if (driftActive) {
+                driftActive = false;
+                resampler_.reset(static_cast<double>(engineSampleRate_), static_cast<double>(dstRate));
+            } else {
+                resampler_.setRatio(baseRatio);
+            }
         }
 
         // Zero-copy fast-path when engine sample rate matches device rate and clock is in steady deadband!
         if (resampler_.isBypass() && resampledQueue.empty()) {
             const size_t availRing = ring_.availableRead();
-            BYTE* dstBuf = nullptr;
-            hr = renderClient->GetBuffer(availFrames, &dstBuf);
-            if (FAILED(hr)) {
-                if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
-                    failed_.store(true, std::memory_order_release);
-                    break;
-                }
-                continue;
-            }
 
             if (availRing == 0) {
+                // If WASAPI still has audio queued ahead of the DAC, wait for the mixer thread instead of injecting zeros!
+                if (padding > 0) {
+                    continue;
+                }
+                const UINT32 toSilence = std::min<UINT32>(availFrames, silentChunkFrames);
+                BYTE* dstBuf = nullptr;
+                hr = renderClient->GetBuffer(toSilence, &dstBuf);
+                if (FAILED(hr)) {
+                    if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                        failed_.store(true, std::memory_order_release);
+                        break;
+                    }
+                    continue;
+                }
                 if (!wasSilent) {
                     xruns_.fetch_add(1, std::memory_order_relaxed);
                     wasSilent = true;
                 }
-                hr = renderClient->ReleaseBuffer(availFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+                hr = renderClient->ReleaseBuffer(toSilence, AUDCLNT_BUFFERFLAGS_SILENT);
                 if (FAILED(hr)) {
                     if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
                         failed_.store(true, std::memory_order_release);
@@ -389,10 +404,23 @@ void WasapiRenderStream::threadMain() {
                 continue;
             }
 
-            outBlock.resize(static_cast<size_t>(availFrames) * 2);
-            const size_t copyFrames = ring_.read(outBlock.data(), availFrames);
-            if (copyFrames < availFrames) {
-                std::memset(outBlock.data() + copyFrames * 2, 0, (availFrames - copyFrames) * 2 * sizeof(float));
+            // NEVER over-request availFrames when ring has valid audio < availFrames (e.g. 30-60ms BT/USB buffers)!
+            // Requesting min(availFrames, availRing) writes 100% real audio with ZERO zero-padding and ZERO false XRUNs!
+            const UINT32 writeFrames = static_cast<UINT32>(std::min<size_t>(availFrames, availRing));
+            BYTE* dstBuf = nullptr;
+            hr = renderClient->GetBuffer(writeFrames, &dstBuf);
+            if (FAILED(hr)) {
+                if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                    failed_.store(true, std::memory_order_release);
+                    break;
+                }
+                continue;
+            }
+
+            outBlock.resize(static_cast<size_t>(writeFrames) * 2);
+            const size_t copyFrames = ring_.read(outBlock.data(), writeFrames);
+            if (copyFrames < writeFrames) {
+                std::memset(outBlock.data() + copyFrames * 2, 0, (writeFrames - copyFrames) * 2 * sizeof(float));
             }
             if (wasSilent && copyFrames > 0) {
                 const size_t fade = std::min<size_t>(copyFrames, 48);
@@ -403,22 +431,11 @@ void WasapiRenderStream::threadMain() {
                 }
                 wasSilent = false;
             }
-            if (copyFrames < availFrames && copyFrames > 0) {
-                const size_t fade = std::min<size_t>(copyFrames, 48);
-                for (size_t i = 0; i < fade; ++i) {
-                    const size_t idx = copyFrames - fade + i;
-                    const float g = 1.0f - static_cast<float>(i) / static_cast<float>(fade);
-                    outBlock[idx * 2] *= g;
-                    outBlock[idx * 2 + 1] *= g;
-                }
-                xruns_.fetch_add(1, std::memory_order_relaxed);
-                wasSilent = true;
-            }
             if (copyFrames > 0) {
                 resampler_.seedHistory(outBlock.data(), copyFrames);
             }
-            writeToDeviceFormat(outBlock.data(), availFrames, dstBuf, dstCh, dstBits, dstFloat);
-            hr = renderClient->ReleaseBuffer(availFrames, 0);
+            writeToDeviceFormat(outBlock.data(), writeFrames, dstBuf, dstCh, dstBits, dstFloat);
+            hr = renderClient->ReleaseBuffer(writeFrames, 0);
             if (FAILED(hr)) {
                 if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
                     failed_.store(true, std::memory_order_release);
@@ -455,22 +472,25 @@ void WasapiRenderStream::threadMain() {
             }
         }
 
-        BYTE* dstBuf = nullptr;
-        hr = renderClient->GetBuffer(availFrames, &dstBuf);
-        if (FAILED(hr)) {
-            if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
-                failed_.store(true, std::memory_order_release);
-                break;
-            }
-            continue;
-        }
-
         if (queuedFrames == 0) {
+            if (padding > 0) {
+                continue;
+            }
+            const UINT32 toSilence = std::min<UINT32>(availFrames, silentChunkFrames);
+            BYTE* dstBuf = nullptr;
+            hr = renderClient->GetBuffer(toSilence, &dstBuf);
+            if (FAILED(hr)) {
+                if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                    failed_.store(true, std::memory_order_release);
+                    break;
+                }
+                continue;
+            }
             if (!wasSilent) {
                 xruns_.fetch_add(1, std::memory_order_relaxed);
                 wasSilent = true;
             }
-            hr = renderClient->ReleaseBuffer(availFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+            hr = renderClient->ReleaseBuffer(toSilence, AUDCLNT_BUFFERFLAGS_SILENT);
             if (FAILED(hr)) {
                 if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
                     failed_.store(true, std::memory_order_release);
@@ -482,14 +502,25 @@ void WasapiRenderStream::threadMain() {
             continue;
         }
 
-        outBlock.assign(static_cast<size_t>(availFrames) * 2, 0.0f);
-        const size_t copyFrames = std::min<size_t>(availFrames, queuedFrames);
-        std::memcpy(outBlock.data(), resampledQueue.data(), copyFrames * 2 * sizeof(float));
-        resampledQueue.erase(resampledQueue.begin(), resampledQueue.begin() + copyFrames * 2);
+        // Write strictly the available resampled frames (never zero-padding partial WASAPI headroom!)
+        const UINT32 writeFrames = static_cast<UINT32>(std::min<size_t>(availFrames, queuedFrames));
+        BYTE* dstBuf = nullptr;
+        hr = renderClient->GetBuffer(writeFrames, &dstBuf);
+        if (FAILED(hr)) {
+            if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                failed_.store(true, std::memory_order_release);
+                break;
+            }
+            continue;
+        }
+
+        outBlock.resize(static_cast<size_t>(writeFrames) * 2);
+        std::memcpy(outBlock.data(), resampledQueue.data(), static_cast<size_t>(writeFrames) * 2 * sizeof(float));
+        resampledQueue.erase(resampledQueue.begin(), resampledQueue.begin() + static_cast<size_t>(writeFrames) * 2);
 
         if (wasSilent) {
             // Smooth 1ms fade-in to avoid click when audio starts
-            const size_t fade = std::min<size_t>(copyFrames, 48);
+            const size_t fade = std::min<size_t>(writeFrames, 48);
             for (size_t i = 0; i < fade; ++i) {
                 const float g = static_cast<float>(i) / static_cast<float>(fade);
                 outBlock[i * 2] *= g;
@@ -497,21 +528,9 @@ void WasapiRenderStream::threadMain() {
             }
             wasSilent = false;
         }
-        if (copyFrames < availFrames) {
-            // Smooth fade-out at tail on partial underrun
-            const size_t fade = std::min<size_t>(copyFrames, 48);
-            for (size_t i = 0; i < fade; ++i) {
-                const size_t idx = copyFrames - fade + i;
-                const float g = 1.0f - static_cast<float>(i) / static_cast<float>(fade);
-                outBlock[idx * 2] *= g;
-                outBlock[idx * 2 + 1] *= g;
-            }
-            xruns_.fetch_add(1, std::memory_order_relaxed);
-            wasSilent = true;
-        }
 
-        writeToDeviceFormat(outBlock.data(), availFrames, dstBuf, dstCh, dstBits, dstFloat);
-        hr = renderClient->ReleaseBuffer(availFrames, 0);
+        writeToDeviceFormat(outBlock.data(), writeFrames, dstBuf, dstCh, dstBits, dstFloat);
+        hr = renderClient->ReleaseBuffer(writeFrames, 0);
         if (FAILED(hr)) {
             if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
                 failed_.store(true, std::memory_order_release);

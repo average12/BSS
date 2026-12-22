@@ -984,12 +984,16 @@ bool UsbMicServer::pullChannelSinkAudio(int32_t channelId, float* dstInterleaved
         return false;
     }
 
-    // 20ms jitter pre-buffer cushion (~960 frames @ 48kHz) when starting or recovering from underrun:
-    // Windows usbaudio.sys delivers ISO OUT URBs in 10ms bursts; pre-buffering 20ms absorbs heavy
-    // game CPU/GPU load jitter completely so playback never crackles or drops out!
+    // 25ms jitter pre-buffer cushion (~1200 frames @ 48kHz) when starting or recovering from underrun:
+    // Windows usbaudio.sys delivers ISO OUT URBs in 10ms bursts; priming to 1200 frames ensures that
+    // after reading the first 480-frame block, 720 frames remain (> kLowDrift = 672) so Block 2 never
+    // false-triggers ASRC or underruns under heavy game CPU/GPU load!
+    constexpr size_t kTargetFill = 1200; // 25ms @ 48kHz
+    constexpr size_t kLowDrift = 672;    // 14ms @ 48kHz
+    constexpr size_t kHighDrift = 2160;  // 45ms @ 48kHz
     const size_t minPrimeFrames = (engineSampleRate == 48000)
-        ? std::max<size_t>(frames * 2, 960)
-        : std::max<size_t>(static_cast<size_t>(std::ceil(frames * (48000.0 / std::max(engineSampleRate, 8000)))) * 2, 960);
+        ? std::max<size_t>(frames * 2 + 240, kTargetFill)
+        : std::max<size_t>(static_cast<size_t>(std::ceil(frames * (48000.0 / std::max(engineSampleRate, 8000)))) * 2 + 240, kTargetFill);
     if (!slot->sinkPrimed) {
         if (altActive && avail < minPrimeFrames) {
             std::memset(dstInterleavedStereo, 0, frames * 2 * sizeof(float));
@@ -1002,12 +1006,16 @@ bool UsbMicServer::pullChannelSinkAudio(int32_t channelId, float* dstInterleaved
         slot->sinkPrimed = true;
         slot->sinkNeedsFadeIn = true;
         slot->sinkDriftActive = false;
+        slot->sinkResampQueue.clear();
+        slot->sinkResampler.reset(48000.0, static_cast<double>(std::max(engineSampleRate, 8000)));
     }
 
     if (avail == 0 && queuedNow == 0) {
         slot->sinkPrimed = false;
         slot->sinkNeedsFadeIn = true;
         slot->sinkDriftActive = false;
+        slot->sinkResampQueue.clear();
+        slot->sinkResampler.reset(48000.0, static_cast<double>(std::max(engineSampleRate, 8000)));
         std::memset(dstInterleavedStereo, 0, frames * 2 * sizeof(float));
         return false;
     }
@@ -1036,23 +1044,19 @@ bool UsbMicServer::pullChannelSinkAudio(int32_t channelId, float* dstInterleaved
     // Hysteresis ASRC clock-drift tracking (+-0.25% = +-4 cents, completely inaudible!):
     // Smoothly keeps USB ISO OUT ring fill near 25ms (1200 frames) with ZERO dropped samples or mid-game clicks,
     // while staying in 0.00% CPU zero-copy bypass whenever fill is in [14ms, 45ms] and engineSampleRate == 48000!
-    constexpr size_t kTargetFill = 1200; // 25ms @ 48kHz
-    constexpr size_t kLowDrift = 672;    // 14ms @ 48kHz
-    constexpr size_t kHighDrift = 2160;  // 45ms @ 48kHz
+    // Exit sinkDriftActive cleanly once avail returns inside target deadband (never gate on sinkResampQueue.empty()!).
     const double baseRatio = 48000.0 / static_cast<double>(std::max(engineSampleRate, 8000));
     const bool ratesMatch = (engineSampleRate == 48000);
 
     if (!slot->sinkDriftActive && (avail > kHighDrift || (altActive && avail < kLowDrift))) {
         slot->sinkDriftActive = true;
-    } else if (slot->sinkDriftActive && avail >= (kTargetFill - 192) && avail <= (kTargetFill + 192) && slot->sinkResampQueue.empty()) {
+    } else if (slot->sinkDriftActive && ratesMatch && avail >= (kTargetFill - 192) && avail <= (kTargetFill + 192)) {
         slot->sinkDriftActive = false;
-        if (ratesMatch) {
-            const size_t fl = slot->sinkResampler.flushToBypass(slot->sinkResampTmp);
-            if (fl > 0) {
-                slot->sinkResampQueue.insert(slot->sinkResampQueue.end(),
-                                             slot->sinkResampTmp.begin(),
-                                             slot->sinkResampTmp.begin() + fl * 2);
-            }
+        const size_t fl = slot->sinkResampler.flushToBypass(slot->sinkResampTmp);
+        if (fl > 0) {
+            slot->sinkResampQueue.insert(slot->sinkResampQueue.end(),
+                                         slot->sinkResampTmp.begin(),
+                                         slot->sinkResampTmp.begin() + fl * 2);
         }
     }
 
@@ -1060,8 +1064,6 @@ bool UsbMicServer::pullChannelSinkAudio(int32_t channelId, float* dstInterleaved
         const double err = static_cast<double>(static_cast<int64_t>(avail) - static_cast<int64_t>(kTargetFill));
         const double nudge = std::clamp(err / (48000.0 * 4.0), -0.0025, 0.0025);
         slot->sinkResampler.setRatio(baseRatio * (1.0 + nudge));
-    } else {
-        slot->sinkResampler.setRatio(1.0);
     }
 
     size_t outValidFrames = 0;
@@ -1080,20 +1082,29 @@ bool UsbMicServer::pullChannelSinkAudio(int32_t channelId, float* dstInterleaved
         size_t qFrames = slot->sinkResampQueue.size() / 2;
         if (qFrames < frames) {
             const size_t needOut = frames - qFrames;
-            const size_t needIn = std::min<size_t>(
-                slot->ring.availableRead(),
-                static_cast<size_t>(std::ceil(static_cast<double>(needOut) * slot->sinkResampler.ratio())) + 6);
+            const size_t needIn = slot->sinkResampler.isBypass()
+                ? std::min<size_t>(slot->ring.availableRead(), needOut)
+                : std::min<size_t>(
+                      slot->ring.availableRead(),
+                      static_cast<size_t>(std::ceil(static_cast<double>(needOut) * slot->sinkResampler.ratio())) + 6);
             if (needIn > 0) {
                 slot->sinkRawTmp.resize(needIn * 2);
                 const size_t gotIn = slot->ring.read(slot->sinkRawTmp.data(), needIn);
                 if (gotIn > 0) {
-                    const size_t rf = slot->sinkResampler.process(slot->sinkRawTmp.data(), gotIn, slot->sinkResampTmp);
-                    if (rf > 0) {
+                    if (slot->sinkResampler.isBypass()) {
                         slot->sinkResampQueue.insert(slot->sinkResampQueue.end(),
-                                                     slot->sinkResampTmp.begin(),
-                                                     slot->sinkResampTmp.begin() + rf * 2);
-                        qFrames = slot->sinkResampQueue.size() / 2;
+                                                     slot->sinkRawTmp.begin(),
+                                                     slot->sinkRawTmp.begin() + gotIn * 2);
+                        slot->sinkResampler.seedHistory(slot->sinkRawTmp.data(), gotIn);
+                    } else {
+                        const size_t rf = slot->sinkResampler.process(slot->sinkRawTmp.data(), gotIn, slot->sinkResampTmp);
+                        if (rf > 0) {
+                            slot->sinkResampQueue.insert(slot->sinkResampQueue.end(),
+                                                         slot->sinkResampTmp.begin(),
+                                                         slot->sinkResampTmp.begin() + rf * 2);
+                        }
                     }
+                    qFrames = slot->sinkResampQueue.size() / 2;
                 }
             }
         }

@@ -119,6 +119,9 @@ bool WasapiCaptureStream::start() {
     ring_.resetStopped();
     primed_ = false;
     needsFadeIn_ = true;
+    driftActive_ = false;
+    driftQueue_.clear();
+    driftResampler_.reset(static_cast<double>(engineSampleRate_), static_cast<double>(engineSampleRate_));
     worker_ = std::thread(&WasapiCaptureStream::threadMain, this);
     return true;
 }
@@ -133,31 +136,39 @@ void WasapiCaptureStream::stop() {
 
 size_t WasapiCaptureStream::readFrames(float* outStereo, size_t frames) {
     if (!outStereo || frames == 0) return 0;
-    const size_t avail = ring_.availableRead();
-    if (avail == 0) {
+    size_t avail = ring_.availableRead();
+    const size_t queuedNow = driftQueue_.size() / 2;
+    if (avail == 0 && queuedNow == 0) {
         primed_ = false;
         needsFadeIn_ = true;
+        driftActive_ = false;
+        driftResampler_.reset(static_cast<double>(engineSampleRate_), static_cast<double>(engineSampleRate_));
         return 0;
     }
 
-    // 15ms jitter pre-buffer cushion on stream start or underrun recovery:
-    // Absorbs WASAPI 10ms vs QPC mixer 10ms clock phase jitter under heavy GPU/CPU game load
-    // so Process Loopback / mic capture NEVER slams hard zero gaps into game audio!
-    const size_t minPrime = std::max<size_t>(frames, static_cast<size_t>(engineSampleRate_ * 15 / 1000));
+    // 25ms jitter pre-buffer cushion (~1200 frames @ 48kHz) on stream start or underrun recovery:
+    // After reading the first 10ms block (480 frames), 15ms (720 frames) remain (> lowDriftThresh = 12ms)
+    // so Process Loopback / mic capture NEVER slams zero gaps or false-triggers ASRC on Block 2!
+    const size_t targetFill = std::max<size_t>(frames * 2 + 240, static_cast<size_t>(engineSampleRate_ * 25 / 1000));
+    const size_t lowDriftThresh = static_cast<size_t>(engineSampleRate_ * 12 / 1000);
+    const size_t highDriftThresh = static_cast<size_t>(engineSampleRate_ * 45 / 1000);
     if (!primed_) {
-        if (avail < minPrime) {
+        if (avail < targetFill) {
             return 0;
         }
         primed_ = true;
         needsFadeIn_ = true;
+        driftActive_ = false;
+        driftQueue_.clear();
+        driftResampler_.reset(static_cast<double>(engineSampleRate_), static_cast<double>(engineSampleRate_));
     }
 
-    // Guard against extreme latency drift (>75ms) with a smooth 64-sample overlap crossfade instead of a hard click!
-    const size_t maxKeep = static_cast<size_t>(engineSampleRate_ * 75 / 1000);
+    // Guard against extreme latency drift (>120ms, e.g. game freeze) with a smooth 64-sample overlap crossfade!
+    const size_t maxKeep = static_cast<size_t>(engineSampleRate_ * 120 / 1000);
     float fadeTail[64 * 2]{};
     size_t crossfadeLen = 0;
     if (avail > maxKeep + frames) {
-        const size_t excess = avail - (engineSampleRate_ * 30 / 1000);
+        const size_t excess = avail - targetFill;
         crossfadeLen = std::min<size_t>(64, excess);
         if (crossfadeLen > 0) {
             ring_.read(fadeTail, crossfadeLen);
@@ -165,12 +176,74 @@ size_t WasapiCaptureStream::readFrames(float* outStereo, size_t frames) {
                 ring_.discard(excess - crossfadeLen);
             }
         }
+        driftQueue_.clear();
+        driftResampler_.reset(static_cast<double>(engineSampleRate_), static_cast<double>(engineSampleRate_));
+        driftActive_ = false;
+        avail = ring_.availableRead();
     }
 
-    const size_t got = ring_.read(outStereo, frames);
+    // Hysteresis +-0.25% ASRC clock-drift tracking: eliminates WASAPI-vs-QPC crystal drift crackles
+    // while running in 0.00% CPU zero-copy bypass whenever ring fill is in [12ms, 45ms]!
+    if (!driftActive_ && (avail > highDriftThresh || avail < lowDriftThresh)) {
+        driftActive_ = true;
+    } else if (driftActive_ && avail >= (targetFill - 192) && avail <= (targetFill + 192)) {
+        driftActive_ = false;
+        const size_t fl = driftResampler_.flushToBypass(driftOutTmp_);
+        if (fl > 0) {
+            driftQueue_.insert(driftQueue_.end(), driftOutTmp_.begin(), driftOutTmp_.begin() + fl * 2);
+        }
+    }
+    if (driftActive_) {
+        const double err = static_cast<double>(static_cast<int64_t>(avail) - static_cast<int64_t>(targetFill));
+        const double nudge = std::clamp(err / (static_cast<double>(engineSampleRate_) * 4.0), -0.0025, 0.0025);
+        driftResampler_.setRatio(1.0 + nudge);
+    }
+
+    size_t got = 0;
+    if (driftResampler_.isBypass() && driftQueue_.empty()) {
+        got = ring_.read(outStereo, frames);
+        if (got > 0) {
+            driftResampler_.seedHistory(outStereo, got);
+        }
+    } else {
+        size_t qFrames = driftQueue_.size() / 2;
+        if (qFrames < frames) {
+            const size_t needOut = frames - qFrames;
+            const size_t needIn = driftResampler_.isBypass()
+                ? std::min<size_t>(ring_.availableRead(), needOut)
+                : std::min<size_t>(
+                      ring_.availableRead(),
+                      static_cast<size_t>(std::ceil(static_cast<double>(needOut) * driftResampler_.ratio())) + 6);
+            if (needIn > 0) {
+                driftRawTmp_.resize(needIn * 2);
+                const size_t gotIn = ring_.read(driftRawTmp_.data(), needIn);
+                if (gotIn > 0) {
+                    if (driftResampler_.isBypass()) {
+                        driftQueue_.insert(driftQueue_.end(), driftRawTmp_.begin(), driftRawTmp_.begin() + gotIn * 2);
+                        driftResampler_.seedHistory(driftRawTmp_.data(), gotIn);
+                    } else {
+                        const size_t rf = driftResampler_.process(driftRawTmp_.data(), gotIn, driftOutTmp_);
+                        if (rf > 0) {
+                            driftQueue_.insert(driftQueue_.end(), driftOutTmp_.begin(), driftOutTmp_.begin() + rf * 2);
+                        }
+                    }
+                    qFrames = driftQueue_.size() / 2;
+                }
+            }
+        }
+        got = std::min<size_t>(frames, qFrames);
+        if (got > 0) {
+            std::memcpy(outStereo, driftQueue_.data(), got * 2 * sizeof(float));
+            driftQueue_.erase(driftQueue_.begin(), driftQueue_.begin() + got * 2);
+        }
+    }
+
     if (got == 0) {
         primed_ = false;
         needsFadeIn_ = true;
+        driftActive_ = false;
+        driftQueue_.clear();
+        driftResampler_.reset(static_cast<double>(engineSampleRate_), static_cast<double>(engineSampleRate_));
         return 0;
     }
 
@@ -205,6 +278,9 @@ size_t WasapiCaptureStream::readFrames(float* outStereo, size_t frames) {
         std::memset(outStereo + got * 2, 0, (frames - got) * 2 * sizeof(float));
         primed_ = false;
         needsFadeIn_ = true;
+        driftActive_ = false;
+        driftQueue_.clear();
+        driftResampler_.reset(static_cast<double>(engineSampleRate_), static_cast<double>(engineSampleRate_));
     }
     return got;
 }

@@ -341,7 +341,7 @@ impl FlightRecorder {
                 writer.write_json(&json!({
                     "type": "session_start",
                     "ts_ms": unix_ms_now(),
-                    "version": "2.0.25",
+                    "version": "2.0.26",
                     "pid": pid,
                     "host": host,
                     "logical_cores": logical_cores,
