@@ -4,8 +4,21 @@ use crate::win32::{self, HotkeySpec, InstalledApp};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+// Serializes all hardware sidetone COM calls across background threads and drops stale commands/replies
+static SIDETONE_COM_LOCK: Mutex<()> = Mutex::new(());
+static SIDETONE_LATEST_SEQ: AtomicU64 = AtomicU64::new(0);
+// Bumped whenever the user renames/removes a channel or mix or imports a profile so delayed bss-rebrand aborts
+static REBRAND_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn bump_rebrand_gen() {
+    REBRAND_GEN.fetch_add(1, Ordering::AcqRel);
+}
 
 #[derive(Clone, Debug)]
 pub struct VirtualMicPair {
@@ -60,6 +73,8 @@ pub struct AudioController {
     pub usb_mic_endpoints: HashMap<i32, String>,
     pub usb_ch_endpoints: HashMap<i32, String>,
     pub failed_hotkeys: Vec<String>,
+    pub failed_hotkey_ids: Vec<i32>,
+    pub sidebar_sync_needed: bool,
     pub process_memory_mb: f64,
     pub process_cpu_percent: f32,
     cpu_monitor: win32::ProcessCpuMonitor,
@@ -87,7 +102,8 @@ pub struct AudioController {
     pub driver_installing: bool,
     pub driver_install_note: String,
     pub monitor_sidetone_state: i32, // -1 = none, 0 = live/unmuted, 1 = muted
-    sidetone_rx: Option<Receiver<i32>>,
+    sidetone_seq: u64,
+    sidetone_rx: Option<Receiver<(u64, i32)>>,
 
     last_device_seq: u64,
     last_session_poll: Instant,
@@ -211,6 +227,8 @@ impl AudioController {
             usb_mic_endpoints: HashMap::new(),
             usb_ch_endpoints: HashMap::new(),
             failed_hotkeys: Vec::new(),
+            failed_hotkey_ids: Vec::new(),
+            sidebar_sync_needed: false,
             process_memory_mb: win32::get_process_memory_mb(),
             process_cpu_percent: 0.0,
             cpu_monitor: win32::ProcessCpuMonitor::new(),
@@ -230,6 +248,7 @@ impl AudioController {
             driver_installing: false,
             driver_install_note: String::new(),
             monitor_sidetone_state: -1,
+            sidetone_seq: 0,
             sidetone_rx: None,
             last_device_seq: 0,
             last_session_poll: now,
@@ -281,7 +300,8 @@ impl AudioController {
     pub fn tick(&mut self, ui_visible: bool, need_sessions: bool, fx_rack_open: bool, poll_meters: bool) {
         // 1. Check background engine init completion
         if let Some(rx) = &self.init_rx {
-            if let Ok(res) = rx.try_recv() {
+            match rx.try_recv() {
+            Ok(res) => {
                 self.devices = res.devices;
                 self.virtual_pairs = detect_virtual_mic_pairs(&self.devices);
                 self.sessions = res.sessions;
@@ -352,11 +372,18 @@ impl AudioController {
                         .map(|c| (c.id, c.name.clone(), c.source_type))
                         .collect();
                     let vpairs = self.virtual_pairs.clone();
+                    let rebrand_gen = REBRAND_GEN.load(Ordering::Acquire);
                     std::thread::Builder::new()
                         .name("bss-rebrand".into())
                         .spawn(move || {
                             std::thread::sleep(Duration::from_millis(1200));
+                            if REBRAND_GEN.load(Ordering::Acquire) != rebrand_gen {
+                                return;
+                            }
                             for (mid, mname, use_usb, outs) in &mixes {
+                                if REBRAND_GEN.load(Ordering::Acquire) != rebrand_gen {
+                                    return;
+                                }
                                 if *use_usb {
                                     let wn = to_wide_null(mname);
                                     unsafe { bss_usb_mic_rename_for_mix(*mid, wn.as_ptr()) };
@@ -371,6 +398,9 @@ impl AudioController {
                             }
                             if usb_ok {
                                 for (cid, cname, stype) in &chs {
+                                    if REBRAND_GEN.load(Ordering::Acquire) != rebrand_gen {
+                                        return;
+                                    }
                                     if channel_uses_virtual_playback(*stype) {
                                         let wn = to_wide_null(cname);
                                         unsafe { bss_usb_ch_rename(*cid, wn.as_ptr()) };
@@ -381,11 +411,18 @@ impl AudioController {
                         .ok();
                 }
             }
+            Err(TryRecvError::Disconnected) => {
+                self.init_rx = None;
+                self.engine_ready = true;
+            }
+            Err(TryRecvError::Empty) => {}
+            }
         }
 
         // 1b. Check async elevated Virtual Audio Driver install completion
         if let Some(rx) = &self.driver_install_rx {
-            if let Ok(installed) = rx.try_recv() {
+            match rx.try_recv() {
+            Ok(installed) => {
                 self.driver_install_rx = None;
                 self.driver_installing = false;
                 self.usb_mic_driver_available = installed;
@@ -418,27 +455,54 @@ impl AudioController {
                     self.driver_install_note = "Driver install was cancelled or failed. Click Install Driver again and accept the UAC prompt.".into();
                 }
             }
+            Err(TryRecvError::Disconnected) => {
+                self.driver_install_rx = None;
+                self.driver_installing = false;
+                self.driver_install_note = "Driver install exited unexpectedly. Please try again.".into();
+            }
+            Err(TryRecvError::Empty) => {}
+            }
         }
 
         // 2. Check background installed apps scan
         if let Some(rx) = &self.apps_rx {
-            if let Ok(apps) = rx.try_recv() {
-                self.installed_apps = apps;
-                self.apps_rx = None;
+            match rx.try_recv() {
+                Ok(apps) => {
+                    self.installed_apps = apps;
+                    self.apps_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.apps_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
         // 3. Check async VST3 scan & hardware sidetone probe completion
         if let Some(rx) = &self.vst_rx {
-            if let Ok(vsts) = rx.try_recv() {
-                self.scanned_vsts = Some(vsts);
-                self.vst_rx = None;
+            match rx.try_recv() {
+                Ok(vsts) => {
+                    self.scanned_vsts = Some(vsts);
+                    self.vst_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.vst_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.sidetone_rx {
-            if let Ok(st) = rx.try_recv() {
-                self.monitor_sidetone_state = st;
-                self.sidetone_rx = None;
+            match rx.try_recv() {
+                Ok((seq, st)) => {
+                    if seq == self.sidetone_seq {
+                        self.monitor_sidetone_state = st;
+                        self.sidetone_rx = None;
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.sidetone_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
@@ -461,23 +525,35 @@ impl AudioController {
             }
         }
         if let Some(rx) = &self.dev_refresh_rx {
-            if let Ok((devs, sessions)) = rx.try_recv() {
-                self.dev_refresh_rx = None;
-                self.devices = devs;
-                self.virtual_pairs = detect_virtual_mic_pairs(&self.devices);
-                self.sessions = sessions;
-                self.apply_smart_switch_if_needed();
-                self.refresh_usb_counts();
-                let auto_mute = self.config.settings.auto_mute_hardware_sidetone;
-                self.refresh_monitor_sidetone_async(auto_mute);
+            match rx.try_recv() {
+                Ok((devs, sessions)) => {
+                    self.dev_refresh_rx = None;
+                    self.devices = devs;
+                    self.virtual_pairs = detect_virtual_mic_pairs(&self.devices);
+                    self.sessions = sessions;
+                    self.apply_smart_switch_if_needed();
+                    self.refresh_usb_counts();
+                    let auto_mute = self.config.settings.auto_mute_hardware_sidetone;
+                    self.refresh_monitor_sidetone_async(auto_mute);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.dev_refresh_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
 
         // 5. Async session polling & lightweight telemetry (zero synchronous COM stutters on UI thread!)
         if let Some(rx) = &self.sessions_rx {
-            if let Ok(sessions) = rx.try_recv() {
-                self.sessions = sessions;
-                self.sessions_rx = None;
+            match rx.try_recv() {
+                Ok(sessions) => {
+                    self.sessions = sessions;
+                    self.sessions_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.sessions_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
         let session_interval = if need_sessions {
@@ -592,14 +668,24 @@ impl AudioController {
         if !self.pending_ch_usb_renames.is_empty() && now.duration_since(self.last_ch_rename_at) >= Duration::from_millis(400) {
             let pending: Vec<(i32, String)> = self.pending_ch_usb_renames.drain().collect();
             for (cid, name) in pending {
-                let wn = to_wide_null(&name);
-                unsafe { bss_usb_ch_rename(cid, wn.as_ptr()) };
+                if self.usb_mic_driver_available
+                    && self
+                        .config
+                        .channels
+                        .iter()
+                        .any(|c| c.id == cid && channel_uses_virtual_playback(c.source_type))
+                {
+                    let wn = to_wide_null(&name);
+                    unsafe { bss_usb_ch_rename(cid, wn.as_ptr()) };
+                }
             }
         }
         if !self.pending_mix_renames.is_empty() && now.duration_since(self.last_mix_rename_at) >= Duration::from_millis(400) {
             let pending: Vec<(i32, String)> = self.pending_mix_renames.drain().collect();
             for (mid, _name) in pending {
-                self.sync_mix_to_engine(mid);
+                if self.config.mixes.iter().any(|m| m.id == mid) {
+                    self.sync_mix_to_engine(mid);
+                }
             }
         }
 
@@ -818,6 +904,7 @@ impl AudioController {
     }
 
     pub fn rename_channel(&mut self, ch_id: i32, new_name: String) {
+        bump_rebrand_gen();
         let mut should_rename_usb = false;
         let usb_label = if new_name.trim().is_empty() { "Channel".to_string() } else { new_name.clone() };
         if let Some(ch) = self.config.channels.iter_mut().find(|c| c.id == ch_id) {
@@ -827,11 +914,14 @@ impl AudioController {
         if should_rename_usb {
             self.pending_ch_usb_renames.insert(ch_id, usb_label);
             self.last_ch_rename_at = Instant::now();
+        } else {
+            self.pending_ch_usb_renames.remove(&ch_id);
         }
         self.mark_dirty();
     }
 
     pub fn rename_mix(&mut self, mix_id: i32, new_name: String) {
+        bump_rebrand_gen();
         let usb_label = if new_name.trim().is_empty() { "Mix".to_string() } else { new_name.clone() };
         if let Some(m) = self.config.mixes.iter_mut().find(|m| m.id == mix_id) {
             m.name = new_name;
@@ -859,8 +949,7 @@ impl AudioController {
     }
 
     pub fn add_channel(&mut self, mut ch: ChannelModel) -> i32 {
-        let id = self.config.next_channel_id;
-        self.config.next_channel_id += 1;
+        let id = self.config.alloc_channel_id();
         ch.id = id;
         let is_capture_mic = ch.source_type == 1;
         self.config.channels.push(ch);
@@ -898,6 +987,8 @@ impl AudioController {
     }
 
     pub fn remove_channel(&mut self, ch_id: i32) {
+        bump_rebrand_gen();
+        self.pending_ch_usb_renames.remove(&ch_id);
         self.config.channels.retain(|c| c.id != ch_id);
         self.config.cells.retain(|c| c.channel_id != ch_id);
         unsafe { bss_channel_remove(ch_id) };
@@ -956,8 +1047,7 @@ impl AudioController {
     /// - Reuses an unused legacy kernel virtual cable if one is available, OR
     /// - Automatically creates a brand-new Direct BSS Virtual USB Microphone (scales past 3 to 16+ outputs!).
     pub fn add_mix(&mut self, name: String, icon_kind: String) -> i32 {
-        let id = self.config.next_mix_id;
-        self.config.next_mix_id += 1;
+        let id = self.config.alloc_mix_id();
 
         let used_renders: HashSet<String> = self
             .config
@@ -1013,6 +1103,8 @@ impl AudioController {
         if self.config.mixes.len() <= 1 {
             return;
         }
+        bump_rebrand_gen();
+        self.pending_mix_renames.remove(&mix_id);
         self.config.mixes.retain(|m| m.id != mix_id);
         self.config.cells.retain(|c| c.mix_id != mix_id);
         unsafe { bss_mix_remove(mix_id) };
@@ -1070,16 +1162,19 @@ impl AudioController {
             self.monitor_sidetone_state = -1;
             return;
         }
+        let seq = SIDETONE_LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        self.sidetone_seq = seq;
         let (tx, rx) = mpsc::channel();
         self.sidetone_rx = Some(rx);
         std::thread::Builder::new()
             .name("bss-sidetone".into())
             .spawn(move || {
-                if auto_mute {
+                let _guard = SIDETONE_COM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if auto_mute && SIDETONE_LATEST_SEQ.load(Ordering::Acquire) == seq {
                     ffi::set_device_sidetone_muted(&dev_id, true);
                 }
                 let st = ffi::get_device_sidetone_state(&dev_id);
-                let _ = tx.send(st);
+                let _ = tx.send((seq, st));
             })
             .ok();
     }
@@ -1089,18 +1184,21 @@ impl AudioController {
         if dev_id.is_empty() {
             return;
         }
-        // Optimistic update for crisp UI feedback, confirmed asynchronously via COM
+        // Optimistic update for crisp UI feedback, confirmed asynchronously via serialized COM lock
         if self.monitor_sidetone_state >= 0 {
             self.monitor_sidetone_state = if muted { 1 } else { 0 };
         }
+        let seq = SIDETONE_LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        self.sidetone_seq = seq;
         let (tx, rx) = mpsc::channel();
         self.sidetone_rx = Some(rx);
         std::thread::Builder::new()
             .name("bss-sidetone-set".into())
             .spawn(move || {
+                let _guard = SIDETONE_COM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 ffi::set_device_sidetone_muted(&dev_id, muted);
                 let st = ffi::get_device_sidetone_state(&dev_id);
-                let _ = tx.send(st);
+                let _ = tx.send((seq, st));
             })
             .ok();
     }
@@ -1255,6 +1353,7 @@ impl AudioController {
     /// Cleanly replaces the active profile: tears down stale engine channels/mixes/VSTs/pads,
     /// reinitializes the audio engine with the imported sample rate & buffer size, and syncs hotkeys!
     pub fn import_profile_config(&mut self, mut new_cfg: MixerConfig) {
+        bump_rebrand_gen();
         new_cfg.sanitize();
         self.pending_ch_usb_renames.clear();
         self.pending_mix_renames.clear();
@@ -1264,6 +1363,7 @@ impl AudioController {
         self.mix_smooth_levels.clear();
         self.pad_states.clear();
         self.config = new_cfg;
+        self.sidebar_sync_needed = true;
         let sr = self.config.settings.sample_rate;
         let bf = self.config.settings.buffer_frames;
         unsafe {
@@ -1274,6 +1374,32 @@ impl AudioController {
         self.refresh_usb_counts();
         self.rebuild_hotkey_map();
         self.mark_dirty();
+    }
+
+    pub fn is_hotkey_action_failed(&self, match_fn: impl Fn(&HotkeyAction) -> bool) -> bool {
+        self.hotkey_actions
+            .iter()
+            .any(|(id, act)| match_fn(act) && self.failed_hotkey_ids.contains(id))
+    }
+
+    pub fn is_channel_hotkey_failed(&self, ch_id: i32) -> bool {
+        self.is_hotkey_action_failed(|a| matches!(a, HotkeyAction::ChannelMute(id) if *id == ch_id))
+    }
+
+    pub fn is_mix_hotkey_failed(&self, mix_id: i32) -> bool {
+        self.is_hotkey_action_failed(|a| matches!(a, HotkeyAction::MixMute(id) if *id == mix_id))
+    }
+
+    pub fn is_pad_hotkey_failed(&self, pad_id: i32) -> bool {
+        self.is_hotkey_action_failed(|a| matches!(a, HotkeyAction::SoundPad(id) if *id == pad_id))
+    }
+
+    pub fn is_stop_all_hotkey_failed(&self) -> bool {
+        self.is_hotkey_action_failed(|a| matches!(a, HotkeyAction::StopAllSounds))
+    }
+
+    pub fn is_cycle_mix_hotkey_failed(&self) -> bool {
+        self.is_hotkey_action_failed(|a| matches!(a, HotkeyAction::CycleMonitorMix))
     }
 
     pub fn rebuild_hotkey_map(&mut self) {

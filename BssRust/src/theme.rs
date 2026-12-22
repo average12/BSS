@@ -79,12 +79,15 @@ pub fn setup_wave_theme(ctx: &egui::Context) {
         st.spacing.button_padding = vec2(10.0, 5.0);
         st.spacing.slider_width = 140.0;
         st.interaction.tooltip_delay = 0.35;
+        // Zero-spin pro-DAW UI: instant crisp hover/toggle states prevent egui from requesting
+        // 800+ FPS continuous animation repaints on every pointer hover/move!
+        st.animation_time = 0.0;
     });
 }
 
 pub fn parse_hex_color(hex: &str, fallback: Color32) -> Color32 {
     let h = hex.trim().trim_start_matches('#');
-    if h.len() == 6 {
+    if h.len() == 6 && h.is_ascii() {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&h[0..2], 16),
             u8::from_str_radix(&h[2..4], 16),
@@ -407,5 +410,28 @@ pub fn draw_badge(p: &Painter, rect: Rect, color: Color32, icon_kind: &str, tex:
     } else {
         p.rect_filled(rect, CornerRadius::same(rounding), color);
         draw_category_icon(p, icon_kind, rect.center(), rect.width() * 0.62, Color32::from_rgba_unmultiplied(255, 255, 255, 240));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_hex_color_utf8_safety() {
+        let fb = Color32::from_rgb(0xAA, 0xBB, 0xCC);
+        // 6-byte multi-byte UTF-8 strings must never panic on byte slicing
+        assert_eq!(parse_hex_color("#aébcd", fb), fb);
+        assert_eq!(parse_hex_color("#😀ab", fb), fb);
+        assert_eq!(parse_hex_color("ééé", fb), fb);
+        assert_eq!(parse_hex_color("", fb), fb);
+        assert_eq!(parse_hex_color("#", fb), fb);
+        assert_eq!(parse_hex_color("#12345", fb), fb);
+        assert_eq!(parse_hex_color("#1234567", fb), fb);
+        assert_eq!(parse_hex_color("#zzzzzz", fb), fb);
+        // Valid hex strings
+        assert_eq!(parse_hex_color("#123456", fb), Color32::from_rgb(0x12, 0x34, 0x56));
+        assert_eq!(parse_hex_color("  #1ad1a5  ", fb), Color32::from_rgb(0x1A, 0xD1, 0xA5));
+        assert_eq!(parse_hex_color("FF0080", fb), Color32::from_rgb(0xFF, 0x00, 0x80));
     }
 }

@@ -16,15 +16,17 @@ pub struct BssDfState {
 #[no_mangle]
 pub extern "C" fn bss_df_create(atten_lim_db: c_float, post_filter_beta: c_float) -> *mut BssDfState {
     let res = catch_unwind(|| {
+        let safe_atten = if atten_lim_db.is_finite() { atten_lim_db.clamp(0.0, 100.0) } else { 100.0 };
+        let safe_pf = if post_filter_beta.is_finite() { post_filter_beta.clamp(0.0, 0.08) } else { 0.0 };
         let mut r_params = RuntimeParams::default_with_ch(1);
         r_params = r_params
-            .with_atten_lim(atten_lim_db.clamp(0.0, 100.0))
+            .with_atten_lim(safe_atten)
             .with_thresholds(
                 -10.0f32, // min_db_thresh: official DF3 default — skips both decoders during non-speech silence (~70% lower idle CPU)
                 30.0f32,  // max_db_erb_thresh: bypass cleanly on ultra-clean close-mic speech (>30 dB SNR -> 0.0 dB loss, >50 dB fidelity)
                 30.0f32,  // max_db_df_thresh: MUST match max_db_erb_thresh in DF3! Skipping df_dec while erb_dec stays on applies untrained ~0.25 ERB gains to 0-4.8 kHz voice!
             )
-            .with_post_filter(post_filter_beta.clamp(0.0, 0.08))
+            .with_post_filter(safe_pf)
             .with_mask_reduce(ReduceMask::MAX);
 
         let df_params = DfParams::default();

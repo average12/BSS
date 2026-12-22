@@ -2,6 +2,7 @@ use crate::config::{ChannelModel, DspConfigModel, MixerConfig};
 use crate::controller::{AudioController, BgInitResult};
 use crate::ffi::bss_soundboard_stop_all;
 use crate::icons::{draw_icon, Icon};
+use crate::telemetry::FlightRecorder;
 use crate::theme::*;
 use crate::views::audio_flow::{render_audio_flow_view, AudioFlowState};
 use crate::views::channel_inspector::{render_channel_inspector_modal, ChannelInspectorState, InspectorAction};
@@ -14,7 +15,7 @@ use crate::views::TextureCache;
 use crate::win32::{self, HostEvent, SingleInstanceGuard, TrayAndHotkeyHost};
 use egui::{pos2, vec2, Color32, CornerRadius, IconData, Rect, RichText, Sense, Stroke, ViewportBuilder, ViewportCommand, ViewportId};
 use std::sync::{mpsc::Receiver, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Compensates for egui 0.31's `delay.saturating_sub(predicted_dt)` (~16.67 ms) so
 /// `request_repaint_after` never collapses to `Duration::ZERO` (which caused an unlimited-FPS
@@ -35,6 +36,7 @@ pub enum NavPage {
 pub struct BssDesktopApp {
     _single_instance: SingleInstanceGuard,
     tray_host: TrayAndHotkeyHost,
+    flight_recorder: FlightRecorder,
     ctrl: AudioController,
     tex_cache: TextureCache,
     app_icon: Option<Arc<IconData>>,
@@ -48,6 +50,8 @@ pub struct BssDesktopApp {
     compact_window_open: bool,
     compact_dark_frames: u8,
     last_compact_horiz: bool,
+    last_frame_end: Instant,
+    last_pointer_activity: Instant,
 
     mixer_state: MixerViewState,
     flow_state: AudioFlowState,
@@ -75,6 +79,7 @@ impl BssDesktopApp {
         let tray_host = TrayAndHotkeyHost::start();
         tray_host.set_egui_ctx(cc.egui_ctx.clone());
 
+        let flight_recorder = FlightRecorder::start_if_enabled(&cfg);
         let mut ctrl = AudioController::new(cfg, bg_rx);
         win32::set_restore_routes_on_exit(ctrl.config.settings.restore_app_routing_on_exit);
         let init_horiz = ctrl.config.settings.compact_window_horizontal;
@@ -82,6 +87,7 @@ impl BssDesktopApp {
         // Register global hotkeys immediately (so they work at boot even while hidden in tray!)
         tray_host.update_hotkeys(ctrl.collect_hotkey_specs());
         ctrl.failed_hotkeys = tray_host.failed_hotkey_combos();
+        ctrl.failed_hotkey_ids = tray_host.failed_hotkey_ids();
         ctrl.hotkeys_dirty = false;
 
         let mut init_page = NavPage::Mixer;
@@ -108,6 +114,7 @@ impl BssDesktopApp {
         Self {
             _single_instance: single_instance,
             tray_host,
+            flight_recorder,
             ctrl,
             tex_cache: TextureCache::default(),
             app_icon,
@@ -120,6 +127,8 @@ impl BssDesktopApp {
             compact_window_open: open_mini,
             compact_dark_frames: 2,
             last_compact_horiz: init_horiz,
+            last_frame_end: Instant::now() - Duration::from_secs(1),
+            last_pointer_activity: Instant::now() - Duration::from_secs(1),
             mixer_state: MixerViewState::default(),
             flow_state: AudioFlowState::default(),
             sb_state: init_sb,
@@ -163,6 +172,7 @@ impl BssDesktopApp {
             return;
         }
         self.shutdown_done = true;
+        self.flight_recorder.stop();
         self.tray_host.shutdown();
         self.ctrl.shutdown();
         win32::mark_shutdown_complete();
@@ -171,6 +181,65 @@ impl BssDesktopApp {
 
 impl eframe::App for BssDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Gigathink Adaptive Frame-Rate Governor:
+        // With vsync:false (preventing NVIDIA driver kernel busy-wait), 1000 Hz gaming mice and egui
+        // internal request_repaint() calls can otherwise drive 800-1000 FPS SwapBuffers storms (~130% of 1 core!).
+        // Sleeping the remaining frame interval BEFORE painting lets Windows coalesce all queued WM_MOUSEMOVE
+        // events into ONE smooth 60 FPS paint while keeping clicks/key presses at 0ms latency!
+        let (discrete_input, pointer_moving, focused_now, minimized_now) = ctx.input(|i| {
+            let click_or_key = i.pointer.any_pressed()
+                || i.pointer.any_released()
+                || i.raw_scroll_delta.length_sq() > 0.01
+                || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+            let moving = i.pointer.any_down() || i.pointer.delta().length_sq() > 0.01;
+            let foc = i.viewport().focused.unwrap_or(true);
+            let min = i.viewport().minimized.unwrap_or(false);
+            (click_or_key, moving, foc, min)
+        });
+        let now_pre = Instant::now();
+        if discrete_input || pointer_moving {
+            self.last_pointer_activity = now_pre;
+        }
+        if !discrete_input && !self.really_closing && !win32::is_exit_requested() {
+            let recently_active = now_pre.duration_since(self.last_pointer_activity) < Duration::from_millis(300);
+            let target_interval = if !self.window_visible || minimized_now {
+                if self.compact_window_open {
+                    if recently_active {
+                        Duration::from_millis(16) // 60 FPS active mini drag
+                    } else if self.ctrl.any_meter_active {
+                        Duration::from_millis(40) // 25 FPS mini meters
+                    } else {
+                        Duration::from_millis(250)
+                    }
+                } else {
+                    Duration::from_millis(250)
+                }
+            } else if recently_active {
+                Duration::from_millis(16) // Smooth 60 FPS during active mouse motion / slider dragging
+            } else if self.ctrl.any_meter_active || self.fx_rack_state.is_some() {
+                if focused_now {
+                    Duration::from_millis(40) // Crisp 25 FPS meters / live RTA when focused
+                } else {
+                    Duration::from_millis(83) // Light 12 FPS when open on 2nd monitor
+                }
+            } else {
+                Duration::from_millis(200) // Quiet 5 FPS when completely idle
+            };
+            let since_last = now_pre.duration_since(self.last_frame_end);
+            if since_last < target_interval {
+                let mut remaining = target_interval - since_last;
+                while !remaining.is_zero() {
+                    if win32::is_exit_requested() || self.really_closing {
+                        break;
+                    }
+                    let slice = remaining.min(Duration::from_millis(15));
+                    std::thread::sleep(slice);
+                    remaining = remaining.saturating_sub(slice);
+                }
+            }
+        }
+
+        let frame_t0 = Instant::now();
         // Apply native Windows 11 dark titlebar once visible (run on first 2 frames to catch newly shown HWNDs)
         if self.window_visible && self.dark_titlebar_frames > 0 {
             win32::apply_dark_titlebars_for_pid();
@@ -213,6 +282,10 @@ impl eframe::App for BssDesktopApp {
         if latest_failed != self.ctrl.failed_hotkeys {
             self.ctrl.failed_hotkeys = latest_failed;
         }
+        let latest_failed_ids = self.tray_host.failed_hotkey_ids();
+        if latest_failed_ids != self.ctrl.failed_hotkey_ids {
+            self.ctrl.failed_hotkey_ids = latest_failed_ids;
+        }
 
         // Intercept Window Close -> Minimize to Tray if configured
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -245,6 +318,8 @@ impl eframe::App for BssDesktopApp {
             } else {
                 schedule_paced_repaint(ctx, 1000.0);
             }
+            self.last_frame_end = Instant::now();
+            self.flight_recorder.record_ui_frame(frame_t0.elapsed().as_micros().min(u32::MAX as u128) as u32, any_ui_visible);
             return;
         }
 
@@ -456,7 +531,13 @@ impl eframe::App for BssDesktopApp {
                 }
                 NavPage::AudioFlow => render_audio_flow_view(ui, &self.ctrl, &mut self.flow_state),
                 NavPage::Soundboard => render_soundboard_view(ui, &mut self.ctrl, &mut self.sb_state, &mut self.tex_cache),
-                NavPage::Settings => render_settings_view(ui, &mut self.ctrl, &mut self.settings_state),
+                NavPage::Settings => {
+                    render_settings_view(ui, &mut self.ctrl, &mut self.settings_state);
+                    if self.ctrl.sidebar_sync_needed {
+                        self.ctrl.sidebar_sync_needed = false;
+                        self.sidebar_collapsed = self.ctrl.config.settings.sidebar_collapsed;
+                    }
+                }
             });
 
         // --- Modal Windows (with dimmed backdrop scrim + click-outside / Esc dismissal when not recording a hotkey) ---
@@ -536,20 +617,20 @@ impl eframe::App for BssDesktopApp {
             self.render_compact_viewport(ctx);
         }
 
-        // --- Adaptive Reactive Repaint Scheduling (smooth active meters, instant pointer input, ~0% idle!) ---
+        // --- Adaptive Reactive Repaint Scheduling (smooth active meters, instant pointer input, <0.2% active CPU!) ---
         if !self.ctrl.engine_ready || (self.fx_rack_state.is_some() && (self.ctrl.any_meter_active || focused)) {
-            // Smooth ~28 FPS during startup or active FX Studio live RTA (pointer drags repaint immediately via OS events!)
-            schedule_paced_repaint(ctx, 36.0);
+            schedule_paced_repaint(ctx, 40.0);
         } else if self.ctrl.any_meter_active {
-            // Focused window: ~28 FPS silky meters. Unfocused (e.g. sitting on 2nd monitor): 15 FPS (cuts UI+GL CPU in half!).
-            schedule_paced_repaint(ctx, if focused { 36.0 } else { 66.0 });
+            // Focused window: 25 FPS silky meters. Unfocused (2nd monitor while gaming): 12 FPS!
+            schedule_paced_repaint(ctx, if focused { 40.0 } else { 83.0 });
         } else if self.fx_rack_state.is_some() {
-            // FX Studio open but unfocused & silent: light 120ms cadence
-            schedule_paced_repaint(ctx, 120.0);
+            schedule_paced_repaint(ctx, 160.0);
         } else {
-            // Idle silence (all visible meters silent): wake every 250ms (4 Hz) -> ~0.01% UI CPU & ~0% GPU!
             schedule_paced_repaint(ctx, 250.0);
         }
+        self.last_frame_end = Instant::now();
+        self.flight_recorder.sync_channel_names(&self.ctrl.config);
+        self.flight_recorder.record_ui_frame(frame_t0.elapsed().as_micros().min(u32::MAX as u128) as u32, any_ui_visible);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -575,9 +656,10 @@ impl BssDesktopApp {
             .with_min_inner_size(min_sz)
             .with_always_on_top()
             .with_resizable(true);
-        if self.ctrl.config.settings.compact_window_left >= 0.0
-            && self.ctrl.config.settings.compact_window_top >= 0.0
-        {
+        if crate::config::is_compact_pos_set(
+            self.ctrl.config.settings.compact_window_left,
+            self.ctrl.config.settings.compact_window_top,
+        ) {
             vb = vb.with_position(pos2(
                 self.ctrl.config.settings.compact_window_left as f32,
                 self.ctrl.config.settings.compact_window_top as f32,
@@ -587,10 +669,22 @@ impl BssDesktopApp {
             vb = vb.with_icon(ic.clone());
         }
 
+        let mut compact_active_input = false;
         ctx.show_viewport_immediate(
             vid,
             vb,
             |ctx, _class| {
+                let (c_disc, c_move) = ctx.input(|i| {
+                    let click_or_key = i.pointer.any_pressed()
+                        || i.pointer.any_released()
+                        || i.raw_scroll_delta.length_sq() > 0.01
+                        || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+                    let moving = i.pointer.any_down() || i.pointer.delta().length_sq() > 0.01;
+                    (click_or_key, moving)
+                });
+                if c_disc || c_move {
+                    compact_active_input = true;
+                }
                 if self.compact_dark_frames > 0 {
                     win32::apply_dark_titlebars_for_pid();
                     self.compact_dark_frames = self.compact_dark_frames.saturating_sub(1);
@@ -602,7 +696,7 @@ impl BssDesktopApp {
                 if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
                     let nx = outer.min.x as f64;
                     let ny = outer.min.y as f64;
-                    if nx >= 0.0 && ny >= 0.0
+                    if nx.is_finite() && ny.is_finite() && nx > -100_000.0 && ny > -100_000.0
                         && ((nx - self.ctrl.config.settings.compact_window_left).abs() > 4.0
                             || (ny - self.ctrl.config.settings.compact_window_top).abs() > 4.0)
                     {
@@ -621,6 +715,9 @@ impl BssDesktopApp {
                     });
             },
         );
+        if compact_active_input {
+            self.last_pointer_activity = Instant::now();
+        }
         if close_req {
             self.compact_window_open = false;
         }

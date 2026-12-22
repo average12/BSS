@@ -218,11 +218,54 @@ pub struct BssSoundPadState {
     pub duration_sec: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct BssAudioSpikeEvent {
+    pub timestamp_ms: u64,
+    pub block_index: u64,
+    pub total_us: f32,
+    pub lock_wait_us: f32,
+    pub capture_us: f32,
+    pub dsp_us: f32,
+    pub vst_us: f32,
+    pub mix_us: f32,
+    pub render_us: f32,
+    pub jitter_us: f32,
+    pub xrun_delta: u32,
+    pub slowest_channel_id: i32,
+    pub slowest_channel_us: f32,
+    pub reason_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct BssPerfWindowSnapshot {
+    pub blocks_in_window: u32,
+    pub spikes_in_window: u32,
+    pub xruns_in_window: u32,
+    pub slowest_channel_id: i32,
+    pub total_p50_us: f32,
+    pub total_p95_us: f32,
+    pub total_p99_us: f32,
+    pub total_max_us: f32,
+    pub lock_wait_max_us: f32,
+    pub capture_max_us: f32,
+    pub dsp_max_us: f32,
+    pub vst_max_us: f32,
+    pub mix_max_us: f32,
+    pub render_max_us: f32,
+    pub jitter_max_us: f32,
+    pub slowest_channel_max_us: f32,
+}
+
 #[link(name = "BssAudioEngine")]
 extern "C" {
     pub fn bss_engine_init(sample_rate: i32, buffer_frames: i32) -> i32;
     pub fn bss_engine_shutdown();
     pub fn bss_engine_get_telemetry(out_telemetry: *mut BssEngineTelemetry) -> i32;
+    pub fn bss_engine_set_perf_telemetry(enabled: i32);
+    pub fn bss_engine_poll_perf_window(out_window: *mut BssPerfWindowSnapshot) -> i32;
+    pub fn bss_engine_drain_spikes(out_events: *mut BssAudioSpikeEvent, max_count: i32) -> i32;
 
     pub fn bss_enum_devices(out_devices: *mut BssAudioDeviceInfoRaw, max_devices: i32) -> i32;
     pub fn bss_enum_sessions(out_sessions: *mut BssAudioSessionInfoRaw, max_sessions: i32) -> i32;
@@ -414,4 +457,71 @@ pub fn vst3_set_state(ch_id: i32, slot: i32, state_b64: &str) -> bool {
     }
     let Ok(cs) = CString::new(state_b64) else { return false; };
     unsafe { bss_vst3_set_state(ch_id, slot, cs.as_ptr()) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn test_ffi_abi_struct_contracts() {
+        assert_eq!(size_of::<BssAudioDeviceInfoRaw>(), 1052);
+        assert_eq!(align_of::<BssAudioDeviceInfoRaw>(), 4);
+        assert_eq!(offset_of!(BssAudioDeviceInfoRaw, id), 0);
+        assert_eq!(offset_of!(BssAudioDeviceInfoRaw, name), 256);
+        assert_eq!(offset_of!(BssAudioDeviceInfoRaw, parent_id), 776);
+        assert_eq!(offset_of!(BssAudioDeviceInfoRaw, is_capture), 1032);
+        assert_eq!(offset_of!(BssAudioDeviceInfoRaw, channels), 1048);
+
+        assert_eq!(size_of::<BssAudioSessionInfoRaw>(), 1836);
+        assert_eq!(align_of::<BssAudioSessionInfoRaw>(), 4);
+        assert_eq!(offset_of!(BssAudioSessionInfoRaw, process_id), 0);
+        assert_eq!(offset_of!(BssAudioSessionInfoRaw, process_name), 4);
+        assert_eq!(offset_of!(BssAudioSessionInfoRaw, endpoint_id), 1564);
+        assert_eq!(offset_of!(BssAudioSessionInfoRaw, peak_level), 1820);
+        assert_eq!(offset_of!(BssAudioSessionInfoRaw, is_active), 1832);
+
+        assert_eq!(size_of::<BssEqBandParams>(), 20);
+        assert_eq!(align_of::<BssEqBandParams>(), 4);
+        assert_eq!(offset_of!(BssEqBandParams, q), 16);
+
+        assert_eq!(size_of::<BssDspParams>(), 308);
+        assert_eq!(align_of::<BssDspParams>(), 4);
+        assert_eq!(offset_of!(BssDspParams, eq_bands), 60);
+        assert_eq!(offset_of!(BssDspParams, comp_enabled), 220);
+        assert_eq!(offset_of!(BssDspParams, de_esser_enabled), 264);
+        assert_eq!(offset_of!(BssDspParams, limiter_enabled), 296);
+        assert_eq!(offset_of!(BssDspParams, limiter_release_ms), 304);
+
+        assert_eq!(size_of::<BssChannelMeters>(), 56);
+        assert_eq!(align_of::<BssChannelMeters>(), 4);
+        assert_eq!(offset_of!(BssChannelMeters, active_app_count), 52);
+
+        assert_eq!(size_of::<BssMixMeters>(), 16);
+        assert_eq!(align_of::<BssMixMeters>(), 4);
+        assert_eq!(offset_of!(BssMixMeters, rms), 12);
+
+        assert_eq!(size_of::<BssEngineTelemetry>(), 48);
+        assert_eq!(align_of::<BssEngineTelemetry>(), 8);
+        assert_eq!(offset_of!(BssEngineTelemetry, total_blocks), 16);
+        assert_eq!(offset_of!(BssEngineTelemetry, xrun_count), 24);
+        assert_eq!(offset_of!(BssEngineTelemetry, is_running), 40);
+
+        assert_eq!(size_of::<BssSoundPadState>(), 16);
+        assert_eq!(align_of::<BssSoundPadState>(), 4);
+        assert_eq!(offset_of!(BssSoundPadState, duration_sec), 12);
+
+        assert_eq!(size_of::<BssAudioSpikeEvent>(), 64);
+        assert_eq!(align_of::<BssAudioSpikeEvent>(), 8);
+        assert_eq!(offset_of!(BssAudioSpikeEvent, block_index), 8);
+        assert_eq!(offset_of!(BssAudioSpikeEvent, total_us), 16);
+        assert_eq!(offset_of!(BssAudioSpikeEvent, xrun_delta), 48);
+        assert_eq!(offset_of!(BssAudioSpikeEvent, reason_mask), 60);
+
+        assert_eq!(size_of::<BssPerfWindowSnapshot>(), 64);
+        assert_eq!(align_of::<BssPerfWindowSnapshot>(), 4);
+        assert_eq!(offset_of!(BssPerfWindowSnapshot, total_p50_us), 16);
+        assert_eq!(offset_of!(BssPerfWindowSnapshot, slowest_channel_max_us), 60);
+    }
 }

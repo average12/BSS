@@ -95,8 +95,11 @@ std::wstring toLowerW(const std::wstring& s) {
 
 void copyWStr(wchar_t* dst, size_t maxLen, const std::wstring& src) {
     if (!dst || maxLen == 0) return;
-    const size_t n = std::min(src.size(), maxLen - 1);
-    std::memcpy(dst, src.c_str(), n * sizeof(wchar_t));
+    size_t n = std::min(src.size(), maxLen - 1);
+    if (n > 0 && n < src.size() && src[n - 1] >= 0xD800 && src[n - 1] <= 0xDBFF) {
+        --n;
+    }
+    if (n > 0) std::memcpy(dst, src.c_str(), n * sizeof(wchar_t));
     dst[n] = L'\0';
 }
 
@@ -331,6 +334,7 @@ void SessionRouter::stopDeviceWatcher() {
 void SessionRouter::clearVolumeCache() {
     std::lock_guard<std::mutex> lk(volCacheMutex_);
     volCache_.clear();
+    volCacheSeq_ = deviceChangeSeq_.load(std::memory_order_acquire);
 }
 
 std::vector<BssAudioDeviceInfo> SessionRouter::enumerateDevices() {
@@ -521,6 +525,7 @@ std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstri
             ds.active = (state == AudioSessionStateActive);
 
             if (pid == 0) {
+                seenPids.insert(0);
                 ds.processNameRaw = L"System Sounds";
                 ds.processName = L"system sounds";
                 ds.displayName = L"System Sounds";
@@ -583,6 +588,21 @@ std::vector<DiscoveredSession> SessionRouter::enumerateSessions(const std::wstri
             ++it;
         }
     }
+    {
+        std::lock_guard<std::mutex> vlk(volCacheMutex_);
+        if (volCacheSeq_ != curSeq) {
+            volCache_.clear();
+            volCacheSeq_ = curSeq;
+        } else {
+            for (auto it = volCache_.begin(); it != volCache_.end();) {
+                if (seenPids.count(it->first.pid) == 0) {
+                    it = volCache_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
 
     return result;
 }
@@ -598,12 +618,18 @@ void SessionRouter::applySessionVolume(uint32_t pid, const std::wstring& endpoin
     volume = std::clamp(volume, 0.0f, 1.0f);
 
     // Fast cache check: skip expensive COM IAudioSessionManager2 activation if already applied!
-    const uint64_t key = (static_cast<uint64_t>(pid) << 32) ^ static_cast<uint64_t>(std::hash<std::wstring>{}(endpointId));
+    const uint64_t curSeq = deviceChangeSeq_.load(std::memory_order_acquire);
+    const VolCacheKey key{ pid, toLowerW(endpointId) };
     {
         std::lock_guard<std::mutex> lk(volCacheMutex_);
-        auto it = volCache_.find(key);
-        if (it != volCache_.end() && std::fabs(it->second.vol - volume) < 0.004f && it->second.muted == muted) {
-            return;
+        if (volCacheSeq_ != curSeq) {
+            volCache_.clear();
+            volCacheSeq_ = curSeq;
+        } else {
+            auto it = volCache_.find(key);
+            if (it != volCache_.end() && std::fabs(it->second.vol - volume) < 0.004f && it->second.muted == muted) {
+                return;
+            }
         }
     }
 
@@ -671,6 +697,10 @@ void SessionRouter::applySessionVolume(uint32_t pid, const std::wstring& endpoin
 
     if (appliedOk) {
         std::lock_guard<std::mutex> lk(volCacheMutex_);
+        if (volCacheSeq_ != curSeq) {
+            volCache_.clear();
+            volCacheSeq_ = curSeq;
+        }
         if (volCache_.size() > 128) volCache_.clear();
         volCache_[key] = { volume, muted };
     }
@@ -679,23 +709,35 @@ void SessionRouter::applySessionVolume(uint32_t pid, const std::wstring& endpoin
 bool SessionRouter::setPersistedEndpointInternal(uint32_t pid, const std::wstring& endpointId) {
     if (pid == 0) return false;
     HRESULT hrRo = RoInitialize(RO_INIT_MULTITHREADED);
-    const bool roInit = SUCCEEDED(hrRo);
     if (hrRo == RPC_E_CHANGED_MODE) {
         hrRo = RoInitialize(RO_INIT_SINGLETHREADED);
     }
+    const bool roInit = SUCCEEDED(hrRo);
 
     HSTRING hClass = nullptr;
     const wchar_t* className = L"Windows.Media.Internal.AudioPolicyConfig";
     HRESULT hr = WindowsCreateString(className, static_cast<UINT32>(wcslen(className)), &hClass);
-    if (FAILED(hr)) {
-        if (roInit || SUCCEEDED(hrRo)) RoUninitialize();
+    if (FAILED(hr) || !hClass) {
+        if (hClass) WindowsDeleteString(hClass);
+        if (roInit) RoUninitialize();
         return false;
     }
 
     HSTRING hDev = nullptr;
     if (!endpointId.empty()) {
         std::wstring fullDevId = std::wstring(kDevInterfaceRenderPrefix) + endpointId + kDevInterfaceRenderSuffix;
-        WindowsCreateString(fullDevId.c_str(), static_cast<UINT32>(fullDevId.size()), &hDev);
+        if (fullDevId.size() > static_cast<size_t>(UINT32_MAX)) {
+            WindowsDeleteString(hClass);
+            if (roInit) RoUninitialize();
+            return false;
+        }
+        hr = WindowsCreateString(fullDevId.c_str(), static_cast<UINT32>(fullDevId.size()), &hDev);
+        if (FAILED(hr) || !hDev) {
+            if (hDev) WindowsDeleteString(hDev);
+            WindowsDeleteString(hClass);
+            if (roInit) RoUninitialize();
+            return false;
+        }
     }
 
     bool success = false;
@@ -714,7 +756,7 @@ bool SessionRouter::setPersistedEndpointInternal(uint32_t pid, const std::wstrin
 
     if (hDev) WindowsDeleteString(hDev);
     if (hClass) WindowsDeleteString(hClass);
-    if (roInit || SUCCEEDED(hrRo)) RoUninitialize();
+    if (roInit) RoUninitialize();
     return success;
 }
 
@@ -754,7 +796,7 @@ bool SessionRouter::testPolicyConfigAvailable() {
     HRESULT hr = WindowsCreateString(className, static_cast<UINT32>(wcslen(className)), &hClass);
     bool available = false;
 
-    if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr) && hClass) {
         ComPtr<IAudioPolicyConfigFactoryWin11> fac11;
         if (SUCCEEDED(RoGetActivationFactory(hClass, __uuidof(IAudioPolicyConfigFactoryWin11), reinterpret_cast<void**>(fac11.GetAddressOf()))) && fac11) {
             // Activation factory QI for Win11 AudioPolicyConfig IID succeeded -> per-app routing supported!

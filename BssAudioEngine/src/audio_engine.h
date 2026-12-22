@@ -99,6 +99,9 @@ public:
     void shutdown();
 
     bool getTelemetry(BssEngineTelemetry& out);
+    void setPerfTelemetryEnabled(bool enabled) { perfTelemetryEnabled_.store(enabled, std::memory_order_release); }
+    bool pollPerfWindow(BssPerfWindowSnapshot& out);
+    int32_t drainAudioSpikes(BssAudioSpikeEvent* out, int32_t maxCount);
 
     // Devices & sessions
     int32_t enumDevices(BssAudioDeviceInfo* out, int32_t maxCount);
@@ -193,11 +196,23 @@ private:
         std::vector<CompiledRenderPlan> renders;
     };
 
+    struct BlockTiming {
+        float lockWaitUs = 0.0f;
+        float captureUs = 0.0f;
+        float dspUs = 0.0f;
+        float vstUs = 0.0f;
+        float mixUs = 0.0f;
+        float renderUs = 0.0f;
+        int32_t slowestChannelId = -1;
+        float slowestChannelUs = 0.0f;
+        uint32_t totalXrunsNow = 0;
+    };
+
     void mixerThreadMain();
     void discoveryThreadMain();
     void syncRenderStreamsLocked(std::vector<std::unique_ptr<WasapiRenderStream>>& outStale);
     void rebuildCompiledPlanLocked();
-    void processAudioBlock(size_t frames);
+    void processAudioBlock(size_t frames, BlockTiming* timingOut = nullptr);
 
     int32_t sampleRate_ = 48000;
     int32_t bufferFrames_ = 480;
@@ -205,6 +220,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};
 
+    mutable std::mutex lifecycleMutex_;
     mutable std::mutex stateMutex_;
     std::map<int32_t, std::unique_ptr<ChannelNode>> channels_;
     std::map<int32_t, std::unique_ptr<MixNode>> mixes_;
@@ -229,7 +245,7 @@ private:
     std::unordered_map<uint32_t, std::wstring> autoRoutedPidTargets_;
     std::unordered_map<uint32_t, uint64_t> lastRerouteTickMs_;
 
-    // Shared render streams keyed by Windows endpoint device ID
+    // Shared render streams keyed by canonical lowercase Windows endpoint device ID
     std::unordered_map<std::wstring, std::unique_ptr<WasapiRenderStream>> renderStreams_;
     std::unordered_map<std::wstring, std::vector<float>> deviceAccumBuffers_;
     CompiledPlan compiledPlan_;
@@ -255,6 +271,42 @@ private:
     // Telemetry
     std::atomic<float> cpuLoadPercent_{0.0f};
     std::atomic<uint64_t> totalBlocks_{0};
+
+    // Machine-local Lock-Free Performance Flight Recorder (zero overhead when disabled!)
+    std::atomic<bool> perfTelemetryEnabled_{false};
+    struct PerfWindowAccum {
+        static constexpr size_t kMaxSamples = 1024;
+        float totalUs[kMaxSamples]{};
+        uint32_t sampleCount = 0;
+        uint32_t blocks = 0;
+        uint32_t spikes = 0;
+        uint32_t xruns = 0;
+        int32_t slowestChannelId = -1;
+        float totalMaxUs = 0.0f;
+        float lockWaitMaxUs = 0.0f;
+        float captureMaxUs = 0.0f;
+        float dspMaxUs = 0.0f;
+        float vstMaxUs = 0.0f;
+        float mixMaxUs = 0.0f;
+        float renderMaxUs = 0.0f;
+        float jitterMaxUs = 0.0f;
+        float slowestChannelMaxUs = 0.0f;
+        void reset() {
+            sampleCount = blocks = spikes = xruns = 0;
+            slowestChannelId = -1;
+            totalMaxUs = lockWaitMaxUs = captureMaxUs = dspMaxUs = vstMaxUs = 0.0f;
+            mixMaxUs = renderMaxUs = jitterMaxUs = slowestChannelMaxUs = 0.0f;
+        }
+    };
+    std::mutex perfWindowMutex_;
+    PerfWindowAccum perfWindow_;
+
+    static constexpr size_t kSpikeRingCap = 256; // power of two
+    BssAudioSpikeEvent spikeRing_[kSpikeRingCap]{};
+    alignas(64) std::atomic<uint32_t> spikeWriteIdx_{0};
+    alignas(64) std::atomic<uint32_t> spikeReadIdx_{0};
+    uint32_t lastObservedXruns_ = 0;
+    void recordPerfBlock(uint64_t blockIdx, float totalUs, float jitterUs, const BlockTiming& bt);
 };
 
 } // namespace bss

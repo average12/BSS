@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -13,6 +14,17 @@ namespace bss {
 namespace {
 constexpr float kToRnn = 32768.0f;
 constexpr float kFromRnn = 1.0f / 32768.0f;
+
+inline bool isFiniteFloatBits(float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+inline float clampFinite(float v, float lo, float hi, float fallback) {
+    if (!isFiniteFloatBits(v)) return fallback;
+    return std::clamp(v, lo, hi);
+}
 
 using FnBssDfCreate = BssDfState* (*)(float atten_lim_db, float post_filter_beta);
 using FnBssDfSetParams = void (*)(BssDfState* st, float atten_lim_db, float post_filter_beta);
@@ -79,7 +91,7 @@ DeepFilterApi& dfApi() {
 ///  - `attenLimDb`: smooth musical curve (40% -> ~16 dB gentle, 50% Light -> ~24 dB, 85% Studio -> ~68 dB, >=92% -> 100 dB unlimited)
 ///  - `postFilterBeta`: kept off (0.0) up to 55% for maximum voice transparency, ramping smoothly to 0.020 @ 85% and 0.035 @ 100%
 void mapStrengthToDfParams(float strength, float& outAttenLimDb, float& outPfBeta) {
-    const float s = std::clamp(strength, 0.0f, 1.0f);
+    const float s = clampFinite(strength, 0.0f, 1.0f, 0.85f);
     if (s >= 0.92f) {
         outAttenLimDb = 100.0f; // Unlimited: zero noisy dry mixback
     } else {
@@ -118,7 +130,7 @@ NeuralVoiceDenoiser::~NeuralVoiceDenoiser() {
 }
 
 void NeuralVoiceDenoiser::prepare(float sampleRate) {
-    sampleRate_ = sampleRate > 8000.0f ? sampleRate : 48000.0f;
+    sampleRate_ = (isFiniteFloatBits(sampleRate) && sampleRate > 8000.0f) ? sampleRate : 48000.0f;
     inResampler_.reset(static_cast<double>(sampleRate_), 48000.0);
     outResampler_.reset(48000.0, static_cast<double>(sampleRate_));
     reset();
@@ -214,15 +226,18 @@ void NeuralVoiceDenoiser::process480RnnMono(float* mono, float strength) {
     ensureRnnLeft();
     if (!stL_) return;
 
-    for (size_t i = 0; i < kFrame; ++i) tmpInL_[i] = mono[i] * kToRnn;
+    const float s = clampFinite(strength, 0.0f, 1.0f, 0.85f);
+    for (size_t i = 0; i < kFrame; ++i) {
+        const float v = isFiniteFloatBits(mono[i]) ? mono[i] : 0.0f;
+        tmpInL_[i] = v * kToRnn;
+    }
     const float vad = rnnoise_process_frame(stL_, tmpOutL_, tmpInL_);
 
     if (vad >= 0.20f) vadHoldFrames_ = 18.0f;
     else if (vadHoldFrames_ > 0.0f) vadHoldFrames_ -= 1.0f;
-    const float extraAmt = std::clamp((strength - 0.70f) / 0.30f, 0.0f, 1.0f);
+    const float extraAmt = std::clamp((s - 0.70f) / 0.30f, 0.0f, 1.0f);
     const float targetHush = (vadHoldFrames_ > 0.0f || vad >= 0.12f) ? 1.0f : (1.0f - 0.78f * extraAmt);
 
-    const float s = std::clamp(strength, 0.0f, 1.0f);
     const float dry = (s >= 0.99f) ? 0.0f : std::pow(1.0f - s, 2.5f);
     const float wet = 1.0f - dry;
 
@@ -245,9 +260,12 @@ void NeuralVoiceDenoiser::process480RnnStereo(float* left, float* right, float s
     ensureRnnRight();
     if (!stL_ || !stR_) return;
 
+    const float s = clampFinite(strength, 0.0f, 1.0f, 0.85f);
     for (size_t i = 0; i < kFrame; ++i) {
-        tmpInL_[i] = left[i] * kToRnn;
-        tmpInR_[i] = right[i] * kToRnn;
+        const float lv = isFiniteFloatBits(left[i]) ? left[i] : 0.0f;
+        const float rv = isFiniteFloatBits(right[i]) ? right[i] : 0.0f;
+        tmpInL_[i] = lv * kToRnn;
+        tmpInR_[i] = rv * kToRnn;
     }
     const float vad = std::max(
         rnnoise_process_frame(stL_, tmpOutL_, tmpInL_),
@@ -255,10 +273,9 @@ void NeuralVoiceDenoiser::process480RnnStereo(float* left, float* right, float s
 
     if (vad >= 0.20f) vadHoldFrames_ = 18.0f;
     else if (vadHoldFrames_ > 0.0f) vadHoldFrames_ -= 1.0f;
-    const float extraAmt = std::clamp((strength - 0.70f) / 0.30f, 0.0f, 1.0f);
+    const float extraAmt = std::clamp((s - 0.70f) / 0.30f, 0.0f, 1.0f);
     const float targetHush = (vadHoldFrames_ > 0.0f || vad >= 0.12f) ? 1.0f : (1.0f - 0.78f * extraAmt);
 
-    const float s = std::clamp(strength, 0.0f, 1.0f);
     const float dry = (s >= 0.99f) ? 0.0f : std::pow(1.0f - s, 2.5f);
     const float wet = 1.0f - dry;
 
@@ -349,6 +366,7 @@ void NeuralVoiceDenoiser::process480Stereo(float* left, float* right, float stre
 }
 
 void NeuralVoiceDenoiser::process(float* buf, size_t frames, float strength) {
+    strength = clampFinite(strength, 0.0f, 1.0f, 0.0f);
     if (!buf || frames == 0 || strength <= 0.01f) return;
 
     // Measure L/R and Mid/Side energy once so:

@@ -1,10 +1,13 @@
 #include "bss_engine_api.h"
 #include "audio_engine.h"
 
+#include <algorithm>
+#include <cstring>
 #include <memory>
 #include <mutex>
 
 namespace {
+std::mutex g_lifecycleMutex;
 std::mutex g_engineMutex;
 std::shared_ptr<bss::AudioEngine> g_engine;
 
@@ -20,11 +23,22 @@ std::wstring safeWStr(const wchar_t* s) {
 std::string safeCStr(const char* s) {
     return s ? std::string(s) : std::string();
 }
+
+void copyWStr(wchar_t* dst, size_t maxLen, const std::wstring& src) {
+    if (!dst || maxLen == 0) return;
+    size_t n = std::min(src.size(), maxLen - 1);
+    if (n > 0 && n < src.size() && src[n - 1] >= 0xD800 && src[n - 1] <= 0xDBFF) {
+        --n;
+    }
+    if (n > 0) std::memcpy(dst, src.c_str(), n * sizeof(wchar_t));
+    dst[n] = L'\0';
+}
 } // namespace
 
 extern "C" {
 
 BSS_API int32_t bss_engine_init(int32_t sampleRate, int32_t bufferFrames) {
+    std::lock_guard<std::mutex> lifeLk(g_lifecycleMutex);
     std::shared_ptr<bss::AudioEngine> eng;
     {
         std::lock_guard<std::mutex> lk(g_engineMutex);
@@ -37,6 +51,7 @@ BSS_API int32_t bss_engine_init(int32_t sampleRate, int32_t bufferFrames) {
 }
 
 BSS_API void bss_engine_shutdown() {
+    std::lock_guard<std::mutex> lifeLk(g_lifecycleMutex);
     std::shared_ptr<bss::AudioEngine> old;
     {
         std::lock_guard<std::mutex> lk(g_engineMutex);
@@ -51,6 +66,23 @@ BSS_API int32_t bss_engine_get_telemetry(BssEngineTelemetry* outTelemetry) {
     if (!outTelemetry) return 0;
     auto eng = getEngine();
     return eng && eng->getTelemetry(*outTelemetry) ? 1 : 0;
+}
+
+BSS_API void bss_engine_set_perf_telemetry(int32_t enabled) {
+    auto eng = getEngine();
+    if (eng) eng->setPerfTelemetryEnabled(enabled != 0);
+}
+
+BSS_API int32_t bss_engine_poll_perf_window(BssPerfWindowSnapshot* outWindow) {
+    if (!outWindow) return 0;
+    auto eng = getEngine();
+    return eng && eng->pollPerfWindow(*outWindow) ? 1 : 0;
+}
+
+BSS_API int32_t bss_engine_drain_spikes(BssAudioSpikeEvent* outEvents, int32_t maxCount) {
+    if (!outEvents || maxCount <= 0) return 0;
+    auto eng = getEngine();
+    return eng ? eng->drainAudioSpikes(outEvents, maxCount) : 0;
 }
 
 BSS_API int32_t bss_enum_devices(BssAudioDeviceInfo* outDevices, int32_t maxDevices) {
@@ -149,10 +181,7 @@ BSS_API int32_t bss_usb_mic_get_endpoint_id(int32_t mixId, wchar_t* outId, int32
         outId[0] = L'\0';
         return 0;
     }
-    size_t n = ep.size();
-    if (n >= static_cast<size_t>(maxLen)) n = static_cast<size_t>(maxLen - 1);
-    std::memcpy(outId, ep.c_str(), n * sizeof(wchar_t));
-    outId[n] = L'\0';
+    copyWStr(outId, static_cast<size_t>(maxLen), ep);
     return 1;
 }
 
@@ -184,10 +213,7 @@ BSS_API int32_t bss_usb_ch_get_endpoint_id(int32_t channelId, wchar_t* outId, in
         outId[0] = L'\0';
         return 0;
     }
-    size_t n = ep.size();
-    if (n >= static_cast<size_t>(maxLen)) n = static_cast<size_t>(maxLen - 1);
-    std::memcpy(outId, ep.c_str(), n * sizeof(wchar_t));
-    outId[n] = L'\0';
+    copyWStr(outId, static_cast<size_t>(maxLen), ep);
     return 1;
 }
 
@@ -356,10 +382,10 @@ BSS_API int32_t bss_vst3_get_state(int32_t channelId, int32_t slotIndex, char* o
         outBase64[0] = '\0';
         return 0;
     }
-    const int32_t n = std::min<int32_t>(static_cast<int32_t>(b64.size()), maxLen - 1);
-    std::memcpy(outBase64, b64.data(), static_cast<size_t>(n));
+    const size_t n = std::min(b64.size(), static_cast<size_t>(maxLen - 1));
+    if (n > 0) std::memcpy(outBase64, b64.data(), n);
     outBase64[n] = '\0';
-    return n;
+    return static_cast<int32_t>(n);
 }
 
 BSS_API int32_t bss_vst3_set_state(int32_t channelId, int32_t slotIndex, const char* stateBase64) {

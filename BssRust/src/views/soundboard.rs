@@ -21,6 +21,7 @@ pub struct SoundboardViewState {
     pub recording_hotkey: bool,
     pub confirm_delete: bool,
     pub pad_reload_pending: bool,
+    pub pad_vol_reload_pending: bool,
     pub rng_seed: u64,
 }
 
@@ -37,6 +38,7 @@ impl Default for SoundboardViewState {
             recording_hotkey: false,
             confirm_delete: false,
             pad_reload_pending: false,
+            pad_vol_reload_pending: false,
             rng_seed: 0x5DEECE66D,
         }
     }
@@ -255,7 +257,11 @@ pub fn render_soundboard_view(
                     draw_icon(ui.painter(), Icon::Plus, pr.center(), 13.0, if presp.hovered() { ACCENT_TEAL } else { TEXT_MUTED });
                     if enter || presp.clicked() {
                         let nc = state.new_category_buf.trim().to_string();
-                        if !nc.is_empty() && !ctrl.config.settings.soundboard_categories.iter().any(|x| x.eq_ignore_ascii_case(&nc)) {
+                        if !nc.is_empty()
+                            && !nc.eq_ignore_ascii_case("All")
+                            && !nc.eq_ignore_ascii_case("Main")
+                            && !ctrl.config.settings.soundboard_categories.iter().any(|x| x.eq_ignore_ascii_case(&nc))
+                        {
                             ctrl.config.settings.soundboard_categories.push(nc.clone());
                             state.active_category = nc;
                             state.new_category_buf.clear();
@@ -428,12 +434,18 @@ pub fn render_soundboard_view(
         if state.editing_pad_id == Some(del_id) {
             state.editing_pad_id = None;
         }
+        if state.cached_waveform_pad == del_id {
+            state.cached_waveform_pad = -1;
+            state.waveform_peaks.clear();
+            state.waveform_duration = 0.0;
+            state.pad_reload_pending = false;
+            state.pad_vol_reload_pending = false;
+        }
         ctrl.rebuild_hotkey_map();
         ctrl.mark_dirty();
     }
     if let Some(mut dup) = pad_to_duplicate {
-        let new_id = ctrl.config.next_pad_id;
-        ctrl.config.next_pad_id += 1;
+        let new_id = ctrl.config.alloc_pad_id();
         dup.id = new_id;
         dup.name = format!("{} (Copy)", dup.name);
         dup.hotkey.clear();
@@ -522,8 +534,7 @@ pub fn render_soundboard_view(
 }
 
 fn create_new_pad(ctrl: &mut AudioController, active_cat: &str) -> i32 {
-    let id = ctrl.config.next_pad_id;
-    ctrl.config.next_pad_id += 1;
+    let id = ctrl.config.alloc_pad_id();
     let bank = if active_cat == "All" { "Main".to_string() } else { active_cat.to_string() };
     let swatch = PAD_SWATCHES[(id as usize) % PAD_SWATCHES.len()].to_string();
     ctrl.config.sound_pads.push(SoundPadModel {
@@ -716,6 +727,7 @@ fn render_pad_editor_modal(
         state.cached_waveform_pad = pad_id;
         state.confirm_delete = false;
         state.pad_reload_pending = false;
+        state.pad_vol_reload_pending = false;
         refresh_waveform(state, pad_id);
     }
 
@@ -1048,10 +1060,10 @@ fn render_pad_editor_modal(
                         let mut pv = ctrl.config.sound_pads[idx].volume;
                         if meter_slider_full(ui, &mut pv, 1.5, 0.90, 0.0, false, 290.0, 8.5, 7.0) {
                             ctrl.config.sound_pads[idx].volume = pv;
-                            state.pad_reload_pending = true;
+                            state.pad_vol_reload_pending = true;
                             ctrl.mark_dirty();
                         }
-                        if state.pad_reload_pending && !ui.ctx().input(|i| i.pointer.primary_down()) {
+                        if state.pad_vol_reload_pending && !ui.ctx().input(|i| i.pointer.primary_down()) {
                             reload_pad = true;
                         }
                         ui.label(RichText::new(format!("{:.0}%", pv * 100.0)).size(12.5).strong().color(ACCENT_TEAL));
@@ -1152,14 +1164,20 @@ fn render_pad_editor_modal(
     if delete_clicked {
         unsafe { bss_soundboard_unload_pad(pad_id) };
         ctrl.config.sound_pads.retain(|x| x.id != pad_id);
+        state.cached_waveform_pad = -1;
+        state.waveform_peaks.clear();
+        state.waveform_duration = 0.0;
+        state.pad_reload_pending = false;
+        state.pad_vol_reload_pending = false;
         ctrl.rebuild_hotkey_map();
         ctrl.mark_dirty();
         *open = false;
         return;
     }
 
-    if reload_pad || ((close_clicked || !*open) && state.pad_reload_pending) {
+    if reload_pad || ((close_clicked || !*open) && (state.pad_reload_pending || state.pad_vol_reload_pending)) {
         state.pad_reload_pending = false;
+        state.pad_vol_reload_pending = false;
         let pad_copy = ctrl.config.sound_pads[idx].clone();
         ctrl.load_sound_pad_to_engine(&pad_copy);
         refresh_waveform(state, pad_id);

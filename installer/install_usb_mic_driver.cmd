@@ -21,13 +21,22 @@ if exist "%DRV%usbip2_ude.inf" (
 )
 
 REM 3. If VHCI controller is already live & responding, we are done (idempotent upgrade!)
-if exist "%APP%\usbip.exe" (
-    "%APP%\usbip.exe" port >> "%LOG%" 2>&1
-    if %errorlevel%==0 (
-        echo VHCI controller already active and responding. >> "%LOG%"
-        exit /b 0
-    )
+if not exist "%APP%\usbip.exe" goto :install_vhci
+set "PORTTMP=%TEMP%\bss_usbip_port_%RANDOM%.tmp"
+"%APP%\usbip.exe" port > "%PORTTMP%" 2>&1
+set "PORT_EC=%errorlevel%"
+type "%PORTTMP%" >> "%LOG%"
+if not "%PORT_EC%"=="0" goto :cleanup_porttmp
+findstr /i /c:"error" /c:"failed" "%PORTTMP%" >nul 2>&1
+if errorlevel 1 (
+    del /q "%PORTTMP%" >nul 2>&1
+    echo VHCI controller already active and responding. >> "%LOG%"
+    exit /b 0
 )
+:cleanup_porttmp
+del /q "%PORTTMP%" >nul 2>&1
+
+:install_vhci
 
 REM 4. Otherwise create & bind the ROOT\USBIP_WIN2\UDE Emulated Host Controller node
 if exist "%DRV%usbip2_ude.inf" (

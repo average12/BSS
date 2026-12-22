@@ -381,7 +381,65 @@ pub struct MixerConfig {
     #[serde(default)] pub settings: AppSettingsModel,
 }
 
+pub const COMPACT_POS_UNSET: f64 = -1.0e9;
+
+pub fn is_compact_pos_set(left: f64, top: f64) -> bool {
+    left.is_finite()
+        && top.is_finite()
+        && left > -100_000.0
+        && top > -100_000.0
+        && !(left == -1.0 && top == -1.0)
+}
+
+pub fn alloc_next_id(next_id: &mut i32, used: impl Iterator<Item = i32>) -> i32 {
+    let used_set: std::collections::HashSet<i32> = used.collect();
+    let mut candidate = (*next_id).max(1);
+    if !used_set.contains(&candidate) {
+        *next_id = candidate.saturating_add(1);
+        return candidate;
+    }
+    while used_set.contains(&candidate) {
+        if candidate == i32::MAX {
+            candidate = 1;
+            break;
+        }
+        candidate += 1;
+    }
+    while used_set.contains(&candidate) && candidate < i32::MAX {
+        candidate += 1;
+    }
+    *next_id = candidate.saturating_add(1);
+    candidate
+}
+
+fn dedup_keep_last<T, K: Eq + std::hash::Hash>(items: &mut Vec<T>, key_fn: impl Fn(&T) -> K) {
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items.drain(..).rev() {
+        if seen.insert(key_fn(&item)) {
+            kept.push(item);
+        }
+    }
+    kept.reverse();
+    *items = kept;
+}
+
 impl MixerConfig {
+    pub fn alloc_channel_id(&mut self) -> i32 {
+        let used: Vec<i32> = self.channels.iter().map(|c| c.id).collect();
+        alloc_next_id(&mut self.next_channel_id, used.into_iter())
+    }
+
+    pub fn alloc_mix_id(&mut self) -> i32 {
+        let used: Vec<i32> = self.mixes.iter().map(|m| m.id).collect();
+        alloc_next_id(&mut self.next_mix_id, used.into_iter())
+    }
+
+    pub fn alloc_pad_id(&mut self) -> i32 {
+        let used: Vec<i32> = self.sound_pads.iter().map(|p| p.id).collect();
+        alloc_next_id(&mut self.next_pad_id, used.into_iter())
+    }
+
     pub fn find_cell(&self, ch_id: i32, mix_id: i32) -> Option<&MatrixCellModel> {
         self.cells.iter().find(|c| c.channel_id == ch_id && c.mix_id == mix_id)
     }
@@ -410,7 +468,21 @@ impl MixerConfig {
         }
         self.settings.buffer_frames = self.settings.buffer_frames.clamp(128, 2048);
 
+        // Sanitize compact window coordinates (preserve valid negative multi-monitor coords!)
+        if !self.settings.compact_window_left.is_finite() || self.settings.compact_window_left <= -100_000.0 {
+            self.settings.compact_window_left = COMPACT_POS_UNSET;
+        }
+        if !self.settings.compact_window_top.is_finite() || self.settings.compact_window_top <= -100_000.0 {
+            self.settings.compact_window_top = COMPACT_POS_UNSET;
+        }
+
         self.monitor_volume = safe_f(self.monitor_volume, 1.0, 0.0, 1.5);
+
+        // Deduplicate mixes, channels, sound_pads, and cells (keeping the LAST entry)
+        dedup_keep_last(&mut self.mixes, |m| m.id);
+        dedup_keep_last(&mut self.channels, |c| c.id);
+        dedup_keep_last(&mut self.sound_pads, |p| p.id);
+        dedup_keep_last(&mut self.cells, |c| (c.channel_id, c.mix_id));
 
         // Ensure mixes is non-empty and monitor_mix_id points to a valid mix
         if self.mixes.is_empty() {
@@ -436,6 +508,7 @@ impl MixerConfig {
         // Sanitize channels & DSP parameters (prevents NaN/Inf from breaking biquads/egui painter!)
         for ch in &mut self.channels {
             if ch.name.trim().is_empty() { ch.name = "Channel".into(); }
+            ch.source_type = ch.source_type.clamp(0, 4);
             ch.master_volume = safe_f(ch.master_volume, 0.85, 0.0, 1.5);
             ch.dsp.ensure_eight_bands();
             ch.dsp.gain_db = safe_f(ch.dsp.gain_db, 0.0, -24.0, 24.0);
@@ -448,6 +521,7 @@ impl MixerConfig {
             ch.dsp.gate_release_ms = safe_f(ch.dsp.gate_release_ms, 180.0, 10.0, 1000.0);
             ch.dsp.gate_range_db = safe_f(ch.dsp.gate_range_db, -40.0, -80.0, 0.0);
             for b in &mut ch.dsp.eq_bands {
+                b.filter_type = b.filter_type.clamp(0, 6);
                 b.frequency_hz = safe_f(b.frequency_hz, 1000.0, 20.0, 20000.0);
                 b.gain_db = safe_f(b.gain_db, 0.0, -15.0, 15.0);
                 b.q = safe_f(b.q, 1.0, 0.2, 24.0);
@@ -463,17 +537,34 @@ impl MixerConfig {
             ch.dsp.comp_lookahead_ms = safe_f(ch.dsp.comp_lookahead_ms, 2.0, 0.0, 5.0);
             ch.dsp.de_esser_freq_hz = safe_f(ch.dsp.de_esser_freq_hz, 6500.0, 3200.0, 11500.0);
             ch.dsp.de_esser_thresh_db = safe_f(ch.dsp.de_esser_thresh_db, -24.0, -55.0, 0.0);
+            ch.dsp.de_esser_amount = safe_f(ch.dsp.de_esser_amount, 0.60, 0.0, 1.0);
             ch.dsp.de_esser_range_db = safe_f(ch.dsp.de_esser_range_db, 12.0, 1.0, 20.0);
             ch.dsp.de_esser_bandwidth_q = safe_f(ch.dsp.de_esser_bandwidth_q, 2.0, 0.5, 6.0);
             ch.dsp.limiter_ceiling_db = safe_f(ch.dsp.limiter_ceiling_db, -0.5, -12.0, -0.05);
             ch.dsp.limiter_release_ms = safe_f(ch.dsp.limiter_release_ms, 60.0, 15.0, 500.0);
+
+            // Deduplicate vst_slots by slot_index in 0..4 (keep last occurrence)
+            let mut valid_slots: Vec<VstSlotModel> = ch
+                .vst_slots
+                .drain(..)
+                .filter(|s| (0..4).contains(&s.slot_index))
+                .collect();
+            dedup_keep_last(&mut valid_slots, |s| s.slot_index);
+            valid_slots.sort_by_key(|s| s.slot_index);
+            ch.vst_slots = valid_slots;
         }
+
+        // Prune orphaned cells whose channel_id or mix_id no longer exists
+        let valid_ch_ids: std::collections::HashSet<i32> = self.channels.iter().map(|c| c.id).collect();
+        let valid_mx_ids: std::collections::HashSet<i32> = self.mixes.iter().map(|m| m.id).collect();
+        self.cells.retain(|c| valid_ch_ids.contains(&c.channel_id) && valid_mx_ids.contains(&c.mix_id));
 
         for cell in &mut self.cells {
             cell.volume = safe_f(cell.volume, 0.80, 0.0, 1.5);
         }
 
         for pad in &mut self.sound_pads {
+            pad.play_mode = pad.play_mode.clamp(0, 3);
             pad.volume = safe_f(pad.volume, 0.90, 0.0, 2.0);
             pad.trim_start_sec = safe_f(pad.trim_start_sec, 0.0, 0.0, 3600.0);
             pad.trim_end_sec = safe_f(pad.trim_end_sec, 0.0, 0.0, 3600.0);
@@ -484,13 +575,13 @@ impl MixerConfig {
             pad.fade_out_sec = safe_f(pad.fade_out_sec, 0.0, 0.0, 30.0);
         }
 
-        // Reconcile next_*_id strictly above existing max IDs (prevents ID collisions!)
+        // Reconcile next_*_id strictly above existing max IDs without wrapping (prevents overflow & collisions!)
         let max_ch = self.channels.iter().map(|c| c.id).max().unwrap_or(0);
         let max_mx = self.mixes.iter().map(|m| m.id).max().unwrap_or(0);
         let max_pd = self.sound_pads.iter().map(|p| p.id).max().unwrap_or(0);
-        self.next_channel_id = self.next_channel_id.max(max_ch + 1).max(1);
-        self.next_mix_id = self.next_mix_id.max(max_mx + 1).max(1);
-        self.next_pad_id = self.next_pad_id.max(max_pd + 1).max(1);
+        self.next_channel_id = self.next_channel_id.max(max_ch.saturating_add(1)).max(1);
+        self.next_mix_id = self.next_mix_id.max(max_mx.saturating_add(1)).max(1);
+        self.next_pad_id = self.next_pad_id.max(max_pd.saturating_add(1)).max(1);
     }
 }
 
@@ -508,9 +599,21 @@ pub fn config_path() -> PathBuf {
 pub fn load_config_fast() -> Option<MixerConfig> {
     let path = config_path();
     let txt = std::fs::read_to_string(&path).ok()?;
-    let mut cfg: MixerConfig = serde_json::from_str(&txt).ok()?;
-    cfg.sanitize();
-    Some(cfg)
+    match serde_json::from_str::<MixerConfig>(&txt) {
+        Ok(mut cfg) => {
+            cfg.sanitize();
+            Some(cfg)
+        }
+        Err(_) => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let backup = path.with_file_name(format!("config.json.corrupt.{}", ts));
+            let _ = std::fs::copy(&path, &backup);
+            None
+        }
+    }
 }
 
 pub fn create_default_config(devices: &[AudioDeviceInfo]) -> MixerConfig {
@@ -583,19 +686,53 @@ pub fn create_default_config(devices: &[AudioDeviceInfo]) -> MixerConfig {
     }
 }
 
+fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!("{}.tmp.{}", file_name, std::process::id()));
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(data).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let is_sharing = matches!(e.raw_os_error(), Some(5) | Some(32))
+                    || e.kind() == std::io::ErrorKind::PermissionDenied;
+                last_err = Some(e);
+                if is_sharing && attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (1 << attempt)));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.map(|e| e.to_string()).unwrap_or_else(|| "atomic rename failed".into()))
+}
+
 pub fn save_config(cfg: &MixerConfig) {
     let path = config_path();
-    let tmp = path.with_extension("json.tmp");
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = atomic_write_file(&path, json.as_bytes());
     }
 }
 
 pub fn export_profile(cfg: &MixerConfig, path: &Path) -> Result<(), String> {
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    atomic_write_file(path, json.as_bytes())
 }
 
 pub fn import_profile(path: &Path) -> Result<MixerConfig, String> {
@@ -603,4 +740,103 @@ pub fn import_profile(path: &Path) -> Result<MixerConfig, String> {
     let mut cfg: MixerConfig = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
     cfg.sanitize();
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_adversarial_fuzz() {
+        let mut cfg = create_default_config(&[]);
+        // 1. i32::MAX IDs must never wrap/overflow or collide
+        cfg.channels[0].id = i32::MAX;
+        cfg.mixes[0].id = i32::MAX;
+        cfg.sound_pads[0].id = i32::MAX;
+        cfg.next_channel_id = i32::MAX;
+        cfg.next_mix_id = i32::MAX;
+        cfg.next_pad_id = i32::MAX;
+
+        // 2. Non-finite DSP and compact window coords
+        cfg.channels[0].dsp.de_esser_amount = f32::NAN;
+        cfg.channels[0].dsp.gain_db = f32::INFINITY;
+        cfg.channels[0].dsp.eq_bands[0].filter_type = 99;
+        cfg.channels[0].dsp.eq_bands[1].filter_type = -5;
+        cfg.channels[0].source_type = 42;
+        cfg.settings.compact_window_left = f64::INFINITY;
+        cfg.settings.compact_window_top = f64::NAN;
+        cfg.sound_pads[0].play_mode = -9;
+        cfg.sound_pads[1].play_mode = 77;
+
+        // 3. Duplicate channels, mixes, pads, vst_slots (keeping LAST) + out-of-range vst slot
+        let mut ch_dup = cfg.channels[0].clone();
+        ch_dup.name = "WinnerChannel".into();
+        cfg.channels.push(ch_dup);
+
+        let mut mx_dup = cfg.mixes[0].clone();
+        mx_dup.name = "WinnerMix".into();
+        cfg.mixes.push(mx_dup);
+
+        let mut pad_dup = cfg.sound_pads[0].clone();
+        pad_dup.name = "WinnerPad".into();
+        cfg.sound_pads.push(pad_dup);
+
+        cfg.channels.last_mut().unwrap().vst_slots = vec![
+            VstSlotModel { slot_index: -1, name: "BadNeg".into(), ..Default::default() },
+            VstSlotModel { slot_index: 4, name: "BadHigh".into(), ..Default::default() },
+            VstSlotModel { slot_index: 2, name: "FirstSlot2".into(), ..Default::default() },
+            VstSlotModel { slot_index: 2, name: "WinnerSlot2".into(), ..Default::default() },
+        ];
+
+        // 4. Duplicate cells (keeping LAST) + orphaned cells
+        cfg.cells = vec![
+            MatrixCellModel { channel_id: 2, mix_id: 2, routed: false, volume: 0.1, muted: true },
+            MatrixCellModel { channel_id: 2, mix_id: 2, routed: true, volume: 0.9, muted: false },
+            MatrixCellModel { channel_id: 9999, mix_id: 2, routed: true, volume: 0.5, muted: false },
+            MatrixCellModel { channel_id: 2, mix_id: 8888, routed: true, volume: 0.5, muted: false },
+        ];
+
+        cfg.sanitize();
+
+        assert_eq!(cfg.next_channel_id, i32::MAX);
+        assert_eq!(cfg.next_mix_id, i32::MAX);
+        assert_eq!(cfg.next_pad_id, i32::MAX);
+
+        // Allocation wraps search cleanly to a free positive ID without colliding
+        let new_ch_id = cfg.alloc_channel_id();
+        assert!(new_ch_id >= 1 && new_ch_id != i32::MAX);
+        assert!(cfg.channels.iter().all(|c| c.id != new_ch_id));
+
+        // Dedup kept last entry
+        let ch_max = cfg.channels.iter().find(|c| c.id == i32::MAX).unwrap();
+        assert_eq!(ch_max.name, "WinnerChannel");
+        assert_eq!(ch_max.source_type, 4);
+        assert!((ch_max.dsp.de_esser_amount - 0.60).abs() < 1e-6);
+        assert!((ch_max.dsp.gain_db - 0.0).abs() < 1e-6);
+        assert_eq!(ch_max.dsp.eq_bands[0].filter_type, 6);
+        assert_eq!(ch_max.dsp.eq_bands[1].filter_type, 0);
+        assert_eq!(ch_max.vst_slots.len(), 1);
+        assert_eq!(ch_max.vst_slots[0].name, "WinnerSlot2");
+
+        assert_eq!(cfg.mixes.iter().find(|m| m.id == i32::MAX).unwrap().name, "WinnerMix");
+        assert_eq!(cfg.sound_pads.iter().find(|p| p.id == i32::MAX).unwrap().name, "WinnerPad");
+        assert_eq!(cfg.sound_pads.iter().find(|p| p.id == i32::MAX).unwrap().play_mode, 0);
+        assert_eq!(cfg.sound_pads.iter().find(|p| p.id == 2).unwrap().play_mode, 3);
+
+        // Orphaned cells pruned, duplicate cell kept last
+        assert_eq!(cfg.cells.len(), 1);
+        assert!(cfg.cells[0].routed);
+        assert!((cfg.cells[0].volume - 0.9).abs() < 1e-6);
+
+        // Compact coords sanitized, negative multi-monitor coords preserved
+        assert!(!is_compact_pos_set(cfg.settings.compact_window_left, cfg.settings.compact_window_top));
+        assert!(!is_compact_pos_set(-1.0, -1.0));
+        assert!(is_compact_pos_set(-1920.0, 120.0));
+        cfg.settings.compact_window_left = -1920.0;
+        cfg.settings.compact_window_top = -100.0;
+        cfg.sanitize();
+        assert_eq!(cfg.settings.compact_window_left, -1920.0);
+        assert_eq!(cfg.settings.compact_window_top, -100.0);
+        assert!(is_compact_pos_set(cfg.settings.compact_window_left, cfg.settings.compact_window_top));
+    }
 }

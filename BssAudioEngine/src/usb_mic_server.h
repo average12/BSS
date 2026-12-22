@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <thread>
 
@@ -98,6 +99,8 @@ private:
     std::wstring savedPhysicalDefaultMic_;
     std::wstring savedPhysicalDefaultRender_;
 
+    std::mutex activeSocketsMutex_;
+    std::unordered_set<uintptr_t> activeClientSockets_;
     std::mutex clientThreadsMutex_;
     std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>> clientThreads_;
     std::mutex workerThreadsMutex_;

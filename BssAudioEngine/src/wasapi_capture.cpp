@@ -219,9 +219,12 @@ void WasapiCaptureStream::convertToStereoFloat(
 
     auto readSample = [&](const uint8_t* ptr) -> float {
         if (isFloat && bitsPerSample == 32) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, ptr, sizeof(bits));
+            if ((bits & 0x7F800000u) == 0x7F800000u) return 0.0f;
             float v = 0.0f;
-            std::memcpy(&v, ptr, sizeof(float));
-            return std::isfinite(v) ? v : 0.0f;
+            std::memcpy(&v, &bits, sizeof(float));
+            return v;
         }
         if (bitsPerSample == 16) {
             int16_t v = 0;
@@ -381,7 +384,7 @@ void WasapiCaptureStream::threadMain() {
         hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags, bufDur, 0, mixFmt, nullptr);
 
         // Fallback 0: Retry ProcessLoopback without EVENTCALLBACK if event-driven init fails on this OS build
-        if (FAILED(hr) && kind_ == CaptureKind::ProcessLoopback) {
+        if (FAILED(hr) && kind_ == CaptureKind::ProcessLoopback && !stopRequested_.load(std::memory_order_acquire)) {
             AUDIOCLIENT_ACTIVATION_PARAMS actParams{};
             actParams.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
             actParams.ProcessLoopbackParams.TargetProcessId = targetPid_;
@@ -524,6 +527,7 @@ void WasapiCaptureStream::threadMain() {
             captureClient->ReleaseBuffer(numFrames);
             hr = captureClient->GetNextPacketSize(&packetLength);
         }
+        if (failed_.load(std::memory_order_acquire)) break;
     }
 
     audioClient->Stop();

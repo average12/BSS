@@ -157,7 +157,8 @@ pub fn hotkey_recorder_row(
     recording: &mut bool,
     failed_combos: &[String],
 ) -> bool {
-    let mut changed = poll_hotkey_capture(ui.ctx(), combo, recording);
+    let captured_this_frame = poll_hotkey_capture(ui.ctx(), combo, recording);
+    let mut changed = captured_this_frame;
     ui.horizontal(|ui| {
         let lbl = if *recording {
             "Press key combo... (Esc cancels)".to_string()
@@ -171,6 +172,7 @@ pub fn hotkey_recorder_row(
             .add(egui::Button::new(RichText::new(lbl).size(12.0).color(btn_col)).min_size(egui::vec2(165.0, 26.0)))
             .on_hover_text("Click and press a global key combination (e.g. Ctrl+Alt+M)")
             .clicked()
+            && !captured_this_frame
         {
             *recording = !*recording;
         }

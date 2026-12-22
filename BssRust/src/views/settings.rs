@@ -141,7 +141,7 @@ pub fn render_settings_view(
 
         // --- 2. Segmented Category Pill Navigation Bar ---
         let virt_count = ctrl.active_usb_mics + ctrl.active_usb_ch_sinks + ctrl.virtual_pairs.len() as i32;
-        let has_hk_conflict = !ctrl.failed_hotkeys.is_empty();
+        let has_hk_conflict = !ctrl.failed_hotkey_ids.is_empty();
         egui::Frame::new()
             .fill(Color32::from_rgb(0x14, 0x14, 0x16))
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -680,14 +680,16 @@ fn render_virtual_audio_tab(ui: &mut Ui, ctrl: &mut AudioController, state: &mut
 // TAB 4: SHORTCUTS & VST3 PLUGINS
 // =========================================================================
 fn render_shortcuts_vst_tab(ui: &mut Ui, ctrl: &mut AudioController, state: &mut SettingsViewState) {
-    let failed = ctrl.failed_hotkeys.clone();
+    let stop_failed = ctrl.is_stop_all_hotkey_failed();
+    let cyc_failed = ctrl.is_cycle_mix_hotkey_failed();
+    let any_failed = !ctrl.failed_hotkey_ids.is_empty();
 
     section_card(
         ui,
         Icon::Keyboard,
         "Global Hotkeys",
         "System-wide keyboard shortcuts that work even while playing full-screen games or minimized to tray",
-        if failed.is_empty() { None } else { Some("CONFLICT DETECTED") },
+        if any_failed { Some("CONFLICT DETECTED") } else { None },
         |ui| {
             // Row 1: Stop All Soundboard Pads
             ui.horizontal_wrapped(|ui| {
@@ -698,7 +700,12 @@ fn render_shortcuts_vst_tab(ui: &mut Ui, ctrl: &mut AudioController, state: &mut
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut stop_hk = ctrl.config.settings.stop_all_sounds_hotkey.clone();
-                    if hotkey_recorder_row(ui, &mut stop_hk, &mut state.recording_stop_hotkey, &failed) {
+                    let stop_failed_vec = if stop_failed && !stop_hk.is_empty() {
+                        vec![stop_hk.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    if hotkey_recorder_row(ui, &mut stop_hk, &mut state.recording_stop_hotkey, &stop_failed_vec) {
                         state.recording_cycle_hotkey = false;
                         ctrl.config.settings.stop_all_sounds_hotkey = stop_hk;
                         ctrl.rebuild_hotkey_map();
@@ -723,7 +730,12 @@ fn render_shortcuts_vst_tab(ui: &mut Ui, ctrl: &mut AudioController, state: &mut
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut cyc_hk = ctrl.config.settings.toggle_monitor_mix_hotkey.clone();
-                    if hotkey_recorder_row(ui, &mut cyc_hk, &mut state.recording_cycle_hotkey, &failed) {
+                    let cyc_failed_vec = if cyc_failed && !cyc_hk.is_empty() {
+                        vec![cyc_hk.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    if hotkey_recorder_row(ui, &mut cyc_hk, &mut state.recording_cycle_hotkey, &cyc_failed_vec) {
                         state.recording_stop_hotkey = false;
                         ctrl.config.settings.toggle_monitor_mix_hotkey = cyc_hk;
                         ctrl.rebuild_hotkey_map();
@@ -735,23 +747,23 @@ fn render_shortcuts_vst_tab(ui: &mut Ui, ctrl: &mut AudioController, state: &mut
                 });
             });
 
-            // Summary of all bound Channel / Mix / Sound Pad hotkeys
+            // Summary of all bound Channel / Mix / Sound Pad hotkeys (matched by hotkey ID so duplicates flag ONLY the failed binding!)
             let mut other_bindings: Vec<(String, String, bool)> = Vec::new();
             for ch in &ctrl.config.channels {
                 if !ch.mute_hotkey.trim().is_empty() {
-                    let conflict = failed.iter().any(|f| f.eq_ignore_ascii_case(&ch.mute_hotkey));
+                    let conflict = ctrl.is_channel_hotkey_failed(ch.id);
                     other_bindings.push((format!("Mute {}", ch.name), ch.mute_hotkey.clone(), conflict));
                 }
             }
             for m in &ctrl.config.mixes {
                 if !m.mute_hotkey.trim().is_empty() {
-                    let conflict = failed.iter().any(|f| f.eq_ignore_ascii_case(&m.mute_hotkey));
+                    let conflict = ctrl.is_mix_hotkey_failed(m.id);
                     other_bindings.push((format!("Mute {}", m.name), m.mute_hotkey.clone(), conflict));
                 }
             }
             for p in &ctrl.config.sound_pads {
                 if !p.hotkey.trim().is_empty() {
-                    let conflict = failed.iter().any(|f| f.eq_ignore_ascii_case(&p.hotkey));
+                    let conflict = ctrl.is_pad_hotkey_failed(p.id);
                     other_bindings.push((format!("Pad: {}", p.name), p.hotkey.clone(), conflict));
                 }
             }

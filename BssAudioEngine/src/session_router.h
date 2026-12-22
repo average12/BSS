@@ -74,6 +74,22 @@ public:
     bool setDefaultRenderEndpoint(const std::wstring& deviceId);
 
 private:
+    struct VolCacheKey {
+        uint32_t pid = 0;
+        std::wstring endpointIdLower;
+        bool operator==(const VolCacheKey& other) const {
+            return pid == other.pid && endpointIdLower == other.endpointIdLower;
+        }
+    };
+
+    struct VolCacheKeyHash {
+        size_t operator()(const VolCacheKey& k) const noexcept {
+            const size_t h1 = std::hash<uint32_t>{}(k.pid);
+            const size_t h2 = std::hash<std::wstring>{}(k.endpointIdLower);
+            return h1 ^ (h2 + static_cast<size_t>(0x9e3779b97f4a7c15ULL) + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
     struct AppliedVol {
         float vol = -1.0f;
         bool muted = false;
@@ -100,7 +116,8 @@ private:
     std::unordered_set<uint32_t> routedPids_;
 
     std::mutex volCacheMutex_;
-    std::unordered_map<uint64_t, AppliedVol> volCache_;
+    std::unordered_map<VolCacheKey, AppliedVol, VolCacheKeyHash> volCache_;
+    uint64_t volCacheSeq_ = 0;
 
     std::mutex wakeCbMutex_;
     std::function<void()> wakeCallback_;

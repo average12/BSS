@@ -86,12 +86,22 @@ impl RuntimeParams {
         max_db_df_thresh: f32,
         reduce_mask: ReduceMask,
     ) -> Self {
-        let post_filter = post_filter_beta > 0.;
+        let safe_pf = if post_filter_beta.is_finite() && post_filter_beta >= 0. {
+            post_filter_beta
+        } else {
+            0.
+        };
+        let safe_atten = if atten_lim_db.is_finite() {
+            atten_lim_db
+        } else {
+            100.
+        };
+        let post_filter = safe_pf > 0.;
         Self {
             n_ch,
             post_filter,
-            post_filter_beta,
-            atten_lim_db,
+            post_filter_beta: safe_pf,
+            atten_lim_db: safe_atten,
             min_db_thresh,
             max_db_erb_thresh,
             max_db_df_thresh,
@@ -99,15 +109,22 @@ impl RuntimeParams {
         }
     }
     pub fn with_post_filter(mut self, beta: f32) -> Self {
-        assert!(beta >= 0.); // Cannot be negative
-        if beta > 0. {
-            self.post_filter = true;
-        }
-        self.post_filter_beta = beta;
+        let safe_beta = if beta.is_finite() && beta >= 0. {
+            beta
+        } else {
+            log::warn!("Invalid post-filter beta ({beta}); disabling post-filter.");
+            0.
+        };
+        self.post_filter = safe_beta > 0.;
+        self.post_filter_beta = safe_beta;
         self
     }
     pub fn with_atten_lim(mut self, atten_lim_db: f32) -> Self {
-        self.atten_lim_db = atten_lim_db;
+        self.atten_lim_db = if atten_lim_db.is_finite() {
+            atten_lim_db
+        } else {
+            100.
+        };
         self
     }
     pub fn with_thresholds(
@@ -246,7 +263,11 @@ impl DfTract {
             let tau = df_cfg.get("norm_tau").unwrap().parse::<f32>()?;
             calc_norm_alpha(sr, hop_size, tau)
         };
-        let atten_lim = rp.atten_lim_db.abs();
+        let atten_lim = if rp.atten_lim_db.is_finite() {
+            rp.atten_lim_db.abs()
+        } else {
+            100.
+        };
         let atten_lim = if atten_lim >= 100. {
             None
         } else if atten_lim < 0.01 {
@@ -256,6 +277,12 @@ impl DfTract {
             log::info!("Running with an attenuation limit of {:.0} dB", atten_lim);
             Some(10f32.powf(-atten_lim / 20.))
         };
+        let safe_pf_beta = if rp.post_filter_beta.is_finite() && rp.post_filter_beta > 0. {
+            rp.post_filter_beta
+        } else {
+            0.
+        };
+        let safe_pf = rp.post_filter && safe_pf_beta > 0.;
         let spec_shape = [1, 1, 1, n_freqs, 2];
         let spec_buf = unsafe { Tensor::uninitialized_dt(f32::datum_type(), &spec_shape)? };
         let erb_buf = TValue::from(unsafe {
@@ -316,8 +343,8 @@ impl DfTract {
             rolling_spec_buf_y,
             rolling_spec_buf_x,
             df_states,
-            post_filter: rp.post_filter,
-            post_filter_beta: rp.post_filter_beta,
+            post_filter: safe_pf,
+            post_filter_beta: safe_pf_beta,
             skip_counter: 0,
             quiet_streak: 0,
             sleep_heartbeat: 0,
@@ -341,20 +368,21 @@ impl DfTract {
 
     pub fn set_pf_beta(&mut self, beta: f32) {
         log::debug!("Setting post-filter beta to {beta}");
-        self.post_filter_beta = beta;
-        if beta > 0. {
-            self.post_filter = true;
-        } else if beta == 0. {
+        if !beta.is_finite() || beta < 0. {
+            log::warn!("Post-filter beta must be finite and >= 0 (got {beta}).");
             self.post_filter = false;
+            self.post_filter_beta = 0.;
+        } else if beta > 0. {
+            self.post_filter = true;
+            self.post_filter_beta = beta;
         } else {
-            log::warn!("Post-filter beta cannot be smaller than 0.");
             self.post_filter = false;
             self.post_filter_beta = 0.;
         }
     }
 
     pub fn set_atten_lim(&mut self, db: f32) {
-        let lim = db.abs();
+        let lim = if db.is_finite() { db.abs() } else { 100. };
         self.atten_lim = if lim >= 100. {
             None
         } else if lim < 0.01 {
@@ -407,6 +435,10 @@ impl DfTract {
         self.noise_peak_ema = 0.0;
         self.noise_erb_ema.fill(0.0);
         self.last_lsnr = -15.0;
+        // Reset internal streaming GRU hidden states & causal conv buffers with zero ONNX reparse
+        self.enc = SimpleState::new(self.enc.plan().clone())?;
+        self.erb_dec = SimpleState::new(self.erb_dec.plan().clone())?;
+        self.df_dec = SimpleState::new(self.df_dec.plan().clone())?;
         for st in &mut self.df_states {
             st.reset();
             st.init_norm_states(self.nb_df);
@@ -516,7 +548,13 @@ impl DfTract {
             self.skip_counter = 0;
         }
         if self.skip_counter > 5 {
-            enh.fill(0.);
+            if let Some(lim) = self.atten_lim {
+                for (e_s, &n_s) in enh.iter_mut().zip(noisy.iter()) {
+                    *e_s = n_s * lim;
+                }
+            } else {
+                enh.fill(0.);
+            }
             return Ok(-15.);
         }
         if max_a > 0.9999 {
@@ -563,6 +601,7 @@ impl DfTract {
             let erb_slice = self.erb_buf.as_slice::<f32>()?;
             let rms_surge = rms > (self.noise_rms_ema * 2.2 + 2e-7);
             let peak_surge = max_a > (self.noise_peak_ema * 2.3 + 0.0025);
+            let mut mean_pos_flux = 0.0f32;
             let mut flux_surge = false;
             if !rms_surge && !peak_surge && !erb_slice.is_empty() {
                 // Mean positive spectral flux across all 32 ERB bands:
@@ -570,6 +609,8 @@ impl DfTract {
                 // while ANY real voiced or unvoiced speech onset shifts multiple bands upward -> Frame-0 wake!
                 let mut pos_flux = 0.0f32;
                 let mut hi_flux = 0.0f32;
+                let mut voice_bands_8db = 0usize;
+                let mut voice_bands_11db = 0usize;
                 let half = erb_slice.len() / 2;
                 for (i, (&cur, &floor)) in erb_slice.iter().zip(self.noise_erb_ema.iter()).enumerate() {
                     let d = (cur - floor).max(0.0);
@@ -577,20 +618,36 @@ impl DfTract {
                     if i >= half {
                         hi_flux += d;
                     }
+                    if i < 20 {
+                        if d > 0.20 {
+                            voice_bands_8db += 1;
+                        }
+                        if d > 0.28 {
+                            voice_bands_11db += 1;
+                        }
+                    }
                 }
-                let mean_pos_flux = pos_flux / (erb_slice.len() as f32);
+                mean_pos_flux = pos_flux / (erb_slice.len() as f32);
                 let hi_pos_flux = hi_flux / (erb_slice.len() - half).max(1) as f32;
-                // 0.085 == +3.4 dB broadband mean positive shift, 0.11 == +4.4 dB high-band sibilant shift
-                flux_surge = mean_pos_flux > 0.085 || hi_pos_flux > 0.11;
+                // 0.085 == +3.4 dB broadband mean positive shift, 0.11 == +4.4 dB high-band sibilant shift,
+                // or low/mid voice ERB bands (0..20): >= 3 bands > +8.0 dB (d > 0.20) or >= 2 bands > +11.2 dB (d > 0.28).
+                // (2 bands at +8.0 dB false-wakes on 2-bin white-noise variance; requiring 3@+8dB or 2@+11.2dB eliminates false wakes!)
+                flux_surge = mean_pos_flux > 0.085
+                    || hi_pos_flux > 0.11
+                    || voice_bands_8db >= 3
+                    || voice_bands_11db >= 2;
             }
             if !rms_surge && !peak_surge && !flux_surge {
                 neural_skipped = true;
                 self.sleep_heartbeat += 1;
-                // Slowly track stationary noise floor while sleeping
-                self.noise_rms_ema = 0.96 * self.noise_rms_ema + 0.04 * rms;
-                self.noise_peak_ema = 0.96 * self.noise_peak_ema + 0.04 * max_a;
-                for (floor, &cur) in self.noise_erb_ema.iter_mut().zip(erb_slice.iter()) {
-                    *floor = 0.96 * *floor + 0.04 * cur;
+                // Only update stationary noise floor when spectral flux is low so slow crescendos
+                // cannot ratchet the sleep floor upward!
+                if mean_pos_flux < 0.04 {
+                    self.noise_rms_ema = 0.96 * self.noise_rms_ema + 0.04 * rms;
+                    self.noise_peak_ema = 0.96 * self.noise_peak_ema + 0.04 * max_a;
+                    for (floor, &cur) in self.noise_erb_ema.iter_mut().zip(erb_slice.iter()) {
+                        *floor = 0.96 * *floor + 0.04 * cur;
+                    }
                 }
             } else {
                 // Immediate Frame-0 speech/transient wakeup!
@@ -1303,5 +1360,111 @@ mod tests {
         let delta_db = (gain_db - ref_gain_db).abs();
         eprintln!("DF3 Wake-Gate A/B Proof: gate_gain={:.2} dB, ref_gain={:.2} dB, delta={:.3} dB", gain_db, ref_gain_db, delta_db);
         assert!(delta_db < 0.5, "Wake-gate diverged from non-sleeping DF3 by {:.3} dB (gate={:.2}, ref={:.2})", delta_db, gain_db, ref_gain_db);
+    }
+
+    #[test]
+    fn test_df3_nan_create_and_true_state_reset() {
+        let sr = 48000usize;
+        let hop = 480usize;
+        let n_frames = 30usize;
+        let mut speech = vec![0.0f32; n_frames * hop];
+        let mut phase = 0.0f64;
+        for i in 0..speech.len() {
+            let t = i as f32 / sr as f32;
+            let cyc = t % 0.25;
+            let env = if cyc < 0.18 { (std::f32::consts::PI * cyc / 0.18).sin() } else { 0.0 };
+            let f0 = 125.0 + 18.0 * (2.0 * std::f32::consts::PI * 2.1 * t).sin();
+            phase += 2.0 * std::f64::consts::PI * (f0 as f64) / (sr as f64);
+            let f1 = 600.0 + 150.0 * (2.0 * std::f32::consts::PI * 1.3 * t).sin();
+            let f2 = 1600.0 + 450.0 * (2.0 * std::f32::consts::PI * 1.9 * t).cos();
+            let mut v = 0.0f32;
+            for h in 1..=24 {
+                let fh = f0 * h as f32;
+                let w = (-((fh - f1) / 140.0).powi(2)).exp()
+                    + 0.70 * (-((fh - f2) / 220.0).powi(2)).exp()
+                    + 0.35 * (-((fh - 2650.0) / 300.0).powi(2)).exp();
+                v += w * (phase * h as f64).sin() as f32;
+            }
+            speech[i] = v * env * 0.14;
+        }
+
+        // 1. Prove bss_df_create(NaN, NaN) succeeds and outputs finite non-silent speech
+        let st_nan = crate::capi::bss_df_create(f32::NAN, f32::NAN);
+        assert!(!st_nan.is_null(), "bss_df_create(NaN, NaN) must return non-null");
+        let mut out_nan = vec![0.0f32; speech.len()];
+        for f in 0..n_frames {
+            unsafe {
+                crate::capi::bss_df_process_frame(
+                    st_nan,
+                    speech.as_ptr().add(f * hop),
+                    out_nan.as_mut_ptr().add(f * hop),
+                );
+            }
+        }
+        unsafe { crate::capi::bss_df_free(st_nan); }
+        assert!(out_nan.iter().all(|v| v.is_finite()), "NaN-created DF3 must produce 100% finite output");
+        let out_rms = (out_nan[hop * 5..].iter().map(|x| x * x).sum::<f32>() / (out_nan.len() - hop * 5) as f32).sqrt();
+        assert!(out_rms > 0.02, "NaN-created DF3 must produce non-silent speech, got rms={out_rms}");
+
+        // 2. Also prove RuntimeParams/DfTract NaN setters never panic or produce Some(NaN)
+        let r_nan = RuntimeParams::default_with_ch(1)
+            .with_atten_lim(f32::NAN)
+            .with_post_filter(f32::NAN);
+        assert!(!r_nan.post_filter && r_nan.post_filter_beta == 0.0 && r_nan.atten_lim_db == 100.0);
+        let mut fresh = DfTract::new(DfParams::default(), &r_nan).expect("fresh DfTract");
+        fresh.set_atten_lim(f32::NAN);
+        fresh.set_pf_beta(f32::NAN);
+        assert!(fresh.atten_lim.is_none() && !fresh.post_filter && fresh.post_filter_beta == 0.0);
+
+        // 3. Prove reset_state() truly resets internal ONNX GRU states & causal conv buffers:
+        //    output on a fresh instance must match output on a heavily-driven-then-reset instance!
+        let r_params = RuntimeParams::default_with_ch(1)
+            .with_atten_lim(100.0)
+            .with_thresholds(-10.0, 30.0, 30.0)
+            .with_post_filter(0.02);
+        let mut m_fresh = DfTract::new(DfParams::default(), &r_params).expect("m_fresh init");
+        let mut m_reset = DfTract::new(DfParams::default(), &r_params).expect("m_reset init");
+
+        // Drive m_reset with loud speech + broadband noise so all GRU hidden states & conv buffers are dirty
+        let mut rng: u32 = 0xDEADBEEFu32;
+        let mut tmp = vec![0.0f32; hop];
+        for f in 0..40 {
+            let mut dirty = vec![0.0f32; hop];
+            for i in 0..hop {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = ((rng >> 8) as f32 / 8388608.0 - 1.0) * 0.25;
+                dirty[i] = speech[(f % n_frames) * hop + i] * 2.5 + noise;
+            }
+            let _ = m_reset
+                .process(
+                    ArrayView2::from_shape((1, hop), &dirty).unwrap(),
+                    ArrayViewMut2::from_shape((1, hop), &mut tmp).unwrap(),
+                )
+                .unwrap();
+        }
+        m_reset.reset_state().expect("reset_state failed");
+
+        let mut max_abs_diff = 0.0f32;
+        let mut out_fresh = vec![0.0f32; hop];
+        let mut out_reset = vec![0.0f32; hop];
+        for f in 0..16 {
+            let frame = &speech[f * hop..(f + 1) * hop];
+            let in_v = ArrayView2::from_shape((1, hop), frame).unwrap();
+            let _ = m_fresh
+                .process(in_v, ArrayViewMut2::from_shape((1, hop), &mut out_fresh).unwrap())
+                .unwrap();
+            let _ = m_reset
+                .process(in_v, ArrayViewMut2::from_shape((1, hop), &mut out_reset).unwrap())
+                .unwrap();
+            for (&a, &b) in out_fresh.iter().zip(out_reset.iter()) {
+                assert!(a.is_finite() && b.is_finite());
+                max_abs_diff = max_abs_diff.max((a - b).abs());
+            }
+        }
+        eprintln!("DF3 True State Reset Proof: max_abs_diff={max_abs_diff:.3e}");
+        assert!(
+            max_abs_diff < 1e-5,
+            "reset_state() left stale GRU/conv state! max_abs_diff={max_abs_diff:.3e}"
+        );
     }
 }

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <mutex>
@@ -71,6 +72,23 @@ VST3_DECLARE_UID(kIAttributeListIID,   0x1E5F0AEB, 0xCC7F4533, 0xA2544011, 0x38A
 VST3_DECLARE_UID(kIPlugViewIID,        0x5BC32507, 0xD06049EA, 0xA6151B52, 0x2B755B29);
 VST3_DECLARE_UID(kIPlugFrameIID,       0x367FAF01, 0xAFA94693, 0x8D4DA2A0, 0xED0882A3);
 VST3_DECLARE_UID(kIHostAppIID,         0x58E595CC, 0xDB2D4969, 0x8B6AAF8C, 0x36A664E5);
+
+inline bool isFiniteFloatBits(float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+inline bool isFiniteDoubleBits(double v) {
+    uint64_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
+
+inline double clampFiniteDouble(double v, double lo, double hi, double fallback) {
+    if (!isFiniteDoubleBits(v)) return fallback;
+    return std::clamp(v, lo, hi);
+}
 
 inline bool uidEqual(const TUID a, const uint8 b[16]) {
     return std::memcmp(a, b, 16) == 0;
@@ -698,7 +716,7 @@ public:
 
     void queueParam(ParamID id, ParamValue valueNormalized) {
         std::lock_guard<std::mutex> lk(mu_);
-        pending_[id] = std::clamp(valueNormalized, 0.0, 1.0);
+        pending_[id] = clampFiniteDouble(valueNormalized, 0.0, 1.0, 0.0);
         hasPending_.store(true, std::memory_order_release);
     }
 
@@ -726,11 +744,15 @@ private:
     std::atomic<int32> ref_{1};
 };
 
+void sehOnViewSize(IPlugView* view, ViewRect* vr);
+bool sehCheckSizeConstraint(IPlugView* view, ViewRect* vr);
+
 struct EditorWindowState {
     IPlugView* view = nullptr;
     DWORD style = WS_OVERLAPPEDWINDOW;
     bool resizable = true;
     bool resizingFromPlugin = false;
+    bool attached = false;
 };
 
 static LRESULT CALLBACK vst3EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -742,16 +764,16 @@ static LRESULT CALLBACK vst3EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
-    if (msg == WM_SIZE && st && st->view && !st->resizingFromPlugin && wParam != SIZE_MINIMIZED) {
+    if (msg == WM_SIZE && st && st->attached && st->view && !st->resizingFromPlugin && wParam != SIZE_MINIMIZED) {
         int cw = LOWORD(lParam);
         int ch = HIWORD(lParam);
         if (cw > 0 && ch > 0) {
             ViewRect vr{0, 0, cw, ch};
-            if (st->view) st->view->onSize(&vr);
+            sehOnViewSize(st->view, &vr);
         }
         return 0;
     }
-    if (msg == WM_SIZING && st && st->view && st->resizable && lParam) {
+    if (msg == WM_SIZING && st && st->attached && st->view && st->resizable && lParam) {
         RECT* rc = reinterpret_cast<RECT*>(lParam);
         RECT adj{0, 0, 0, 0};
         AdjustWindowRect(&adj, st->style, FALSE);
@@ -759,7 +781,7 @@ static LRESULT CALLBACK vst3EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         const int borderH = adj.bottom - adj.top;
         ViewRect vr{0, 0, std::max<int>(100, (rc->right - rc->left) - borderW),
                           std::max<int>(80, (rc->bottom - rc->top) - borderH)};
-        if (st->view->checkSizeConstraint(&vr) == kResultOk) {
+        if (sehCheckSizeConstraint(st->view, &vr)) {
             rc->right = rc->left + (vr.right - vr.left) + borderW;
             rc->bottom = rc->top + (vr.bottom - vr.top) + borderH;
         }
@@ -811,7 +833,7 @@ public:
         AdjustWindowRect(&rc, style, FALSE);
         if (state_) state_->resizingFromPlugin = true;
         SetWindowPos(hwnd_, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
-        if (view) view->onSize(newSize);
+        if (view && (!state_ || state_->attached)) sehOnViewSize(view, newSize);
         if (state_) state_->resizingFromPlugin = false;
         return kResultOk;
     }
@@ -1082,7 +1104,7 @@ struct Vst3PluginInstance::Impl {
 
     // Multi-bus & mono/stereo/sidechain channel layout
     static constexpr int32_t kMaxBuses = 8;
-    static constexpr int32_t kMaxChPerBus = 8;
+    static constexpr int32_t kMaxChPerBus = 64;
 
     struct BusBuffers {
         int32_t numChannels = 0;
@@ -1145,7 +1167,7 @@ int32_t Vst3PluginInstance::getParameterCount() const {
 bool Vst3PluginInstance::setParameterNormalized(uint32_t paramId, double valueNormalized) {
     std::lock_guard<std::mutex> lk(audioMutex_);
     if (!loaded_.load(std::memory_order_acquire) || !impl_ || !impl_->compHandler) return false;
-    const double clamped = std::clamp(valueNormalized, 0.0, 1.0);
+    const double clamped = vst3abi::clampFiniteDouble(valueNormalized, 0.0, 1.0, 0.0);
     if (impl_->controller) {
         vst3abi::sehSetParamNorm(impl_->controller, paramId, clamped);
     }
@@ -1336,8 +1358,8 @@ bool Vst3PluginInstance::load(const std::wstring& path, const std::string& class
     const int32_t numEvOut = comp->getBusCount(1, 1);
     for (int32_t b = 0; b < numEvOut; ++b) comp->activateBus(1, 1, b, 0);
 
-    // Build exact AudioBusBuffers from negotiated BusInfo
-    auto buildBuses = [&](int32_t dir, int32_t busCount, std::vector<Impl::BusBuffers>& busData, std::vector<vst3abi::AudioBusBuffers>& busDesc) {
+    // Build exact AudioBusBuffers from negotiated BusInfo (fail cleanly if channelCount exceeds safe cap)
+    auto buildBuses = [&](int32_t dir, int32_t busCount, std::vector<Impl::BusBuffers>& busData, std::vector<vst3abi::AudioBusBuffers>& busDesc) -> bool {
         busData.clear();
         busDesc.clear();
         busData.resize(static_cast<size_t>(busCount));
@@ -1346,7 +1368,10 @@ bool Vst3PluginInstance::load(const std::wstring& path, const std::string& class
             vst3abi::BusInfo bi{};
             int32_t chs = 2;
             if (comp->getBusInfo(0, dir, b, bi) == vst3abi::kResultOk) {
-                chs = std::clamp(bi.channelCount, 0, Impl::kMaxChPerBus);
+                if (bi.channelCount < 0 || bi.channelCount > Impl::kMaxChPerBus) {
+                    return false;
+                }
+                chs = bi.channelCount;
             }
             auto& bd = busData[b];
             bd.numChannels = chs;
@@ -1360,7 +1385,31 @@ bool Vst3PluginInstance::load(const std::wstring& path, const std::string& class
             busDesc[b].silenceFlags = (b == 0) ? 0ULL : ~0ULL;
             busDesc[b].channelBuffers32 = chs > 0 ? bd.ptrs.data() : nullptr;
         }
+        return true;
     };
+
+    std::vector<Impl::BusBuffers> inBusData, outBusData;
+    std::vector<vst3abi::AudioBusBuffers> inBusDesc, outBusDesc;
+    if (!buildBuses(0, numInBuses, inBusData, inBusDesc) ||
+        !buildBuses(1, numOutBuses, outBusData, outBusDesc)) {
+        if (compConn && ctrlConn) vst3abi::sehDisconnect(compConn, ctrlConn);
+        if (ctrlConn) ctrlConn->release();
+        if (compConn) compConn->release();
+        if (ctrl) {
+            vst3abi::sehClearHandler(ctrl);
+            if (sepCtrl) vst3abi::sehTerminateBase(ctrl);
+            ctrl->release();
+        }
+        proc->release();
+        vst3abi::sehTerminateBase(comp);
+        comp->release();
+        compHandler->release();
+        hostCtx->release();
+        factory->release();
+        vst3abi::vst3ReleaseModuleExit(mod, exitDll);
+        FreeLibrary(mod);
+        return false;
+    }
 
     comp->setActive(1);
     proc->setProcessing(1);
@@ -1380,9 +1429,10 @@ bool Vst3PluginInstance::load(const std::wstring& path, const std::string& class
     impl_->sampleRate = sr;
     impl_->maxBlockSize = blockCap;
     impl_->totalSamplesProcessed = 0;
-
-    buildBuses(0, numInBuses, impl_->inBusData, impl_->inBusDesc);
-    buildBuses(1, numOutBuses, impl_->outBusData, impl_->outBusDesc);
+    impl_->inBusData = std::move(inBusData);
+    impl_->outBusData = std::move(outBusData);
+    impl_->inBusDesc = std::move(inBusDesc);
+    impl_->outBusDesc = std::move(outBusDesc);
 
     loaded_.store(true, std::memory_order_release);
     return true;
@@ -1537,111 +1587,119 @@ void Vst3PluginInstance::processInterleavedStereo(float* interleavedStereo, int3
         return;
     }
 
-    if (frames > impl_->maxBlockSize) {
-        frames = impl_->maxBlockSize;
-    }
+    int32_t remaining = frames;
+    float* chunkPtr = interleavedStereo;
+    bool firstChunk = true;
 
-    // 1. De-interleave & sanitize input into main input bus 0 (mono or stereo+)
-    auto& mainIn = impl_->inBusData[0];
-    if (mainIn.numChannels == 1) {
-        float* in0 = mainIn.channels[0].data();
-        for (int32_t i = 0; i < frames; ++i) {
-            float l = interleavedStereo[i * 2];
-            float r = interleavedStereo[i * 2 + 1];
-            float m = 0.5f * ((std::isfinite(l) ? l : 0.0f) + (std::isfinite(r) ? r : 0.0f));
-            in0[i] = m;
-        }
-    } else if (mainIn.numChannels >= 2) {
-        float* inL = mainIn.channels[0].data();
-        float* inR = mainIn.channels[1].data();
-        for (int32_t i = 0; i < frames; ++i) {
-            float l = interleavedStereo[i * 2];
-            float r = interleavedStereo[i * 2 + 1];
-            inL[i] = std::isfinite(l) ? l : 0.0f;
-            inR[i] = std::isfinite(r) ? r : 0.0f;
-        }
-        for (int32_t c = 2; c < mainIn.numChannels; ++c) {
-            std::memset(mainIn.channels[c].data(), 0, static_cast<size_t>(frames) * sizeof(float));
-        }
-    }
-    impl_->inBusDesc[0].silenceFlags = 0;
+    while (remaining > 0) {
+        const int32_t chunk = std::min(remaining, impl_->maxBlockSize);
 
-    // 2. Use true in-place main bus buffers when channel counts match (matches Cubase/Wave Link/JUCE
-    //    and fixes in-place VST3 plugins like Voicemod Lil' Mod Voice FX that leave separate out buffers untouched!).
-    //    When channel counts differ, pre-copy mainIn -> mainOut and zero extra output channels.
-    auto& mainOut = impl_->outBusData[0];
-    const bool useInPlace = (mainIn.numChannels == mainOut.numChannels && mainIn.numChannels > 0);
-    if (useInPlace) {
-        impl_->outBusDesc[0].channelBuffers32 = impl_->inBusDesc[0].channelBuffers32;
-    } else {
-        impl_->outBusDesc[0].channelBuffers32 = mainOut.numChannels > 0 ? mainOut.ptrs.data() : nullptr;
-        for (int32_t c = 0; c < mainOut.numChannels; ++c) {
-            if (c < mainIn.numChannels) {
-                std::memcpy(mainOut.channels[c].data(), mainIn.channels[c].data(), static_cast<size_t>(frames) * sizeof(float));
-            } else {
-                std::memset(mainOut.channels[c].data(), 0, static_cast<size_t>(frames) * sizeof(float));
+        // 1. De-interleave & sanitize input into main input bus 0 (mono or stereo+)
+        auto& mainIn = impl_->inBusData[0];
+        if (mainIn.numChannels == 1) {
+            float* in0 = mainIn.channels[0].data();
+            for (int32_t i = 0; i < chunk; ++i) {
+                float l = chunkPtr[i * 2];
+                float r = chunkPtr[i * 2 + 1];
+                float m = 0.5f * ((vst3abi::isFiniteFloatBits(l) ? l : 0.0f) +
+                                  (vst3abi::isFiniteFloatBits(r) ? r : 0.0f));
+                in0[i] = m;
+            }
+        } else if (mainIn.numChannels >= 2) {
+            float* inL = mainIn.channels[0].data();
+            float* inR = mainIn.channels[1].data();
+            for (int32_t i = 0; i < chunk; ++i) {
+                float l = chunkPtr[i * 2];
+                float r = chunkPtr[i * 2 + 1];
+                inL[i] = vst3abi::isFiniteFloatBits(l) ? l : 0.0f;
+                inR[i] = vst3abi::isFiniteFloatBits(r) ? r : 0.0f;
+            }
+            for (int32_t c = 2; c < mainIn.numChannels; ++c) {
+                std::memset(mainIn.channels[c].data(), 0, static_cast<size_t>(chunk) * sizeof(float));
             }
         }
-    }
-    impl_->outBusDesc[0].silenceFlags = 0;
+        impl_->inBusDesc[0].silenceFlags = 0;
 
-    // 3. Drain any pending GUI knob changes into IParameterChanges
-    if (impl_->compHandler) {
-        impl_->compHandler->drainInto(impl_->inParamChanges);
-    } else {
-        impl_->inParamChanges.clear();
-    }
-    impl_->outParamChanges.clear();
-
-    // 4. Populate ProcessContext with live sample clock & musical timeline
-    auto& ctx = impl_->processCtx;
-    ctx.sampleRate = impl_->sampleRate;
-    ctx.projectTimeSamples = impl_->totalSamplesProcessed;
-    ctx.continousTimeSamples = impl_->totalSamplesProcessed;
-    ctx.systemTime = static_cast<int64_t>((static_cast<double>(impl_->totalSamplesProcessed) / impl_->sampleRate) * 1e9);
-    const double beats = (static_cast<double>(impl_->totalSamplesProcessed) / impl_->sampleRate) * (ctx.tempo / 60.0);
-    ctx.projectTimeMusic = beats;
-    ctx.barPositionMusic = std::floor(beats / 4.0) * 4.0;
-
-    vst3abi::ProcessData pd{};
-    pd.processMode = 0;        // Realtime
-    pd.symbolicSampleSize = 0; // 32-bit float
-    pd.numSamples = frames;
-    pd.numInputs = static_cast<int32_t>(impl_->inBusDesc.size());
-    pd.numOutputs = static_cast<int32_t>(impl_->outBusDesc.size());
-    pd.inputs = impl_->inBusDesc.data();
-    pd.outputs = impl_->outBusDesc.data();
-    pd.inputParameterChanges = &impl_->inParamChanges;
-    pd.outputParameterChanges = &impl_->outParamChanges;
-    pd.processContext = &ctx;
-
-    if (vst3abi::sehProcess(impl_->processor, pd)) {
-        const uint64_t sFlags = impl_->outBusDesc[0].silenceFlags;
-        auto& srcOut = useInPlace ? mainIn : mainOut;
-        if (srcOut.numChannels == 1) {
-            const bool ch0Silent = (sFlags & 1ULL) != 0;
-            const float* out0 = srcOut.channels[0].data();
-            for (int32_t i = 0; i < frames; ++i) {
-                float m = ch0Silent ? 0.0f : out0[i];
-                m = std::isfinite(m) ? std::clamp(m, -4.0f, 4.0f) : 0.0f;
-                interleavedStereo[i * 2] = m;
-                interleavedStereo[i * 2 + 1] = m;
-            }
-        } else if (srcOut.numChannels >= 2) {
-            const bool lSilent = (sFlags & 1ULL) != 0;
-            const bool rSilent = (sFlags & 2ULL) != 0;
-            const float* outL = srcOut.channels[0].data();
-            const float* outR = srcOut.channels[1].data();
-            for (int32_t i = 0; i < frames; ++i) {
-                float l = lSilent ? 0.0f : outL[i];
-                float r = rSilent ? 0.0f : outR[i];
-                interleavedStereo[i * 2] = std::isfinite(l) ? std::clamp(l, -4.0f, 4.0f) : 0.0f;
-                interleavedStereo[i * 2 + 1] = std::isfinite(r) ? std::clamp(r, -4.0f, 4.0f) : 0.0f;
+        // 2. Use true in-place main bus buffers when channel counts match (matches Cubase/Wave Link/JUCE
+        //    and fixes in-place VST3 plugins like Voicemod Lil' Mod Voice FX that leave separate out buffers untouched!).
+        //    When channel counts differ, pre-copy mainIn -> mainOut and zero extra output channels.
+        auto& mainOut = impl_->outBusData[0];
+        const bool useInPlace = (mainIn.numChannels == mainOut.numChannels && mainIn.numChannels > 0);
+        if (useInPlace) {
+            impl_->outBusDesc[0].channelBuffers32 = impl_->inBusDesc[0].channelBuffers32;
+        } else {
+            impl_->outBusDesc[0].channelBuffers32 = mainOut.numChannels > 0 ? mainOut.ptrs.data() : nullptr;
+            for (int32_t c = 0; c < mainOut.numChannels; ++c) {
+                if (c < mainIn.numChannels) {
+                    std::memcpy(mainOut.channels[c].data(), mainIn.channels[c].data(), static_cast<size_t>(chunk) * sizeof(float));
+                } else {
+                    std::memset(mainOut.channels[c].data(), 0, static_cast<size_t>(chunk) * sizeof(float));
+                }
             }
         }
-    }
+        impl_->outBusDesc[0].silenceFlags = 0;
 
-    impl_->totalSamplesProcessed += frames;
+        // 3. Drain any pending GUI knob changes into IParameterChanges on the first chunk only
+        if (firstChunk && impl_->compHandler) {
+            impl_->compHandler->drainInto(impl_->inParamChanges);
+        } else {
+            impl_->inParamChanges.clear();
+        }
+        impl_->outParamChanges.clear();
+        firstChunk = false;
+
+        // 4. Populate ProcessContext with live sample clock & musical timeline
+        auto& ctx = impl_->processCtx;
+        ctx.sampleRate = impl_->sampleRate;
+        ctx.projectTimeSamples = impl_->totalSamplesProcessed;
+        ctx.continousTimeSamples = impl_->totalSamplesProcessed;
+        ctx.systemTime = static_cast<int64_t>((static_cast<double>(impl_->totalSamplesProcessed) / impl_->sampleRate) * 1e9);
+        const double beats = (static_cast<double>(impl_->totalSamplesProcessed) / impl_->sampleRate) * (ctx.tempo / 60.0);
+        ctx.projectTimeMusic = beats;
+        ctx.barPositionMusic = std::floor(beats / 4.0) * 4.0;
+
+        vst3abi::ProcessData pd{};
+        pd.processMode = 0;        // Realtime
+        pd.symbolicSampleSize = 0; // 32-bit float
+        pd.numSamples = chunk;
+        pd.numInputs = static_cast<int32_t>(impl_->inBusDesc.size());
+        pd.numOutputs = static_cast<int32_t>(impl_->outBusDesc.size());
+        pd.inputs = impl_->inBusDesc.data();
+        pd.outputs = impl_->outBusDesc.data();
+        pd.inputParameterChanges = &impl_->inParamChanges;
+        pd.outputParameterChanges = &impl_->outParamChanges;
+        pd.processContext = &ctx;
+
+        if (vst3abi::sehProcess(impl_->processor, pd)) {
+            const uint64_t sFlags = impl_->outBusDesc[0].silenceFlags;
+            auto& srcOut = useInPlace ? mainIn : mainOut;
+            if (srcOut.numChannels == 1) {
+                const bool ch0Silent = (sFlags & 1ULL) != 0;
+                const float* out0 = srcOut.channels[0].data();
+                for (int32_t i = 0; i < chunk; ++i) {
+                    float m = ch0Silent ? 0.0f : out0[i];
+                    m = vst3abi::isFiniteFloatBits(m) ? std::clamp(m, -4.0f, 4.0f) : 0.0f;
+                    chunkPtr[i * 2] = m;
+                    chunkPtr[i * 2 + 1] = m;
+                }
+            } else if (srcOut.numChannels >= 2) {
+                const bool lSilent = (sFlags & 1ULL) != 0;
+                const bool rSilent = (sFlags & 2ULL) != 0;
+                const float* outL = srcOut.channels[0].data();
+                const float* outR = srcOut.channels[1].data();
+                for (int32_t i = 0; i < chunk; ++i) {
+                    float l = lSilent ? 0.0f : outL[i];
+                    float r = rSilent ? 0.0f : outR[i];
+                    chunkPtr[i * 2] = vst3abi::isFiniteFloatBits(l) ? std::clamp(l, -4.0f, 4.0f) : 0.0f;
+                    chunkPtr[i * 2 + 1] = vst3abi::isFiniteFloatBits(r) ? std::clamp(r, -4.0f, 4.0f) : 0.0f;
+                }
+            }
+        }
+
+        impl_->totalSamplesProcessed += chunk;
+        chunkPtr += chunk * 2;
+        remaining -= chunk;
+    }
 }
 
 bool Vst3PluginInstance::openEditor(const std::wstring& title) {
@@ -1734,6 +1792,7 @@ bool Vst3PluginInstance::openEditor(const std::wstring& title) {
                 view->setFrame(frame);
 
                 if (vst3abi::sehAttachView(view, hwnd)) {
+                    winState.attached = true;
                     MSG msg{};
                     while (!impl_->editorCloseRequested.load(std::memory_order_acquire) &&
                            GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -1742,6 +1801,7 @@ bool Vst3PluginInstance::openEditor(const std::wstring& title) {
                         if (!IsWindow(hwnd)) break;
                     }
                     // VST3 ABI contract: detach plug-in view BEFORE destroying parent HWND!
+                    winState.attached = false;
                     vst3abi::sehRemoveView(view);
                 }
 
@@ -1849,7 +1909,7 @@ std::vector<BssVstPluginInfo> scanVst3Plugins(const std::wstring& extraDirsSemic
         auto getFactory = reinterpret_cast<vst3abi::GetPluginFactoryFn>(GetProcAddress(mod, "GetPluginFactory"));
 
         if (getFactory) {
-            if (initDll) vst3abi::sehInitDll(initDll);
+            vst3abi::vst3AcquireModuleInit(mod, initDll);
             if (auto* factory = vst3abi::sehGetFactory(getFactory)) {
                 vst3abi::PFactoryInfo fi{};
                 vst3abi::sehGetFactoryInfo(factory, &fi);
@@ -1885,7 +1945,7 @@ std::vector<BssVstPluginInfo> scanVst3Plugins(const std::wstring& extraDirsSemic
                 if (fac2) fac2->release();
                 factory->release();
             }
-            if (exitDll) vst3abi::sehExitDll(exitDll);
+            vst3abi::vst3ReleaseModuleExit(mod, exitDll);
         }
         FreeLibrary(mod);
     }

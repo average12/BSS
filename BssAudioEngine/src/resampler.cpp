@@ -1,5 +1,6 @@
 #include "resampler.h"
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <algorithm>
 #include <immintrin.h>
@@ -7,6 +8,17 @@
 namespace bss {
 
 namespace {
+inline bool isFiniteDoubleBits(double v) {
+    uint64_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
+
+inline double clampFiniteDouble(double v, double lo, double hi, double fallback) {
+    if (!isFiniteDoubleBits(v)) return fallback;
+    return std::clamp(v, lo, hi);
+}
+
 inline float hermite4(float y0, float y1, float y2, float y3, float t) {
     const float c0 = y1;
     const float c1 = 0.5f * (y2 - y0);
@@ -17,9 +29,9 @@ inline float hermite4(float y0, float y1, float y2, float y3, float t) {
 } // namespace
 
 void StereoResampler::reset(double srcRate, double dstRate) {
-    srcRate_ = srcRate > 100.0 ? srcRate : 48000.0;
-    dstRate_ = dstRate > 100.0 ? dstRate : 48000.0;
-    ratio_ = srcRate_ / dstRate_;
+    srcRate_ = (isFiniteDoubleBits(srcRate) && srcRate > 100.0) ? srcRate : 48000.0;
+    dstRate_ = (isFiniteDoubleBits(dstRate) && dstRate > 100.0) ? dstRate : 48000.0;
+    ratio_ = clampFiniteDouble(srcRate_ / dstRate_, 0.05, 20.0, 1.0);
     bypass_ = std::fabs(ratio_ - 1.0) < 1e-6;
     fracPos_ = 1.0;
     std::memset(histL_, 0, sizeof(histL_));
@@ -28,16 +40,18 @@ void StereoResampler::reset(double srcRate, double dstRate) {
 }
 
 void StereoResampler::setRates(double srcRate, double dstRate) {
-    if (std::fabs(srcRate - srcRate_) > 0.5 || std::fabs(dstRate - dstRate_) > 0.5) {
-        srcRate_ = srcRate > 100.0 ? srcRate : 48000.0;
-        dstRate_ = dstRate > 100.0 ? dstRate : 48000.0;
-        ratio_ = srcRate_ / dstRate_;
+    const double safeSrc = (isFiniteDoubleBits(srcRate) && srcRate > 100.0) ? srcRate : 48000.0;
+    const double safeDst = (isFiniteDoubleBits(dstRate) && dstRate > 100.0) ? dstRate : 48000.0;
+    if (std::fabs(safeSrc - srcRate_) > 0.5 || std::fabs(safeDst - dstRate_) > 0.5) {
+        srcRate_ = safeSrc;
+        dstRate_ = safeDst;
+        ratio_ = clampFiniteDouble(srcRate_ / dstRate_, 0.05, 20.0, 1.0);
         bypass_ = std::fabs(ratio_ - 1.0) < 1e-6;
     }
 }
 
 void StereoResampler::setRatio(double ratio) {
-    ratio_ = std::clamp(ratio, 0.05, 20.0);
+    ratio_ = clampFiniteDouble(ratio, 0.05, 20.0, 1.0);
     bypass_ = std::fabs(ratio_ - 1.0) < 1e-6;
 }
 

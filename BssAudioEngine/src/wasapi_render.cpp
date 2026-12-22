@@ -92,7 +92,9 @@ void WasapiRenderStream::writeToDeviceFormat(
     std::memset(rawOut, 0, frames * stride);
 
     auto writeSample = [&](uint8_t* ptr, float s) {
-        s = std::clamp(std::isfinite(s) ? s : 0.0f, -1.0f, 1.0f);
+        uint32_t sBits = 0;
+        std::memcpy(&sBits, &s, sizeof(sBits));
+        s = ((sBits & 0x7F800000u) != 0x7F800000u) ? std::clamp(s, -1.0f, 1.0f) : 0.0f;
         if (isFloat && bitsPerSample == 32) {
             std::memcpy(ptr, &s, sizeof(float));
         } else if (bitsPerSample == 16) {
@@ -291,7 +293,6 @@ void WasapiRenderStream::threadMain() {
             }
             continue;
         }
-        consecutiveErrors = 0;
         if (padding >= bufferFrameCount) continue;
 
         const UINT32 availFrames = bufferFrameCount - padding;
@@ -303,9 +304,23 @@ void WasapiRenderStream::threadMain() {
         // Wait for a small 15ms cushion when starting/recovering so the first block never underruns!
         if (wasSilent && queuedFramesNow == 0 && ringAvail < minPrimeFrames) {
             BYTE* dstBuf = nullptr;
-            if (SUCCEEDED(renderClient->GetBuffer(availFrames, &dstBuf))) {
-                renderClient->ReleaseBuffer(availFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+            hr = renderClient->GetBuffer(availFrames, &dstBuf);
+            if (FAILED(hr)) {
+                if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                    failed_.store(true, std::memory_order_release);
+                    break;
+                }
+                continue;
             }
+            hr = renderClient->ReleaseBuffer(availFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+            if (FAILED(hr)) {
+                if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                    failed_.store(true, std::memory_order_release);
+                    break;
+                }
+                continue;
+            }
+            consecutiveErrors = 0;
             continue;
         }
 
@@ -349,14 +364,28 @@ void WasapiRenderStream::threadMain() {
             const size_t availRing = ring_.availableRead();
             BYTE* dstBuf = nullptr;
             hr = renderClient->GetBuffer(availFrames, &dstBuf);
-            if (FAILED(hr)) continue;
+            if (FAILED(hr)) {
+                if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                    failed_.store(true, std::memory_order_release);
+                    break;
+                }
+                continue;
+            }
 
             if (availRing == 0) {
                 if (!wasSilent) {
                     xruns_.fetch_add(1, std::memory_order_relaxed);
                     wasSilent = true;
                 }
-                renderClient->ReleaseBuffer(availFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+                hr = renderClient->ReleaseBuffer(availFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+                if (FAILED(hr)) {
+                    if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                        failed_.store(true, std::memory_order_release);
+                        break;
+                    }
+                    continue;
+                }
+                consecutiveErrors = 0;
                 continue;
             }
 
@@ -389,7 +418,15 @@ void WasapiRenderStream::threadMain() {
                 resampler_.seedHistory(outBlock.data(), copyFrames);
             }
             writeToDeviceFormat(outBlock.data(), availFrames, dstBuf, dstCh, dstBits, dstFloat);
-            renderClient->ReleaseBuffer(availFrames, 0);
+            hr = renderClient->ReleaseBuffer(availFrames, 0);
+            if (FAILED(hr)) {
+                if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                    failed_.store(true, std::memory_order_release);
+                    break;
+                }
+                continue;
+            }
+            consecutiveErrors = 0;
             continue;
         }
 
@@ -433,7 +470,15 @@ void WasapiRenderStream::threadMain() {
                 xruns_.fetch_add(1, std::memory_order_relaxed);
                 wasSilent = true;
             }
-            renderClient->ReleaseBuffer(availFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+            hr = renderClient->ReleaseBuffer(availFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+            if (FAILED(hr)) {
+                if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                    failed_.store(true, std::memory_order_release);
+                    break;
+                }
+                continue;
+            }
+            consecutiveErrors = 0;
             continue;
         }
 
@@ -466,7 +511,15 @@ void WasapiRenderStream::threadMain() {
         }
 
         writeToDeviceFormat(outBlock.data(), availFrames, dstBuf, dstCh, dstBits, dstFloat);
-        renderClient->ReleaseBuffer(availFrames, 0);
+        hr = renderClient->ReleaseBuffer(availFrames, 0);
+        if (FAILED(hr)) {
+            if (isFatalWasapiHr(hr) || ++consecutiveErrors > 5) {
+                failed_.store(true, std::memory_order_release);
+                break;
+            }
+            continue;
+        }
+        consecutiveErrors = 0;
     }
 
     audioClient->Stop();

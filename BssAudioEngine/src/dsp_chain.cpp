@@ -11,8 +11,24 @@ constexpr double kPiD = 3.1415926535897932384626433832795;
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kMinLinear = 1e-6f; // -120 dB
 
+inline bool isFiniteFloatBits(float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+inline float clampFinite(float v, float lo, float hi, float fallback) {
+    if (!isFiniteFloatBits(v)) return fallback;
+    return std::clamp(v, lo, hi);
+}
+
+inline double clampFiniteD(double v, double lo, double hi, double fallback) {
+    if (!BiquadFilter::isFiniteDoubleBits(v)) return fallback;
+    return std::clamp(v, lo, hi);
+}
+
 inline float dbToLin(float db) {
-    return std::pow(10.0f, db * 0.05f);
+    return std::pow(10.0f, clampFinite(db, -120.0f, 60.0f, 0.0f) * 0.05f);
 }
 
 inline float linToDb(float lin) {
@@ -51,16 +67,20 @@ inline float fastDbToLin(float db) {
 }
 
 inline float coeffFromMs(float ms, float sr) {
-    const float sec = std::max(ms, 0.05f) * 0.001f;
-    return std::exp(-1.0f / (sec * sr));
+    const float safeMs = clampFinite(ms, 0.05f, 10000.0f, 10.0f);
+    const float safeSr = clampFinite(sr, 8000.0f, 384000.0f, 48000.0f);
+    const float sec = safeMs * 0.001f;
+    return std::exp(-1.0f / (sec * safeSr));
 }
 
 // C1-continuous soft-knee ceiling guard: 100% linear below 98.5% of ceiling, strictly <= ceiling above
 inline float softCeilingGuard(float x, float ceiling) {
+    if (!isFiniteFloatBits(x)) return 0.0f;
+    const float safeCeil = clampFinite(ceiling, 1e-6f, 4.0f, 0.944f);
     const float ax = std::fabs(x);
-    const float knee = ceiling * 0.985f;
+    const float knee = safeCeil * 0.985f;
     if (ax <= knee) return x;
-    const float margin = std::max(ceiling - knee, 1e-6f);
+    const float margin = std::max(safeCeil - knee, 1e-6f);
     const float y = knee + margin * std::tanh((ax - knee) / margin);
     return (x >= 0.0f) ? y : -y;
 }
@@ -297,10 +317,11 @@ inline void setPeakingFastCached(BiquadFilter& f, double cosw, double alphaBase,
 // === 64-Bit Precision Audio EQ Cookbook Biquad Design ===
 
 void BiquadFilter::setLowShelf(float sr, float freq, float gainDb, float q) {
-    const double s = static_cast<double>(sr);
-    const double f = std::clamp<double>(freq, 18.0, s * 0.45);
-    const double qd = std::clamp<double>(q, 0.2, 10.0);
-    const double A = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
+    const double s = clampFiniteD(static_cast<double>(sr), 8000.0, 384000.0, 48000.0);
+    const double f = clampFiniteD(static_cast<double>(freq), 18.0, s * 0.45, 110.0);
+    const double g = clampFiniteD(static_cast<double>(gainDb), -36.0, 36.0, 0.0);
+    const double qd = clampFiniteD(static_cast<double>(q), 0.2, 10.0, 0.70710678);
+    const double A = std::pow(10.0, g / 40.0);
     const double w0 = 2.0 * kPiD * f / s;
     const double cosw = std::cos(w0);
     const double sinw = std::sin(w0);
@@ -308,6 +329,7 @@ void BiquadFilter::setLowShelf(float sr, float freq, float gainDb, float q) {
     const double twoSqrtAAlpha = 2.0 * std::sqrt(A) * alpha;
 
     const double a0 = (A + 1.0) + (A - 1.0) * cosw + twoSqrtAAlpha;
+    if (!isFiniteDoubleBits(a0) || std::abs(a0) < 1e-12) { setBypass(); return; }
     b0 = (A * ((A + 1.0) - (A - 1.0) * cosw + twoSqrtAAlpha)) / a0;
     b1 = (2.0 * A * ((A - 1.0) - (A + 1.0) * cosw)) / a0;
     b2 = (A * ((A + 1.0) - (A - 1.0) * cosw - twoSqrtAAlpha)) / a0;
@@ -316,10 +338,11 @@ void BiquadFilter::setLowShelf(float sr, float freq, float gainDb, float q) {
 }
 
 void BiquadFilter::setHighShelf(float sr, float freq, float gainDb, float q) {
-    const double s = static_cast<double>(sr);
-    const double f = std::clamp<double>(freq, 20.0, s * 0.45);
-    const double qd = std::clamp<double>(q, 0.2, 10.0);
-    const double A = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
+    const double s = clampFiniteD(static_cast<double>(sr), 8000.0, 384000.0, 48000.0);
+    const double f = clampFiniteD(static_cast<double>(freq), 20.0, s * 0.45, 10000.0);
+    const double g = clampFiniteD(static_cast<double>(gainDb), -36.0, 36.0, 0.0);
+    const double qd = clampFiniteD(static_cast<double>(q), 0.2, 10.0, 0.70710678);
+    const double A = std::pow(10.0, g / 40.0);
     const double w0 = 2.0 * kPiD * f / s;
     const double cosw = std::cos(w0);
     const double sinw = std::sin(w0);
@@ -327,6 +350,7 @@ void BiquadFilter::setHighShelf(float sr, float freq, float gainDb, float q) {
     const double twoSqrtAAlpha = 2.0 * std::sqrt(A) * alpha;
 
     const double a0 = (A + 1.0) - (A - 1.0) * cosw + twoSqrtAAlpha;
+    if (!isFiniteDoubleBits(a0) || std::abs(a0) < 1e-12) { setBypass(); return; }
     b0 = (A * ((A + 1.0) + (A - 1.0) * cosw + twoSqrtAAlpha)) / a0;
     b1 = (-2.0 * A * ((A - 1.0) + (A + 1.0) * cosw)) / a0;
     b2 = (A * ((A + 1.0) + (A - 1.0) * cosw - twoSqrtAAlpha)) / a0;
@@ -335,16 +359,18 @@ void BiquadFilter::setHighShelf(float sr, float freq, float gainDb, float q) {
 }
 
 void BiquadFilter::setPeaking(float sr, float freq, float gainDb, float q) {
-    const double s = static_cast<double>(sr);
-    const double f = std::clamp<double>(freq, 20.0, s * 0.45);
-    const double qd = std::clamp<double>(q, 0.2, 16.0);
-    const double A = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
+    const double s = clampFiniteD(static_cast<double>(sr), 8000.0, 384000.0, 48000.0);
+    const double f = clampFiniteD(static_cast<double>(freq), 20.0, s * 0.45, 1000.0);
+    const double g = clampFiniteD(static_cast<double>(gainDb), -36.0, 36.0, 0.0);
+    const double qd = clampFiniteD(static_cast<double>(q), 0.2, 16.0, 1.0);
+    const double A = std::pow(10.0, g / 40.0);
     const double w0 = 2.0 * kPiD * f / s;
     const double cosw = std::cos(w0);
     const double sinw = std::sin(w0);
     const double alpha = sinw / (2.0 * qd);
 
     const double a0 = 1.0 + alpha / A;
+    if (!isFiniteDoubleBits(a0) || std::abs(a0) < 1e-12) { setBypass(); return; }
     b0 = (1.0 + alpha * A) / a0;
     b1 = (-2.0 * cosw) / a0;
     b2 = (1.0 - alpha * A) / a0;
@@ -353,15 +379,16 @@ void BiquadFilter::setPeaking(float sr, float freq, float gainDb, float q) {
 }
 
 void BiquadFilter::setHighPass(float sr, float freq, float q) {
-    const double s = static_cast<double>(sr);
-    const double f = std::clamp<double>(freq, 15.0, s * 0.45);
-    const double qd = std::clamp<double>(q, 0.2, 10.0);
+    const double s = clampFiniteD(static_cast<double>(sr), 8000.0, 384000.0, 48000.0);
+    const double f = clampFiniteD(static_cast<double>(freq), 15.0, s * 0.45, 80.0);
+    const double qd = clampFiniteD(static_cast<double>(q), 0.2, 10.0, 0.70710678);
     const double w0 = 2.0 * kPiD * f / s;
     const double cosw = std::cos(w0);
     const double sinw = std::sin(w0);
     const double alpha = sinw / (2.0 * qd);
 
     const double a0 = 1.0 + alpha;
+    if (!isFiniteDoubleBits(a0) || std::abs(a0) < 1e-12) { setBypass(); return; }
     b0 = ((1.0 + cosw) * 0.5) / a0;
     b1 = (-(1.0 + cosw)) / a0;
     b2 = ((1.0 + cosw) * 0.5) / a0;
@@ -370,15 +397,16 @@ void BiquadFilter::setHighPass(float sr, float freq, float q) {
 }
 
 void BiquadFilter::setLowPass(float sr, float freq, float q) {
-    const double s = static_cast<double>(sr);
-    const double f = std::clamp<double>(freq, 20.0, s * 0.45);
-    const double qd = std::clamp<double>(q, 0.2, 10.0);
+    const double s = clampFiniteD(static_cast<double>(sr), 8000.0, 384000.0, 48000.0);
+    const double f = clampFiniteD(static_cast<double>(freq), 20.0, s * 0.45, 18000.0);
+    const double qd = clampFiniteD(static_cast<double>(q), 0.2, 10.0, 0.70710678);
     const double w0 = 2.0 * kPiD * f / s;
     const double cosw = std::cos(w0);
     const double sinw = std::sin(w0);
     const double alpha = sinw / (2.0 * qd);
 
     const double a0 = 1.0 + alpha;
+    if (!isFiniteDoubleBits(a0) || std::abs(a0) < 1e-12) { setBypass(); return; }
     b0 = ((1.0 - cosw) * 0.5) / a0;
     b1 = (1.0 - cosw) / a0;
     b2 = ((1.0 - cosw) * 0.5) / a0;
@@ -387,15 +415,16 @@ void BiquadFilter::setLowPass(float sr, float freq, float q) {
 }
 
 void BiquadFilter::setBandPass(float sr, float freq, float q) {
-    const double s = static_cast<double>(sr);
-    const double f = std::clamp<double>(freq, 40.0, s * 0.45);
-    const double qd = std::clamp<double>(q, 0.3, 12.0);
+    const double s = clampFiniteD(static_cast<double>(sr), 8000.0, 384000.0, 48000.0);
+    const double f = clampFiniteD(static_cast<double>(freq), 40.0, s * 0.45, 6500.0);
+    const double qd = clampFiniteD(static_cast<double>(q), 0.3, 12.0, 2.0);
     const double w0 = 2.0 * kPiD * f / s;
     const double cosw = std::cos(w0);
     const double sinw = std::sin(w0);
     const double alpha = sinw / (2.0 * qd);
 
     const double a0 = 1.0 + alpha;
+    if (!isFiniteDoubleBits(a0) || std::abs(a0) < 1e-12) { setBypass(); return; }
     b0 = alpha / a0;
     b1 = 0.0;
     b2 = -alpha / a0;
@@ -404,15 +433,16 @@ void BiquadFilter::setBandPass(float sr, float freq, float q) {
 }
 
 void BiquadFilter::setNotch(float sr, float freq, float q) {
-    const double s = static_cast<double>(sr);
-    const double f = std::clamp<double>(freq, 20.0, s * 0.45);
-    const double qd = std::clamp<double>(q, 0.5, 24.0);
+    const double s = clampFiniteD(static_cast<double>(sr), 8000.0, 384000.0, 48000.0);
+    const double f = clampFiniteD(static_cast<double>(freq), 20.0, s * 0.45, 60.0);
+    const double qd = clampFiniteD(static_cast<double>(q), 0.5, 24.0, 8.0);
     const double w0 = 2.0 * kPiD * f / s;
     const double cosw = std::cos(w0);
     const double sinw = std::sin(w0);
     const double alpha = sinw / (2.0 * qd);
 
     const double a0 = 1.0 + alpha;
+    if (!isFiniteDoubleBits(a0) || std::abs(a0) < 1e-12) { setBypass(); return; }
     b0 = 1.0 / a0;
     b1 = (-2.0 * cosw) / a0;
     b2 = 1.0 / a0;
@@ -505,7 +535,7 @@ ChannelDspChain::ChannelDspChain() {
 }
 
 void ChannelDspChain::prepare(float sampleRate) {
-    sampleRate_ = sampleRate > 8000.0f ? sampleRate : 48000.0f;
+    sampleRate_ = (isFiniteFloatBits(sampleRate) && sampleRate > 8000.0f) ? std::min(sampleRate, 384000.0f) : 48000.0f;
     // Precompute 64 log-spaced RTA bin boundaries ONCE per sampleRate (eliminates 128 std::pow/FFT!)
     const float binHz = sampleRate_ / static_cast<float>(kRtaFftSize);
     const float minLog = std::log10(20.0f);
@@ -581,80 +611,93 @@ BssDspParams ChannelDspChain::getParams() const {
 }
 
 void ChannelDspChain::recalcFiltersLocked() {
-    hpf1_.setHighPass(sampleRate_, active_.highPassHz, 0.54119610f);
-    hpf2_.setHighPass(sampleRate_, active_.highPassHz, 1.30656296f);
+    const float hpfHz = clampFinite(active_.highPassHz, 15.0f, sampleRate_ * 0.45f, 80.0f);
+    active_.highPassHz = hpfHz;
+    hpf1_.setHighPass(sampleRate_, hpfHz, 0.54119610f);
+    hpf2_.setHighPass(sampleRate_, hpfHz, 1.30656296f);
 
     // Pro 8-Band 64-bit EQ setup
     for (int i = 0; i < BSS_MAX_EQ_BANDS; ++i) {
         const auto& b = active_.eqBands[i];
+        const float freq = clampFinite(b.frequencyHz, 18.0f, sampleRate_ * 0.45f, 1000.0f);
+        const float gainDb = clampFinite(b.gainDb, -36.0f, 36.0f, 0.0f);
+        const float q = clampFinite(b.q, 0.2f, 24.0f, 0.70710678f);
         eqBandDualStage_[i] = false;
         const bool isCutoffOrNotch = (b.filterType >= 3);
-        eqBandActive_[i] = (b.enabled != 0) && (isCutoffOrNotch || std::fabs(b.gainDb) > 0.04f);
+        eqBandActive_[i] = (b.enabled != 0) && (isCutoffOrNotch || std::fabs(gainDb) > 0.04f);
         switch (b.filterType) {
-            case 0: eqFilters_[i].setLowShelf(sampleRate_, b.frequencyHz, b.gainDb, b.q); break;
-            case 1: eqFilters_[i].setPeaking(sampleRate_, b.frequencyHz, b.gainDb, b.q); break;
-            case 2: eqFilters_[i].setHighShelf(sampleRate_, b.frequencyHz, b.gainDb, b.q); break;
-            case 3: eqFilters_[i].setHighPass(sampleRate_, b.frequencyHz, b.q); break;
-            case 4: eqFilters_[i].setLowPass(sampleRate_, b.frequencyHz, b.q); break;
+            case 0: eqFilters_[i].setLowShelf(sampleRate_, freq, gainDb, q); break;
+            case 1: eqFilters_[i].setPeaking(sampleRate_, freq, gainDb, q); break;
+            case 2: eqFilters_[i].setHighShelf(sampleRate_, freq, gainDb, q); break;
+            case 3: eqFilters_[i].setHighPass(sampleRate_, freq, q); break;
+            case 4: eqFilters_[i].setLowPass(sampleRate_, freq, q); break;
             case 5: // 4th-order 24 dB/oct Butterworth High-Pass
-                eqFilters_[i].setHighPass(sampleRate_, b.frequencyHz, 0.54119610f);
-                eqFiltersStage2_[i].setHighPass(sampleRate_, b.frequencyHz, 1.30656296f);
+                eqFilters_[i].setHighPass(sampleRate_, freq, 0.54119610f);
+                eqFiltersStage2_[i].setHighPass(sampleRate_, freq, 1.30656296f);
                 eqBandDualStage_[i] = true;
                 break;
-            case 6: eqFilters_[i].setNotch(sampleRate_, b.frequencyHz, b.q); break;
-            default: eqFilters_[i].setPeaking(sampleRate_, b.frequencyHz, b.gainDb, b.q); break;
+            case 6: eqFilters_[i].setNotch(sampleRate_, freq, q); break;
+            default: eqFilters_[i].setPeaking(sampleRate_, freq, gainDb, q); break;
         }
     }
 
     // Input Gain / Pan
-    inputGainLin_ = dbToLin(std::clamp(active_.gainDb, -24.0f, 24.0f));
-    const float panAngle = (std::clamp(active_.pan, -1.0f, 1.0f) + 1.0f) * 0.25f * kPi;
+    inputGainLin_ = dbToLin(clampFinite(active_.gainDb, -24.0f, 24.0f, 0.0f));
+    const float safePan = clampFinite(active_.pan, -1.0f, 1.0f, 0.0f);
+    active_.pan = safePan;
+    const float panAngle = (safePan + 1.0f) * 0.25f * kPi;
     panL_ = std::cos(panAngle) * 1.41421356f;
     panR_ = std::sin(panAngle) * 1.41421356f;
 
     // Noise Gate
-    gateThreshLin_ = dbToLin(active_.gateThresholdDb);
+    gateThreshLin_ = dbToLin(clampFinite(active_.gateThresholdDb, -96.0f, 0.0f, -42.0f));
     gateCloseThreshLin_ = gateThreshLin_ * 0.7079f;
-    gateFloorLin_ = dbToLin(std::clamp(active_.gateRangeDb, -80.0f, 0.0f));
-    gateAtkCoeff_ = coeffFromMs(active_.gateAttackMs, sampleRate_);
-    gateRelCoeff_ = coeffFromMs(active_.gateReleaseMs, sampleRate_);
-    gateHoldMax_ = static_cast<int>(std::max(0.0f, active_.gateHoldMs) * 0.001f * sampleRate_);
+    gateFloorLin_ = dbToLin(clampFinite(active_.gateRangeDb, -80.0f, 0.0f, -40.0f));
+    gateAtkCoeff_ = coeffFromMs(clampFinite(active_.gateAttackMs, 0.05f, 500.0f, 4.0f), sampleRate_);
+    gateRelCoeff_ = coeffFromMs(clampFinite(active_.gateReleaseMs, 1.0f, 5000.0f, 180.0f), sampleRate_);
+    gateHoldMax_ = static_cast<int>(clampFinite(active_.gateHoldMs, 0.0f, 5000.0f, 120.0f) * 0.001f * sampleRate_);
     gateEnvCoeff_ = coeffFromMs(5.0f, sampleRate_);
 
     // Pro Broadcast Compressor
-    compThresh_ = std::clamp(active_.compThresholdDb, -60.0f, 0.0f);
-    const float compRatio = std::clamp(active_.compRatio, 1.0f, 20.0f);
+    compThresh_ = clampFinite(active_.compThresholdDb, -60.0f, 0.0f, -18.0f);
+    const float compRatio = clampFinite(active_.compRatio, 1.0f, 20.0f, 3.0f);
     compSlope_ = 1.0f - (1.0f / compRatio);
-    compKnee_ = std::clamp(active_.compKneeDb, 0.0f, 12.0f);
+    compKnee_ = clampFinite(active_.compKneeDb, 0.0f, 12.0f, 4.0f);
     compHalfKnee_ = compKnee_ * 0.5f;
-    compAtkCoeff_ = coeffFromMs(std::clamp(active_.compAttackMs, 0.5f, 100.0f), sampleRate_);
-    compRelCoeff_ = coeffFromMs(std::clamp(active_.compReleaseMs, 10.0f, 1000.0f), sampleRate_);
-    compFastRelCoeff_ = coeffFromMs(std::clamp(active_.compReleaseMs * 0.35f, 8.0f, 80.0f), sampleRate_);
+    const float compAtkMs = clampFinite(active_.compAttackMs, 0.5f, 100.0f, 8.0f);
+    const float compRelMs = clampFinite(active_.compReleaseMs, 10.0f, 1000.0f, 120.0f);
+    compAtkCoeff_ = coeffFromMs(compAtkMs, sampleRate_);
+    compRelCoeff_ = coeffFromMs(compRelMs, sampleRate_);
+    compFastRelCoeff_ = coeffFromMs(std::clamp(compRelMs * 0.35f, 8.0f, 80.0f), sampleRate_);
     compRmsCoeff_ = coeffFromMs(6.0f, sampleRate_);
 
-    float totalMakeupDb = std::clamp(active_.compMakeupDb, -12.0f, 24.0f);
+    float totalMakeupDb = clampFinite(active_.compMakeupDb, -12.0f, 24.0f, 0.0f);
     if (active_.compAutoMakeup != 0) {
         totalMakeupDb += std::clamp(-0.42f * compThresh_ * compSlope_, 0.0f, 18.0f);
     }
     compMakeupLin_ = dbToLin(std::clamp(totalMakeupDb, -12.0f, 30.0f));
-    compMix_ = std::clamp(active_.compMix, 0.0f, 1.0f);
-    const float scHz = std::clamp(active_.compScHpfHz, 0.0f, 300.0f);
+    compMix_ = clampFinite(active_.compMix, 0.0f, 1.0f, 1.0f);
+    const float scHz = clampFinite(active_.compScHpfHz, 0.0f, 300.0f, 90.0f);
     compUseScHpf_ = (scHz > 20.5f);
     if (compUseScHpf_) {
         compScHpf_.setHighPass(sampleRate_, scHz, 0.70710678f);
     }
-    const float laMs = std::clamp(active_.compLookaheadMs, 0.0f, 5.0f);
+    const float laMs = clampFinite(active_.compLookaheadMs, 0.0f, 5.0f, 2.0f);
     compLookaheadSamples_ = std::clamp(static_cast<int>(std::round(laMs * 0.001f * sampleRate_)), 0, kMaxLookaheadSamples - 1);
 
     // Pro Relative-Sibilance Split-Band De-Esser
-    deEssFreqHz_ = std::clamp(active_.deEsserFreqHz > 1000.0f ? active_.deEsserFreqHz : 6500.0f, 3200.0f, 11500.0f);
-    deEssBandwidthQ_ = std::clamp(active_.deEsserBandwidthQ > 0.2f ? active_.deEsserBandwidthQ : 2.0f, 0.5f, 6.0f);
-    deEssThreshLin_ = dbToLin(std::clamp(active_.deEsserThreshDb, -55.0f, 0.0f));
-    const float rangeDb = (active_.deEsserRangeDb > 0.1f)
-        ? std::clamp(active_.deEsserRangeDb, 1.0f, 20.0f)
-        : std::clamp(active_.deEsserAmount * 16.0f, 1.0f, 16.0f);
+    const float rawDeFreq = isFiniteFloatBits(active_.deEsserFreqHz) ? active_.deEsserFreqHz : 6500.0f;
+    deEssFreqHz_ = std::clamp(rawDeFreq > 1000.0f ? rawDeFreq : 6500.0f, 3200.0f, 11500.0f);
+    const float rawDeQ = isFiniteFloatBits(active_.deEsserBandwidthQ) ? active_.deEsserBandwidthQ : 2.0f;
+    deEssBandwidthQ_ = std::clamp(rawDeQ > 0.2f ? rawDeQ : 2.0f, 0.5f, 6.0f);
+    deEssThreshLin_ = dbToLin(clampFinite(active_.deEsserThreshDb, -55.0f, 0.0f, -24.0f));
+    const float rawDeRange = isFiniteFloatBits(active_.deEsserRangeDb) ? active_.deEsserRangeDb : 0.0f;
+    const float safeDeAmt = clampFinite(active_.deEsserAmount, 0.0f, 1.0f, 0.60f);
+    const float rangeDb = (rawDeRange > 0.1f)
+        ? std::clamp(rawDeRange, 1.0f, 20.0f)
+        : std::clamp(safeDeAmt * 16.0f, 1.0f, 16.0f);
     deEssMaxRangeDb_ = rangeDb;
-    deEssSplitBand_ = (active_.deEsserSplitBand != 0) || (active_.deEsserRangeDb <= 0.01f);
+    deEssSplitBand_ = (active_.deEsserSplitBand != 0) || (rawDeRange <= 0.01f);
     deEssListen_ = (active_.deEsserListen != 0);
     // 4th-order sharp cascaded bandpass for surgical sibilant band isolation
     deEssSib1_.setBandPass(sampleRate_, deEssFreqHz_, deEssBandwidthQ_);
@@ -662,8 +705,8 @@ void ChannelDspChain::recalcFiltersLocked() {
     deEssBodyLP_.setLowPass(sampleRate_, std::min(3200.0f, deEssFreqHz_ * 0.55f), 0.70710678f);
     {
         const double s = static_cast<double>(sampleRate_);
-        const double f = std::clamp<double>(deEssFreqHz_, 20.0, s * 0.45);
-        const double qd = std::clamp<double>(deEssBandwidthQ_, 0.2, 16.0);
+        const double f = clampFiniteD(static_cast<double>(deEssFreqHz_), 20.0, s * 0.45, 6500.0);
+        const double qd = clampFiniteD(static_cast<double>(deEssBandwidthQ_), 0.2, 16.0, 2.0);
         const double w0 = 2.0 * kPiD * f / s;
         deEssCosW_ = std::cos(w0);
         deEssAlphaBase_ = std::sin(w0) / (2.0 * qd);
@@ -673,12 +716,12 @@ void ChannelDspChain::recalcFiltersLocked() {
     deEssBodyCoeff_ = coeffFromMs(8.0f, sampleRate_);
 
     // Lookahead Brickwall Limiter (Clipguard)
-    limCeiling_ = dbToLin(std::clamp(active_.limiterCeilingDb, -12.0f, -0.05f));
+    limCeiling_ = dbToLin(clampFinite(active_.limiterCeilingDb, -12.0f, -0.05f, -0.5f));
     limAtkCoeff_ = coeffFromMs(0.32f, sampleRate_);
-    limRelCoeff_ = coeffFromMs(std::clamp(active_.limiterReleaseMs, 15.0f, 500.0f), sampleRate_);
+    limRelCoeff_ = coeffFromMs(clampFinite(active_.limiterReleaseMs, 15.0f, 500.0f, 60.0f), sampleRate_);
 
     // DeepFilterNet 3 strength
-    nsStrength_ = std::clamp(active_.noiseStrength, 0.0f, 1.0f);
+    nsStrength_ = clampFinite(active_.noiseStrength, 0.0f, 1.0f, 0.85f);
 }
 
 void ChannelDspChain::resetLimiterState() {
@@ -692,6 +735,7 @@ void ChannelDspChain::resetLimiterState() {
 }
 
 inline float ChannelDspChain::updateLimiterWindowPeak(float inPeak) {
+    if (!isFiniteFloatBits(inPeak) || inPeak < 0.0f) inPeak = 0.0f;
     const uint64_t seq = limSampleSeq_++;
     const uint64_t win = static_cast<uint64_t>(limLookaheadSamples_);
     while (limDeqHead_ != limDeqTail_ && limDeqSeq_[limDeqHead_] + win < seq) {
@@ -916,6 +960,7 @@ void ChannelDspChain::process(float* buf, size_t frames) {
         deEssGrDb_ = 0.0f;
         deEssLastFilterDb_ = 0.0f;
         deEssDynFilter_.setBypass();
+        deEssDynFilter_.reset();
         wasDeEssActive_ = false;
     }
     if (doLimiter && !wasLimiterActive_) {
@@ -1212,6 +1257,7 @@ void ChannelDspChain::process(float* buf, size_t frames) {
                                 if (std::fabs(grDb - lastFiltDb) > 0.08f) {
                                     if (grDb > -0.05f) {
                                         deEssDynFilter_.setBypass();
+                                        deEssDynFilter_.reset();
                                         lastFiltDb = 0.0f;
                                     } else {
                                         setPeakingFastCached(deEssDynFilter_, deEssCosW_, deEssAlphaBase_, grDb);
@@ -1452,6 +1498,7 @@ void ChannelDspChain::process(float* buf, size_t frames) {
                                 if (std::fabs(grDb - lastFiltDb) > 0.08f) {
                                     if (grDb > -0.05f) {
                                         deEssDynFilter_.setBypass();
+                                        deEssDynFilter_.reset();
                                         lastFiltDb = 0.0f;
                                     } else {
                                         setPeakingFastCached(deEssDynFilter_, deEssCosW_, deEssAlphaBase_, grDb);

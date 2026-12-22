@@ -182,12 +182,60 @@ struct BssSoundPadState {
     float durationSec;
 };
 
+enum BssSpikeReasonMask : uint32_t {
+    BSS_SPIKE_AUDIO_OVERRUN = 1u << 0,
+    BSS_SPIKE_LOCK_WAIT     = 1u << 1,
+    BSS_SPIKE_TIMER_JITTER  = 1u << 2,
+    BSS_SPIKE_XRUN          = 1u << 3,
+    BSS_SPIKE_DSP_HOT       = 1u << 4,
+    BSS_SPIKE_VST_HOT       = 1u << 5
+};
+
+struct BssAudioSpikeEvent {
+    uint64_t timestampMs;
+    uint64_t blockIndex;
+    float totalUs;
+    float lockWaitUs;
+    float captureUs;
+    float dspUs;
+    float vstUs;
+    float mixUs;
+    float renderUs;
+    float jitterUs;
+    uint32_t xrunDelta;
+    int32_t slowestChannelId;
+    float slowestChannelUs;
+    uint32_t reasonMask;
+};
+
+struct BssPerfWindowSnapshot {
+    uint32_t blocksInWindow;
+    uint32_t spikesInWindow;
+    uint32_t xrunsInWindow;
+    int32_t slowestChannelId;
+    float totalP50Us;
+    float totalP95Us;
+    float totalP99Us;
+    float totalMaxUs;
+    float lockWaitMaxUs;
+    float captureMaxUs;
+    float dspMaxUs;
+    float vstMaxUs;
+    float mixMaxUs;
+    float renderMaxUs;
+    float jitterMaxUs;
+    float slowestChannelMaxUs;
+};
+
 #pragma pack(pop)
 
 // Lifecycle
 BSS_API int32_t bss_engine_init(int32_t sampleRate, int32_t bufferFrames);
 BSS_API void bss_engine_shutdown();
 BSS_API int32_t bss_engine_get_telemetry(BssEngineTelemetry* outTelemetry);
+BSS_API void bss_engine_set_perf_telemetry(int32_t enabled);
+BSS_API int32_t bss_engine_poll_perf_window(BssPerfWindowSnapshot* outWindow);
+BSS_API int32_t bss_engine_drain_spikes(BssAudioSpikeEvent* outEvents, int32_t maxCount);
 
 // Device & Session Enumeration
 BSS_API int32_t bss_enum_devices(BssAudioDeviceInfo* outDevices, int32_t maxDevices);

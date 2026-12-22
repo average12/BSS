@@ -9,11 +9,25 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
 
 namespace bss {
+
+namespace {
+inline bool isFiniteFloatBits(float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+inline float clampFinite(float v, float lo, float hi, float fallback) {
+    if (!isFiniteFloatBits(v)) return fallback;
+    return std::clamp(v, lo, hi);
+}
+} // namespace
 
 SoundboardEngine::SoundboardEngine(int engineSampleRate) : engineSampleRate_(engineSampleRate) {
     if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
@@ -81,14 +95,14 @@ bool SoundboardEngine::decodeAudioFile(const std::wstring& path, std::vector<flo
     actualType->GetGUID(MF_MT_SUBTYPE, &subtype);
     const bool isFloat = (subtype == MFAudioFormat_Float);
 
-    if (channels == 0 || sampleRate == 0) {
+    if (sampleRate < 8000 || sampleRate > 384000 || channels == 0 || channels > 32) {
         return false;
     }
 
     // Limit max soundboard clip length to 5 minutes (~57MB RAM) to stay lightweight & safe
     const size_t maxSrcFrames = static_cast<size_t>(sampleRate) * 300;
     std::vector<float> srcStereo;
-    srcStereo.reserve(static_cast<size_t>(sampleRate) * 4);
+    srcStereo.reserve(std::min<size_t>(static_cast<size_t>(sampleRate) * 4, 2000000));
 
     while (srcStereo.size() / 2 < maxSrcFrames) {
         DWORD streamFlags = 0;
@@ -117,7 +131,7 @@ bool SoundboardEngine::decodeAudioFile(const std::wstring& path, std::vector<flo
                     if (isFloat && bitsPerSample == 32) {
                         float v = 0.0f;
                         std::memcpy(&v, p, sizeof(float));
-                        return std::isfinite(v) ? v : 0.0f;
+                        return isFiniteFloatBits(v) ? v : 0.0f;
                     }
                     if (bitsPerSample == 16) {
                         int16_t v = 0;
@@ -188,19 +202,25 @@ bool SoundboardEngine::decodeAudioFile(const std::wstring& path, std::vector<flo
 
 bool SoundboardEngine::loadPad(int32_t padId, const std::wstring& filePath, float volume, int32_t playMode,
                                float trimStartSec, float trimEndSec, float fadeInSec, float fadeOutSec) {
+    const float safeVol = clampFinite(volume, 0.0f, 2.0f, 1.0f);
+    const float safeTrimStart = clampFinite(trimStartSec, 0.0f, 3600.0f, 0.0f);
+    const float safeTrimEnd = clampFinite(trimEndSec, 0.0f, 3600.0f, 0.0f);
+    const float safeFadeIn = clampFinite(fadeInSec, 0.0f, 300.0f, 0.0f);
+    const float safeFadeOut = clampFinite(fadeOutSec, 0.0f, 300.0f, 0.0f);
+
     auto applyTrimAndFade = [&](DecodedSoundPad& p) {
-        p.volume = std::clamp(volume, 0.0f, 2.0f);
+        p.volume = safeVol;
         p.playMode = playMode;
         const size_t sr = static_cast<size_t>(std::max(engineSampleRate_, 8000));
-        size_t sFrame = trimStartSec > 0.0f ? static_cast<size_t>(trimStartSec * sr) : 0;
-        size_t eFrame = trimEndSec > 0.0f ? static_cast<size_t>(trimEndSec * sr) : p.totalFrames;
+        size_t sFrame = safeTrimStart > 0.0f ? static_cast<size_t>(safeTrimStart * sr) : 0;
+        size_t eFrame = safeTrimEnd > 0.0f ? static_cast<size_t>(safeTrimEnd * sr) : p.totalFrames;
         if (sFrame >= p.totalFrames) sFrame = 0;
         if (eFrame <= sFrame || eFrame > p.totalFrames) eFrame = p.totalFrames;
         p.trimStartFrame = sFrame;
         p.trimEndFrame = eFrame;
         const size_t len = eFrame > sFrame ? (eFrame - sFrame) : 1;
-        p.fadeInFrames = std::min(len / 2, fadeInSec > 0.0f ? static_cast<size_t>(fadeInSec * sr) : 0);
-        p.fadeOutFrames = std::min(len / 2, fadeOutSec > 0.0f ? static_cast<size_t>(fadeOutSec * sr) : 0);
+        p.fadeInFrames = std::min(len / 2, safeFadeIn > 0.0f ? static_cast<size_t>(safeFadeIn * sr) : 0);
+        p.fadeOutFrames = std::min(len / 2, safeFadeOut > 0.0f ? static_cast<size_t>(safeFadeOut * sr) : 0);
     };
 
     // If pad already loaded with exact same file path, just update trim/fade/volume/mode without re-decoding

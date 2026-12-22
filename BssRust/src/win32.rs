@@ -211,8 +211,13 @@ fn trigger_tray_exit(hwnd: HWND) {
     std::thread::Builder::new()
         .name("bss-tray-exit".into())
         .spawn(|| {
-            // Give visible UI thread 150ms to claim & run perform_clean_shutdown() (which also flushes config)
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            // Give visible UI thread up to 500ms to claim & run perform_clean_shutdown() (which also flushes config & VST3 states)
+            for _ in 0..25 {
+                if SHUTDOWN_CLAIMED.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             if claim_shutdown() {
                 // Window was hidden (SW_HIDE) so Windows suppressed WM_PAINT / App::update() —
                 // run full C++ engine & USB virtual device teardown cleanly right here!
@@ -692,6 +697,7 @@ struct HostSharedState {
     hotkeys: Mutex<Vec<HotkeySpec>>,
     registered_ids: Mutex<Vec<i32>>,
     failed_combos: Mutex<Vec<String>>,
+    failed_ids: Mutex<Vec<i32>>,
     wm_show_existing: u32,
     wm_taskbar_created: u32,
 }
@@ -720,8 +726,17 @@ unsafe fn try_add_tray_icon(hwnd: HWND) -> bool {
     Shell_NotifyIconW(NIM_ADD, &nid) != 0
 }
 
+struct ExitFlagGuard(Arc<AtomicBool>);
+impl Drop for ExitFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 pub struct TrayAndHotkeyHost {
     hwnd: Arc<Mutex<usize>>,
+    exited: Arc<AtomicBool>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     rx: Receiver<HostEvent>,
 }
 
@@ -739,6 +754,7 @@ impl TrayAndHotkeyHost {
             hotkeys: Mutex::new(Vec::new()),
             registered_ids: Mutex::new(Vec::new()),
             failed_combos: Mutex::new(Vec::new()),
+            failed_ids: Mutex::new(Vec::new()),
             wm_show_existing: wm_show,
             wm_taskbar_created: wm_taskbar,
         });
@@ -746,10 +762,13 @@ impl TrayAndHotkeyHost {
 
         let hwnd_arc = Arc::new(Mutex::new(0usize));
         let hwnd_clone = hwnd_arc.clone();
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_clone = exited.clone();
 
-        std::thread::Builder::new()
+        let jh = std::thread::Builder::new()
             .name("bss-tray-hotkeys".into())
             .spawn(move || unsafe {
+                let _exit_guard = ExitFlagGuard(exited_clone);
                 let hinst = GetModuleHandleW(std::ptr::null());
                 let cls_name = to_wide_null("BssRustTrayHostClass");
                 let wc = WNDCLASSW {
@@ -795,7 +814,12 @@ impl TrayAndHotkeyHost {
             })
             .ok();
 
-        Self { hwnd: hwnd_arc, rx }
+        Self {
+            hwnd: hwnd_arc,
+            exited,
+            thread: Mutex::new(jh),
+            rx,
+        }
     }
 
     pub fn set_egui_ctx(&self, ctx: egui::Context) {
@@ -822,6 +846,14 @@ impl TrayAndHotkeyHost {
         }
     }
 
+    pub fn failed_hotkey_ids(&self) -> Vec<i32> {
+        if let Some(st) = HOST_STATE.get() {
+            st.failed_ids.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn poll_events(&self) -> Vec<HostEvent> {
         let mut out = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
@@ -834,6 +866,16 @@ impl TrayAndHotkeyHost {
         let h = *self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
         if h != 0 {
             unsafe { PostMessageW(h as HWND, WM_SHUTDOWN_HOST, 0, 0) };
+            // Wait up to 400ms so Shell_NotifyIconW(NIM_DELETE) completes before process exit (no ghost tray icon!)
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+            while !self.exited.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if self.exited.load(Ordering::Acquire) {
+            if let Some(jh) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = jh.join();
+            }
         }
     }
 }
@@ -952,15 +994,19 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let specs = st.hotkeys.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let mut reg = st.registered_ids.lock().unwrap_or_else(|e| e.into_inner());
                 let mut failed = st.failed_combos.lock().unwrap_or_else(|e| e.into_inner());
+                let mut failed_ids = st.failed_ids.lock().unwrap_or_else(|e| e.into_inner());
                 failed.clear();
+                failed_ids.clear();
                 for s in specs {
                     if let Some((mods, vk)) = parse_hotkey(&s.combo) {
                         if RegisterHotKey(hwnd, s.id, mods, vk) != 0 {
                             reg.push(s.id);
                         } else {
+                            failed_ids.push(s.id);
                             failed.push(s.combo);
                         }
                     } else {
+                        failed_ids.push(s.id);
                         failed.push(s.combo);
                     }
                 }

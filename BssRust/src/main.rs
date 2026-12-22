@@ -5,6 +5,7 @@ mod config;
 mod controller;
 mod ffi;
 mod icons;
+mod telemetry;
 mod theme;
 mod views;
 mod win32;

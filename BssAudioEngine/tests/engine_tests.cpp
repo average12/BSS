@@ -5,8 +5,10 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <thread>
 #include <vector>
@@ -527,7 +529,9 @@ int main() {
                 }
                 inst.processInterleavedStereo(buf.data(), 480);
                 for (float v : buf) {
-                    if (!std::isfinite(v) || std::fabs(v) > 4.01f) allFinite = false;
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &v, sizeof(bits));
+                    if ((bits & 0x7F800000u) == 0x7F800000u || std::fabs(v) > 4.01f) allFinite = false;
                     maxPk = std::max(maxPk, std::fabs(v));
                 }
                 lastRms = rmsOf(buf, 0);
@@ -749,7 +753,9 @@ int main() {
         dsp.process(clean.data(), 480);
         bool allFinite = true;
         for (float v : clean) {
-            if (!std::isfinite(v)) allFinite = false;
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            if ((bits & 0x7F800000u) == 0x7F800000u) allFinite = false;
         }
         CHECK(allFinite && rmsOf(clean, 40) > 0.15f, "DSP chain self-heals immediately after NaN/Inf input");
         std::printf("PASS: DSP NaN/Inf Self-Healing & Finite Recovery (rms=%.4f)\n", rmsOf(clean, 40));
@@ -787,7 +793,9 @@ int main() {
                 }
                 dn.process(buf.data(), blk, 0.70f);
                 for (float v : buf) {
-                    if (!std::isfinite(v)) allFinite = false;
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &v, sizeof(bits));
+                    if ((bits & 0x7F800000u) == 0x7F800000u) allFinite = false;
                     maxOut = std::max(maxOut, std::fabs(v));
                 }
             }
@@ -797,6 +805,124 @@ int main() {
 
         _MM_SET_FLUSH_ZERO_MODE(oldFtz);
         _MM_SET_DENORMALS_ZERO_MODE(oldDaz);
+    }
+
+    // 22. Regression & Fuzz: Resampler NaN/Inf/Extreme Ratios & Tiny Block Sizes (DSP-1, DSP-5)
+    {
+        auto isFiniteFloatBits = [](float v) {
+            uint32_t bits;
+            std::memcpy(&bits, &v, sizeof(bits));
+            return (bits & 0x7F800000u) != 0x7F800000u;
+        };
+
+        bss::StereoResampler rs;
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double pinf = std::numeric_limits<double>::infinity();
+        const double ninf = -std::numeric_limits<double>::infinity();
+
+        rs.reset(qnan, pinf);
+        rs.setRates(ninf, 0.0);
+        rs.setRatio(qnan);
+        rs.setRatio(pinf);
+        rs.setRatio(ninf);
+        rs.setRatio(-5.0);
+        rs.setRatio(1000.0);
+        rs.reset(10.0, 48000.0);
+
+        std::vector<float> out;
+        for (size_t inFrames : {size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5}}) {
+            std::vector<float> in(inFrames * 2);
+            for (size_t i = 0; i < inFrames; ++i) {
+                const float s = 0.25f * std::sin(2.0f * kPi * 440.0f * static_cast<float>(i) / 48000.0f);
+                in[i * 2] = s;
+                in[i * 2 + 1] = -s;
+            }
+            rs.setRatio(0.05);
+            rs.process(in.data(), inFrames, out);
+            for (float v : out) CHECK(isFiniteFloatBits(v), "resampler finite output at ratio 0.05");
+
+            rs.setRatio(20.0);
+            rs.process(in.data(), inFrames, out);
+            for (float v : out) CHECK(isFiniteFloatBits(v), "resampler finite output at ratio 20.0");
+
+            rs.setRatio(qnan);
+            rs.process(in.data(), inFrames, out);
+            for (float v : out) CHECK(isFiniteFloatBits(v), "resampler finite output after setRatio(NaN)");
+        }
+        std::printf("PASS: test_resampler_nan_and_extreme_ratios\n");
+    }
+
+    // 23. Regression & Fuzz: DSP NaN/Inf Params & Boundary Frame Counts (DSP-5, DSP-12)
+    {
+        auto isFiniteFloatBits = [](float v) {
+            uint32_t bits;
+            std::memcpy(&bits, &v, sizeof(bits));
+            return (bits & 0x7F800000u) != 0x7F800000u;
+        };
+
+        const float fNaN = std::numeric_limits<float>::quiet_NaN();
+        const float fInf = std::numeric_limits<float>::infinity();
+        const float fNegInf = -std::numeric_limits<float>::infinity();
+
+        bss::ChannelDspChain dsp;
+        dsp.prepare(fNaN);
+
+        auto p = bss::ChannelDspChain::makeDefaultParams();
+        p.gainEnabled = 1;
+        p.gainDb = fNaN;
+        p.pan = fInf;
+        p.noiseSuppEnabled = 1;
+        p.highPassHz = fNegInf;
+        p.noiseStrength = fNaN;
+        p.gateEnabled = 1;
+        p.gateThresholdDb = fNaN;
+        p.gateAttackMs = fInf;
+        p.gateHoldMs = fNegInf;
+        p.gateReleaseMs = fNaN;
+        p.gateRangeDb = fInf;
+        p.eqEnabled = 1;
+        for (int b = 0; b < BSS_MAX_EQ_BANDS; ++b) {
+            p.eqBands[b] = {1, b % 7, (b & 1) ? fNaN : fInf, (b & 1) ? fNegInf : fNaN, (b % 3 == 0) ? 0.0f : fNaN};
+        }
+        p.compEnabled = 1;
+        p.compThresholdDb = fNaN;
+        p.compRatio = fInf;
+        p.compAttackMs = fNegInf;
+        p.compReleaseMs = fNaN;
+        p.compMakeupDb = fInf;
+        p.compKneeDb = fNaN;
+        p.compScHpfHz = fInf;
+        p.compMix = fNaN;
+        p.compAutoMakeup = 1;
+        p.compLookaheadMs = fInf;
+        p.deEsserEnabled = 1;
+        p.deEsserFreqHz = fNaN;
+        p.deEsserThreshDb = fInf;
+        p.deEsserAmount = fNegInf;
+        p.deEsserRangeDb = fNaN;
+        p.deEsserBandwidthQ = fInf;
+        p.deEsserSplitBand = 1;
+        p.limiterEnabled = 1;
+        p.limiterCeilingDb = fNaN;
+        p.limiterReleaseMs = fInf;
+        dsp.setParams(p);
+
+        for (bool mono : {true, false}) {
+            dsp.setPreferMonoVoice(mono);
+            for (size_t frames : {size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5}, size_t{511}, size_t{512}, size_t{513}}) {
+                std::vector<float> buf(std::max<size_t>(frames, 1) * 2, 0.0f);
+                for (size_t i = 0; i < frames; ++i) {
+                    const float s = 0.4f * std::sin(2.0f * kPi * 1000.0f * static_cast<float>(i) / 48000.0f);
+                    buf[i * 2] = (i % 17 == 0) ? fNaN : s;
+                    buf[i * 2 + 1] = mono ? buf[i * 2] : ((i % 23 == 0) ? fInf : -s);
+                }
+                dsp.process(buf.data(), frames);
+                for (size_t i = 0; i < frames * 2; ++i) {
+                    CHECK(isFiniteFloatBits(buf[i]), "DSP fuzz produced strictly finite output");
+                }
+            }
+        }
+        std::printf("PASS: test_dsp_nan_params_and_boundary_frames\n");
     }
 
     std::printf("ALL C++ ENGINE UNIT TESTS PASSED!\n");
