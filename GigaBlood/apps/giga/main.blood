@@ -1108,7 +1108,7 @@ pub fn main() -> u8 {
                 0
             }
             "--version" | "-v" | "version" => {
-                println("GIGA-BLOOD 3.5.0 (Blood v0.0.28 native AVX2/FMA)")
+                println("GIGA-BLOOD 4.0.5 (Blood v0.0.28 native AVX2/FMA)")
                 0
             }
             "ui" => {

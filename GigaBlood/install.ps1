@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $repo = "Namiumm/GIGA-BLOOD"
-$fallbackUrl = "https://github.com/Namiumm/GIGA-BLOOD/releases/download/v4.0.4/GIGA-BLOOD-v4.0.4-WIN64.zip"
+$fallbackUrl = "https://github.com/Namiumm/GIGA-BLOOD/releases/download/v4.0.5/GIGA-BLOOD-v4.0.5-WIN64.zip"
 $zipUrl = $fallbackUrl
 
 Write-Host "==> Fetching latest GIGA-BLOOD release..." -ForegroundColor Cyan
@@ -19,7 +19,7 @@ try {
         Write-Host "    Found $($rel.tag_name): $($asset.name)" -ForegroundColor Gray
     }
 } catch {
-    Write-Host "    Using direct v4.0.4 release URL..." -ForegroundColor DarkGray
+    Write-Host "    Using direct v4.0.5 release URL..." -ForegroundColor DarkGray
 }
 
 $tmpRoot = Join-Path $env:TEMP "GigaBlood-WebInstall"

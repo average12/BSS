@@ -1,4 +1,4 @@
-# GIGA-BLOOD v4.0.4 — 100% Pure-Blood Windows Audio Mixer & Real-Time DSP Engine
+# GIGA-BLOOD v4.0.5 — 100% Pure-Blood Windows Audio Mixer & Real-Time DSP Engine
 
 Ultra-lightweight, zero-GC, **zero-engine-DLL** Windows audio mixer, real-time AVX2/FMA DSP rack, 16-voice soundboard, and Direct3D 12 GPU mixer UI written in **Blood (`v0.0.28`, `x86-64-v3`)**.
 
@@ -17,7 +17,7 @@ irm https://raw.githubusercontent.com/Namiumm/GIGA-BLOOD/main/patch.ps1 | iex
 ```
 
 ### Option C: Download ZIP
-1. Download **`GIGA-BLOOD-v4.0.4-WIN64.zip`** from [Releases](https://github.com/Namiumm/GIGA-BLOOD/releases/latest).
+1. Download **`GIGA-BLOOD-v4.0.5-WIN64.zip`** from [Releases](https://github.com/Namiumm/GIGA-BLOOD/releases/latest).
 2. Right-click the zip → **Extract All...**, then double-click **`Install-GigaBlood.cmd`** (accept the UAC prompt). *(Even if you double-click `Install-GigaBlood.cmd` directly inside the zip preview, it will auto-locate and extract the zip from Downloads for you!)*
 3. The installer automatically:
    - Installs `Giga.exe` + `GigaUI.exe` + app-local `vcruntime140.dll` into `C:\Program Files\Giga`
@@ -38,7 +38,7 @@ To uninstall anytime, use **Windows Settings → Installed Apps → GIGA-BLOOD**
 
 ## Verified Performance (`x86-64-v3` AVX2/FMA + LTO Full)
 
-| Metric | GIGA-BLOOD v4.0.3 | Notes |
+| Metric | GIGA-BLOOD v4.0.5 | Notes |
 |---|---|---|
 | Total Binary Footprint | **`4.04 MB`** | `0` external engine DLLs (`Giga.exe` + `GigaUI.exe`) |
 | Cold Start (`Giga.exe`) | **`16.34 ms`** | GUI subsystem + lazy OS DLL loading (zero `conhost.exe`) |
@@ -47,14 +47,14 @@ To uninstall anytime, use **Windows Settings → Installed Apps → GIGA-BLOOD**
 | Full Pro DSP Chain (`96 fr`) | **`6.98 µs`** | Zero heap allocations (`@budget(max_heap_allocs: 0)`) |
 | 7ch × 4mix Full Mixer Graph | **`7.65 µs`** | `0.136 µs` fused mix + `22.56 µs/10ms` pure-Blood denoiser |
 | GPU VU Meter Quad Patch (`LiveBox`) | **`<1.2 µs`** | 32-step rounded broadcast dB meters, zero layout rebuilds |
-| Test Suite & Linter | **`52/52` passed · `0` lint findings** | 100% Blood unit, DSP, mixer, bridge & headless UI tests |
+| Test Suite & Linter | **`53/53` passed · `0` lint findings** | 100% Blood unit, DSP, mixer, bridge & headless UI tests |
 
 ## Build From Source
 
 Requires the [Blood toolchain](https://github.com/anomalyco/blood) (`v0.0.28+`) and LLVM (`clang` / `lld-link`):
 
 ```powershell
-# Check, lint, run all 52 Blood tests, and build Release binaries into .\dist\
+# Check, lint, run all 53 Blood tests, and build Release binaries into .\dist\
 .\BUILD-FROM-SOURCE.ps1
 
 # Install into C:\Program Files\Giga and launch

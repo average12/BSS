@@ -4,7 +4,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $stage = Join-Path $PSScriptRoot "stage"
 $driverStage = Join-Path $stage "driver"
 $distDir = Join-Path $root "dist"
-$outMsi = Join-Path $distDir "BettterSoundSystem-4.0.4-x64.msi"
+$outMsi = Join-Path $distDir "BettterSoundSystem-4.0.5-x64.msi"
 
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $driverStage, $distDir | Out-Null

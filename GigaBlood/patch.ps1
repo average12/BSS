@@ -18,9 +18,9 @@ if (-not (Test-Path $installDir)) {
 }
 
 $repo = "Namiumm/GIGA-BLOOD"
-$fallbackUrl = "https://github.com/Namiumm/GIGA-BLOOD/releases/download/v4.0.4/GIGA-BLOOD-v4.0.4-WIN64.zip"
+$fallbackUrl = "https://github.com/Namiumm/GIGA-BLOOD/releases/download/v4.0.5/GIGA-BLOOD-v4.0.5-WIN64.zip"
 $zipUrl = $fallbackUrl
-$ver = "v4.0.4"
+$ver = "v4.0.5"
 
 Write-Host "==> Checking latest GIGA-BLOOD release..." -ForegroundColor Cyan
 try {
@@ -73,8 +73,37 @@ if ($isAdmin) {
     if ($p.ExitCode -ne 0) { throw "Elevated binary swap failed (exit code $($p.ExitCode))" }
 }
 
-Start-Process -FilePath "$installDir\Giga.exe" -ArgumentList "--minimized" -WorkingDirectory $installDir
-Start-Sleep -Milliseconds 1000
+# Launch Giga.exe on the interactive user desktop (unelevated when possible so Explorer tray never hits UIPI!)
+$launchedInteractive = $false
+if ($isAdmin) {
+    try {
+        $tn = "GigaBloodLaunchOnce"
+        Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+        $act = New-ScheduledTaskAction -Execute "$installDir\Giga.exe" -Argument "--minimized" -WorkingDirectory $installDir
+        $princ = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+        Register-ScheduledTask -TaskName $tn -Action $act -Principal $princ -Force | Out-Null
+        Start-ScheduledTask -TaskName $tn
+        Start-Sleep -Milliseconds 1200
+        Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+        $launchedInteractive = $true
+    } catch {}
+}
+if (-not $launchedInteractive) {
+    Start-Process -FilePath "$installDir\Giga.exe" -ArgumentList "--minimized" -WorkingDirectory $installDir
+    Start-Sleep -Milliseconds 1200
+}
+
+# Pin GIGA-BLOOD directly visible on Windows 11 taskbar tray (not hidden inside ^ overflow)
+$nis = "HKCU:\Control Panel\NotifyIconSettings"
+if (Test-Path $nis) {
+    Get-ChildItem $nis -ErrorAction SilentlyContinue | ForEach-Object {
+        $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+        if (($p.ExecutablePath -like "*\Giga.exe") -or ($p.InitialTooltip -like "*GIGA-BLOOD*")) {
+            Set-ItemProperty -Path $_.PSPath -Name "IsPromoted" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 if ($wasUiRunning) {
     Start-Process -FilePath "$installDir\GigaUI.exe" -WorkingDirectory $installDir
 }

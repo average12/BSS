@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.0.5
+
+- **Guaranteed Windows 11 Visible System Tray Icon (`pkg/bridge/native/giga_win.c`, `INSTALL-DESKTOP.ps1`, `patch.ps1`):**
+  - Added built-in `promote_tray_icon_win11()` right inside `Giga.exe` (runs on initial `NIM_ADD` + a single 800 ms one-shot timer, keeping `0` steady-state wakeups) so Windows 11 automatically pins the dripping-blood Gigachad icon directly onto the visible taskbar tray (`IsPromoted = 1`) instead of burying it inside the hidden `^` overflow chevron.
+  - Added `ChangeWindowMessageFilterEx(..., MSGFLT_ALLOW)` for `TaskbarCreated` and `WM_GIGA_TRAY` so Explorer restarts and tray clicks always work even if `Giga.exe` was launched from an elevated prompt.
+  - Updated `INSTALL-DESKTOP.ps1` and `patch.ps1` to launch `Giga.exe --minimized` onto the interactive user desktop cleanly (limited token) and immediately promote its tray icon.
+
 ## 4.0.4
 
 - **Manual Game & App Category Assignment (`apps/gigaui`, `pkg/bridge`):**

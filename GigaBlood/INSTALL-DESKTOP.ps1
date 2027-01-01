@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    1-Click Installer for GIGA-BLOOD v4.0.4 (100% Pure-Blood, zero engine DLLs).
+    1-Click Installer for GIGA-BLOOD v4.0.5 (100% Pure-Blood, zero engine DLLs).
     Installs Giga.exe + GigaUI.exe + app-local VCRUNTIME + WHQL Virtual USB Audio driver,
     creates Start Menu / Desktop shortcuts, registers Startup & Add/Remove Programs, and launches.
 #>
@@ -51,7 +51,7 @@ try {
     Get-Process Giga, GigaUI, BettterSoundSystem -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 500
 
-    Write-Host "==> Installing GIGA-BLOOD v4.0.4 binaries into $InstallDir..." -ForegroundColor Cyan
+    Write-Host "==> Installing GIGA-BLOOD v4.0.5 binaries into $InstallDir..." -ForegroundColor Cyan
     Copy-Item $gigaExe "$InstallDir\Giga.exe" -Force
     Copy-Item $uiExe "$InstallDir\GigaUI.exe" -Force
     if (Test-Path $icoFile) {
@@ -97,7 +97,7 @@ try {
     $smLnk = $wsh.CreateShortcut((Join-Path $startMenuDir "GIGA BLOOD.lnk"))
     $smLnk.TargetPath = "$InstallDir\GigaUI.exe"
     $smLnk.WorkingDirectory = $InstallDir
-    $smLnk.Description = "GIGA-BLOOD v4.0.4 - Pure-Blood Windows Audio Mixer"
+    $smLnk.Description = "GIGA-BLOOD v4.0.5 - Pure-Blood Windows Audio Mixer"
     if (Test-Path "$InstallDir\giga.ico") { $smLnk.IconLocation = "$InstallDir\giga.ico,0" }
     $smLnk.Save()
 
@@ -106,7 +106,7 @@ try {
         $dtLnk = $wsh.CreateShortcut((Join-Path $pubDesktop "GIGA BLOOD.lnk"))
         $dtLnk.TargetPath = "$InstallDir\GigaUI.exe"
         $dtLnk.WorkingDirectory = $InstallDir
-        $dtLnk.Description = "GIGA-BLOOD v4.0.4 - Pure-Blood Windows Audio Mixer"
+        $dtLnk.Description = "GIGA-BLOOD v4.0.5 - Pure-Blood Windows Audio Mixer"
         if (Test-Path "$InstallDir\giga.ico") { $dtLnk.IconLocation = "$InstallDir\giga.ico,0" }
         $dtLnk.Save()
     }
@@ -120,7 +120,7 @@ try {
     $arpKey = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\GigaBlood"
     New-Item -Path $arpKey -Force | Out-Null
     Set-ItemProperty -Path $arpKey -Name "DisplayName" -Value "GIGA-BLOOD"
-    Set-ItemProperty -Path $arpKey -Name "DisplayVersion" -Value "4.0.4"
+    Set-ItemProperty -Path $arpKey -Name "DisplayVersion" -Value "4.0.5"
     Set-ItemProperty -Path $arpKey -Name "Publisher" -Value "GIGA-BLOOD"
     Set-ItemProperty -Path $arpKey -Name "InstallLocation" -Value $InstallDir
     if (Test-Path "$InstallDir\giga.ico") {
@@ -131,11 +131,34 @@ try {
     Set-ItemProperty -Path $arpKey -Name "NoRepair" -Value 1 -Type DWord
 
     Write-Host ""
-    Write-Host "Installed GIGA-BLOOD v4.0.4 cleanly to $InstallDir!" -ForegroundColor Green
+    Write-Host "Installed GIGA-BLOOD v4.0.5 cleanly to $InstallDir!" -ForegroundColor Green
 
     if (-not $NoLaunch) {
-        Start-Process -FilePath "$InstallDir\Giga.exe" -ArgumentList "--minimized" -WorkingDirectory $InstallDir
-        Start-Sleep -Milliseconds 1200
+        $launchedInteractive = $false
+        try {
+            $tn = "GigaBloodLaunchOnce"
+            Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+            $act = New-ScheduledTaskAction -Execute "$InstallDir\Giga.exe" -Argument "--minimized" -WorkingDirectory $InstallDir
+            $princ = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+            Register-ScheduledTask -TaskName $tn -Action $act -Principal $princ -Force | Out-Null
+            Start-ScheduledTask -TaskName $tn
+            Start-Sleep -Milliseconds 1400
+            Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+            $launchedInteractive = $true
+        } catch {}
+        if (-not $launchedInteractive) {
+            Start-Process -FilePath "$InstallDir\Giga.exe" -ArgumentList "--minimized" -WorkingDirectory $InstallDir
+            Start-Sleep -Milliseconds 1400
+        }
+        $nis = "HKCU:\Control Panel\NotifyIconSettings"
+        if (Test-Path $nis) {
+            Get-ChildItem $nis -ErrorAction SilentlyContinue | ForEach-Object {
+                $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+                if (($p.ExecutablePath -like "*\Giga.exe") -or ($p.InitialTooltip -like "*GIGA-BLOOD*")) {
+                    Set-ItemProperty -Path $_.PSPath -Name "IsPromoted" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+                }
+            }
+        }
         Start-Process -FilePath "$InstallDir\GigaUI.exe" -WorkingDirectory $InstallDir
         Write-Host "Launched Giga.exe (System Tray) + GigaUI.exe!" -ForegroundColor Red
     }
