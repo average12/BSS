@@ -7,9 +7,12 @@
   - Every add/remove immediately saves `config.json` and hot-reloads the live audio daemon.
   - Added headless unit test covering normalization, deduplication, 120 cap, session quick-add, removal, and inspector rendering (`53/53` tests passing).
 - **True Catch-All System Audio (`pkg/bridge/native/giga_os_wasapi.c`):**
-  - Automatically ensures `System (BSS Virtual Audio)` is set as Windows Default Playback (`eConsole`/`eMultimedia`/`eCommunications`) whenever a physical monitor/render output is active (recovering automatically if Bluetooth/USB reconnects hijack default playback).
-  - Actively enumerates live Windows audio sessions and routes every uncategorized app (already-running apps, stale Windows per-app overrides, or apps removed from explicit categories) straight into `System (BSS Virtual Audio)` once per PID (zero Wwise/FMOD invalidation spam, zero feedback on `Giga.exe`).
+  - Automatically ensures `System (Blood-Output)` is set as Windows Default Playback (`eConsole`/`eMultimedia`/`eCommunications`) whenever a physical monitor/render output is active (recovering automatically if Bluetooth/USB reconnects hijack default playback).
+  - Actively enumerates live Windows audio sessions and routes every uncategorized app (already-running apps, stale Windows per-app overrides, or apps removed from explicit categories) straight into `System (Blood-Output)` once per PID (zero Wwise/FMOD invalidation spam, zero feedback on `Giga.exe`).
   - Cleanly restores the user's real physical default playback device on exit.
+- **Full `Blood-Output` / `Blood-Input` Virtual Device Branding (`pkg/bridge/native/giga_os_usbip.c`, `pkg/bridge/native/giga_os_devices.c`):**
+  - Replaced legacy `BSS Virtual Audio` / `BSS-CH-*` / `BSS-MIC-*` USB descriptors and endpoint labels with `GIGA BLOOD` manufacturer, `Blood-Output` (playback sinks) / `Blood-Input` (virtual mics) product & endpoint branding, and `BLOOD-OUT-*` / `BLOOD-IN-*` serials.
+  - Updated `G_PKEY_InterfaceBrand` to `PKEY_DeviceInterface_FriendlyName` (`{026e516e-b814-414b-83cd-856d6fef4822}, 2`) and added `blood-output` / `blood-input` / `giga blood` to virtual-device detection hints.
 - **1-Line In-Place Patcher (`patch.ps1`):**
   - Added `irm https://raw.githubusercontent.com/Namiumm/GIGA-BLOOD/main/patch.ps1 | iex` to hot-swap `Giga.exe` + `GigaUI.exe` in place while preserving user `config.json` and drivers.
 

@@ -363,10 +363,10 @@ static void build_slot_descriptors(UsbSlot *sl) {
     sl->cfg_desc[2] = (uint8_t)(sl->cfg_desc_len & 0xFF);
     sl->cfg_desc[3] = (uint8_t)(sl->cfg_desc_len >> 8);
     sl->str0[0] = 4; sl->str0[1] = 0x03; sl->str0[2] = 0x09; sl->str0[3] = 0x04;
-    sl->str1_len = make_usb_str_desc(L"BSS Virtual Audio", sl->str1, sizeof(sl->str1));
-    sl->str2_len = make_usb_str_desc(L"BSS Virtual Audio", sl->str2, sizeof(sl->str2));
+    sl->str1_len = make_usb_str_desc(L"GIGA BLOOD", sl->str1, sizeof(sl->str1));
+    sl->str2_len = make_usb_str_desc(sl->is_sink ? L"Blood-Output" : L"Blood-Input", sl->str2, sizeof(sl->str2));
     wchar_t ser[32];
-    _snwprintf(ser, 32, sl->is_sink ? L"BSS-CH-%04d" : L"BSS-MIC-%04d", sl->id);
+    _snwprintf(ser, 32, sl->is_sink ? L"BLOOD-OUT-%04d" : L"BLOOD-IN-%04d", sl->id);
     ser[31] = L'\0';
     sl->str3_len = make_usb_str_desc(ser, sl->str3, sizeof(sl->str3));
 }
@@ -962,7 +962,7 @@ static void resolve_slot_endpoint(UsbSlot *sl, int max_attempts) {
                     giga_os_notify_usb_sink_changed();
                 }
                 if (name[0]) {
-                    giga_os_rename_endpoint(devs[i].id, name, L"BSS Virtual Audio");
+                    giga_os_rename_endpoint(devs[i].id, name, sl->is_sink ? L"Blood-Output" : L"Blood-Input");
                 }
                 return;
             }

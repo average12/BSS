@@ -149,6 +149,9 @@ static const PROPERTYKEY G_PKEY_ParentBusId = {
     { 0xb3f8fa53, 0x0004, 0x438e, { 0x90, 0x03, 0x51, 0xa4, 0x6e, 0x13, 0x9b, 0xfc } }, 2
 };
 static const PROPERTYKEY G_PKEY_InterfaceBrand = {
+    { 0x026e516e, 0xb814, 0x414b, { 0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22 } }, 2
+};
+static const PROPERTYKEY G_PKEY_InterfaceDescLegacy = {
     { 0xb3f8fa53, 0x0004, 0x438e, { 0x90, 0x03, 0x51, 0xa4, 0x6e, 0x13, 0x9b, 0xfc } }, 6
 };
 
@@ -345,7 +348,8 @@ static int is_virtual_name(const wchar_t *name, const wchar_t *parent_id) {
         return 1;
     }
     static const wchar_t *kHints[] = {
-        L"bss virtual", L"giga virtual", L"virtual", L"vb-audio", L"cable", L"voicemeeter",
+        L"blood-output", L"blood-input", L"giga blood", L"bss virtual", L"giga virtual",
+        L"virtual", L"vb-audio", L"cable", L"voicemeeter",
         L"elgato", L"sonic studio", L"steam streaming", L"loopbe", L"sonar", L"wave link",
         L"blackhole", L"vac", L"nvidia virtual"
     };
@@ -738,6 +742,7 @@ int32_t giga_os_rename_endpoint(const wchar_t *ep_id, const wchar_t *friendly_na
             pb.vt = VT_LPWSTR;
             pb.pwszVal = (LPWSTR)brand;
             pc->lpVtbl->SetPropertyValue(pc, ep_id, FALSE, &G_PKEY_InterfaceBrand, &pb);
+            pc->lpVtbl->SetPropertyValue(pc, ep_id, FALSE, &G_PKEY_InterfaceDescLegacy, &pb);
         }
         pc->lpVtbl->Release(pc);
     }
