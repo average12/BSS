@@ -1101,7 +1101,7 @@ pub fn draw_settings_5tab(s: AppState, mut v: ui.View<Msg>, avail_w: f32) {
                 v.text("set_sub", "Audio engine, virtual USB audio, shortcuts, VST3 plugins, and profile backups", muted_st)
             }
             v.row("set_hr", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                giga_badge(mut v, "set_health", "${sr_khz} kHz • ${s.telemetry.audio_latency_ms} ms • ${s.telemetry.xrun_count} XRuns", true)
+                giga_badge(mut v, "set_health", "${sr_khz} kHz • ${fmt_1dp(s.telemetry.audio_latency_ms)} ms • ${s.telemetry.xrun_count} XRuns", true)
                 giga_btn(mut v, "set_save", if s.dirty { "Save *" } else { "Saved" }, if s.dirty { .Teal } else { .Card }, .SaveAndReload)
             }
         }
@@ -1134,15 +1134,15 @@ pub fn draw_settings_5tab(s: AppState, mut v: ui.View<Msg>, avail_w: f32) {
                 v.row("kpi_row", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
                     giga_card(mut v, "kpi_cpu", false) { mut v =>
                         v.text("k1_l", "ENGINE DSP LOAD", muted_st)
-                        v.text("k1_v", "${s.telemetry.cpu_load_percent}%", kpi_st)
+                        v.text("k1_v", "${fmt_1dp(s.telemetry.cpu_load_percent)}%", kpi_st)
                     }
                     giga_card(mut v, "kpi_pcpu", false) { mut v =>
                         v.text("k5_l", "PROCESS CPU", muted_st)
-                        v.text("k5_v", "${s.stats.cpu_percent}%", kpi_st)
+                        v.text("k5_v", "${fmt_1dp(s.stats.cpu_percent)}%", kpi_st)
                     }
                     giga_card(mut v, "kpi_lat", false) { mut v =>
                         v.text("k2_l", "AUDIO LATENCY", muted_st)
-                        v.text("k2_v", "${s.telemetry.audio_latency_ms} ms", kpi_st)
+                        v.text("k2_v", "${fmt_1dp(s.telemetry.audio_latency_ms)} ms", kpi_st)
                     }
                     giga_card(mut v, "kpi_xrun", false) { mut v =>
                         v.text("k3_l", "BUFFER XRUNS", muted_st)

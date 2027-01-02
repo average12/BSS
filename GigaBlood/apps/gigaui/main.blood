@@ -306,11 +306,21 @@ priv fn stamp_mix(h: u64, v: u64) -> u64 {
     (h ^ v).wrapping_mul(1099511628211u64)
 }
 
+priv const VU_ROUND_STEPS: f32 = 32.0
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn round_vu(lv: f32) -> f32 {
+    if lv <= 0.015 { return 0.0 }
+    let c = giga_core.clamp_f32(lv, 0.0, 1.0)
+    std.f32.round(c * VU_ROUND_STEPS) / VU_ROUND_STEPS
+}
+
 @inline(always)
 priv fn quant_peak(lv: f32) -> u64 {
-    if lv <= 0.003 { return 0u64 }
+    if lv <= 0.015 { return 0u64 }
     let c = giga_core.clamp_f32(lv, 0.0, 1.0)
-    (c * 120.0 + 0.5).to_u64()
+    (c * VU_ROUND_STEPS + 0.5).to_u64()
 }
 
 // =========================================================================
@@ -387,11 +397,16 @@ priv fn db_1dp(v: f32) -> str {
     "${sign}${whole}.${frac} dB"
 }
 
-priv fn q_1dp(q: f32) -> str {
-    let tenths = (q * 10.0 + 0.5).to_i64()
+pub fn fmt_1dp(v: f32) -> str {
+    let clamped = if v < 0.0 { 0.0 } else { v }
+    let tenths = (clamped * 10.0 + 0.5).to_i64()
     let whole = tenths / 10
     let frac = tenths % 10
     "${whole}.${frac}"
+}
+
+priv fn q_1dp(q: f32) -> str {
+    fmt_1dp(q)
 }
 
 priv fn freq_short(hz: f32) -> str {
@@ -2156,9 +2171,10 @@ priv fn compute_mixer_vu_geom(s: AppState, vw: f32, vh: f32) -> MixerVuGeom {
 @inline(always)
 @budget(max_heap_allocs: 0)
 priv fn vu_live_box(lv: f32, usable: f32, track_h: f32) -> ui.LiveBox {
-    if lv > 0.003 {
-        let bw = giga_core.clamp_f32(usable * lv, 0.0, usable)
-        let fill = if lv > 0.90 { col_red() } else if lv > 0.72 { col_amber() } else { col_green_fx() }
+    let r = round_vu(lv)
+    if r > 0.0 {
+        let bw = giga_core.clamp_f32(usable * r, 0.0, usable)
+        let fill = if r > 0.90 { col_red() } else if r > 0.72 { col_amber() } else { col_green_fx() }
         ui.LiveBox { fill, rect: .Some(ui.Rect.new(0.0, 0.0, bw, track_h)) }
     } else {
         ui.LiveBox { fill: ui.Color.clear(), rect: .Some(ui.Rect.new(0.0, 0.0, 0.0, track_h)) }
@@ -2208,8 +2224,8 @@ pub fn apply_live_vu_meters(s: AppState, vw: f32, vh: f32, mut fb: ui.engine.Fra
         if mid >= 0 && mid < 16 {
             let sl = mid.to_u64()
             let is_mon = mid == s.cfg.monitor_mix_id
-            let lv = if mix_muted[sl] { 0.0 } else { giga_core.clamp_f32(mix_peaks[sl], 0.0, 1.0) }
-            if lv > 0.004 {
+            let lv = if mix_muted[sl] { 0.0 } else { round_vu(mix_peaks[sl]) }
+            if lv > 0.0 {
                 let inset: f32 = if ul_inner_w > 24.0 { 10.0 } else { 0.0 }
                 let bw = giga_core.clamp_f32((ul_inner_w - inset * 2.0) * lv, 0.0, ul_inner_w - inset)
                 boxes[sl] = ui.LiveBox { fill: col_teal(), rect: .Some(ui.Rect.new(inset, 0.0, bw, 3.0)) }
@@ -2675,7 +2691,7 @@ priv fn draw_blood_edge_top(mut v: ui.View<Msg>, _vw: f32) {
 
 /// Exact original Giga Horizontal VU Meter (Charcoal & Mint-Teal).
 pub fn draw_giga_meter(mut v: ui.View<Msg>, key: str, level: f32, width: f32) {
-    let lv = giga_core.clamp_f32(level, 0.0, 1.0)
+    let lv = round_vu(level)
     let cw = if width < 60.0 { 60.0 } else { width }
     v.canvas_static(key, ui.Size.new(cw, 8.0)) { mut c =>
         let cy: f32 = 4.0
@@ -2820,7 +2836,7 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, vw: f32) {
 
                 v.col("sb_daemon", ui.Box { w: .Fill, gap: 3.0, style: foot_st }) { mut v =>
                     v.text("sbd_h", "GIGA BLOOD (AVX2)", dh_st)
-                    v.text("sbd_m", "${s.telemetry.cpu_load_percent}% CPU  •  ${s.stats.memory_mb.to_i64()} MB", dv_st)
+                    v.text("sbd_m", "${fmt_1dp(s.telemetry.cpu_load_percent)}% CPU  •  ${s.stats.memory_mb.to_i64()} MB", dv_st)
                     if s.stats.active_usb_channels > 0 || s.stats.active_usb_mics > 0 {
                         v.text("sbd_o", "${s.stats.active_usb_channels} Outputs • ${s.stats.active_usb_mics} Mics", ds_st)
                     }

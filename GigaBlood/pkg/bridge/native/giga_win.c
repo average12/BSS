@@ -1600,6 +1600,7 @@ int32_t giga_ipc_client_call(const uint8_t *req, uint64_t req_len, uint8_t *out_
 #define ID_TRAY_EXIT     1004
 #define ID_TRAY_RELOAD   1005
 #define ID_TRAY_RETRY    2001
+#define ID_TRAY_PROMOTE  2002
 
 static HANDLE g_mutex_handle = NULL;
 static HWND   g_tray_hwnd = NULL;
@@ -1806,6 +1807,45 @@ static void arm_tray_retry(HWND hwnd) {
     }
 }
 
+static int wcs_contains_icase(const wchar_t *hay, const wchar_t *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = wcslen(needle);
+    for (const wchar_t *p = hay; *p; p++) {
+        if (_wcsnicmp(p, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+// Auto-pin GIGA-BLOOD out of Windows 11's hidden '^' overflow chevron onto the visible taskbar tray!
+// Runs ONLY on initial NIM_ADD (+ one 800 ms one-shot pass after Explorer flushes the key -> 0 steady-state wakeups).
+static void promote_tray_icon_win11(void) {
+    HKEY hRoot = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &hRoot) != ERROR_SUCCESS) {
+        return;
+    }
+    wchar_t sub[256];
+    for (DWORD idx = 0; ; idx++) {
+        DWORD sub_len = 256;
+        LONG rc = RegEnumKeyExW(hRoot, idx, sub, &sub_len, NULL, NULL, NULL, NULL);
+        if (rc != ERROR_SUCCESS) break;
+        HKEY hSub = NULL;
+        if (RegOpenKeyExW(hRoot, sub, 0, KEY_READ | KEY_WRITE, &hSub) != ERROR_SUCCESS) continue;
+        wchar_t exe[512] = {0}, tip[256] = {0};
+        DWORD cb_exe = sizeof(exe), cb_tip = sizeof(tip), ty = 0;
+        RegQueryValueExW(hSub, L"ExecutablePath", NULL, &ty, (LPBYTE)exe, &cb_exe);
+        RegQueryValueExW(hSub, L"InitialTooltip", NULL, &ty, (LPBYTE)tip, &cb_tip);
+        if (wcs_contains_icase(exe, L"\\giga.exe") || wcs_contains_icase(tip, L"giga-blood")) {
+            DWORD promoted = 0, cb_p = sizeof(promoted), ty_p = 0;
+            if (RegQueryValueExW(hSub, L"IsPromoted", NULL, &ty_p, (LPBYTE)&promoted, &cb_p) != ERROR_SUCCESS || promoted != 1) {
+                DWORD one = 1;
+                RegSetValueExW(hSub, L"IsPromoted", 0, REG_DWORD, (const BYTE *)&one, sizeof(one));
+            }
+        }
+        RegCloseKey(hSub);
+    }
+    RegCloseKey(hRoot);
+}
+
 static BOOL apply_tray_icon(HWND hwnd, DWORD action) {
     NOTIFYICONDATAW nid;
     memset(&nid, 0, sizeof(nid));
@@ -1817,16 +1857,23 @@ static BOOL apply_tray_icon(HWND hwnd, DWORD action) {
     nid.hIcon = g_tray_icon;
     format_tray_tooltip(nid.szTip, 128);
     BOOL ok = Shell_NotifyIconW(action, &nid);
+    int freshly_added = 0;
     if (action == NIM_ADD) {
         g_tray_icon_added = ok ? 1 : 0;
+        freshly_added = ok ? 1 : 0;
     } else if (action == NIM_MODIFY && !ok) {
         // Natural status update detected dropped icon -> re-add immediately!
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         ok = Shell_NotifyIconW(NIM_ADD, &nid);
         g_tray_icon_added = ok ? 1 : 0;
+        freshly_added = ok ? 1 : 0;
     }
     if (g_tray_icon_added) {
         disarm_tray_retry(hwnd);
+        if (freshly_added) {
+            promote_tray_icon_win11();
+            SetTimer(hwnd, ID_TRAY_PROMOTE, 800, NULL);
+        }
     } else {
         arm_tray_retry(hwnd);
     }
@@ -1857,6 +1904,12 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else {
             ensure_tray_icon_present(hwnd);
         }
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == ID_TRAY_PROMOTE) {
+        // One-shot Win11 auto-promote after Explorer writes the new NotifyIconSettings key, then disarms permanently!
+        KillTimer(hwnd, ID_TRAY_PROMOTE);
+        promote_tray_icon_win11();
         return 0;
     }
     if (msg == WM_GIGA_TRAY) {
@@ -1958,6 +2011,12 @@ static DWORD WINAPI tray_thread_fn(LPVOID param) {
         WS_EX_TOOLWINDOW, wc.lpszClassName, L"GigaBloodTray",
         WS_POPUP, 0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
     g_tray_hwnd = hwnd;
+
+    // Allow Explorer's TaskbarCreated and tray callbacks even if Giga.exe is started from an elevated shell!
+    if (hwnd) {
+        if (g_wm_taskbar_created != 0) ChangeWindowMessageFilterEx(hwnd, g_wm_taskbar_created, MSGFLT_ALLOW, NULL);
+        ChangeWindowMessageFilterEx(hwnd, WM_GIGA_TRAY, MSGFLT_ALLOW, NULL);
+    }
 
     int icon_px = GetSystemMetrics(SM_CXSMICON);
     if (icon_px < 16) icon_px = 16;

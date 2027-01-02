@@ -554,7 +554,7 @@ pub fn create_default_config(default_render: str, default_mic: str) -> MixerConf
         ChannelModel { id: 2, name: "Game", icon_kind: "Game", accent_hex: "#6E3538", source_type: 0, process_names: ["VALORANT-Win64-Shipping.exe", "cs2.exe", "Minecraft.exe"], master_volume: 0.85, dsp: default_dsp() },
         ChannelModel { id: 3, name: "Browser", icon_kind: "Browser", accent_hex: "#5A3F7A", source_type: 0, process_names: ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"], master_volume: 0.85, dsp: default_dsp() },
         ChannelModel { id: 4, name: "Discord", icon_kind: "Discord", accent_hex: "#5865F2", source_type: 0, process_names: ["Discord.exe", "DiscordPTB.exe"], master_volume: 0.85, dsp: default_dsp() },
-        ChannelModel { id: 5, name: "Music", icon_kind: "Music", accent_hex: "#9F2D3B", source_type: 0, process_names: ["Spotify.exe", "vlc.exe"], master_volume: 0.80, dsp: default_dsp() },
+        ChannelModel { id: 5, name: "Music", icon_kind: "Music", accent_hex: "#9F2D3B", source_type: 0, process_names: ["BloodMusic.exe", "Spotify.exe", "vlc.exe"], master_volume: 0.80, dsp: default_dsp() },
         ChannelModel { id: 6, name: "Soundboard", icon_kind: "Soundboard", accent_hex: "#C26119", source_type: 3, master_volume: 0.85, dsp: default_dsp() },
         ChannelModel { id: 7, name: "Microphone", icon_kind: "Mic", accent_hex: "#3B67D6", source_type: 1, device_id: default_mic.clone(), master_volume: 0.90, dsp: mic_dsp },
     ]

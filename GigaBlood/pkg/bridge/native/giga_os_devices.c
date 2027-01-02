@@ -275,6 +275,7 @@ static volatile LONG        g_dev_inited = 0;
 static CRITICAL_SECTION g_route_cs;
 static int              g_route_cs_init = 0;
 static uint32_t         g_routed_pids[GIGA_MAX_ROUTED_PIDS];
+static wchar_t          g_routed_eps[GIGA_MAX_ROUTED_PIDS][BSS_MAX_ID_STR];
 static int              g_routed_count = 0;
 
 static void ensure_route_cs(void) {
@@ -651,12 +652,34 @@ static HRESULT giga_ro_init_with_fallback(void) {
 int32_t giga_os_route_process_to_endpoint(uint32_t pid, const wchar_t *ep_id) {
     if (pid == 0 || !ensure_winrt_procs()) return 0;
     ensure_route_cs();
+    int has_ep = (ep_id && ep_id[0]) ? 1 : 0;
+
+    // Short-circuit if (pid, ep_id) is already persisted — prevents repeated
+    // SetPersistedDefaultAudioEndpoint calls every 600ms that trigger
+    // AUDCLNT_E_DEVICE_INVALIDATED silences in Wwise/FMOD games.
+    EnterCriticalSection(&g_route_cs);
+    int already_matches = 0;
+    int found_pid = 0;
+    for (int i = 0; i < g_routed_count; i++) {
+        if (g_routed_pids[i] == pid) {
+            found_pid = 1;
+            if (has_ep && _wcsicmp(g_routed_eps[i], ep_id) == 0) {
+                already_matches = 1;
+            }
+            break;
+        }
+    }
+    if (!has_ep && !found_pid) {
+        already_matches = 1;
+    }
+    LeaveCriticalSection(&g_route_cs);
+    if (already_matches) return 1;
+
     HRESULT hr_ro = giga_ro_init_with_fallback();
     IAudioPolicyConfigC *fac = open_audio_policy_factory();
     int32_t ok = 0;
     if (fac) {
         HSTRING hdev = NULL;
-        int has_ep = (ep_id && ep_id[0]) ? 1 : 0;
         if (has_ep) {
             wchar_t full[512];
             int nw = _snwprintf(full, 512, L"\\\\?\\SWD#MMDEVAPI#%ls#{e6327cad-dcec-4949-ae8a-991e976a79d2}", ep_id);
@@ -676,23 +699,32 @@ int32_t giga_os_route_process_to_endpoint(uint32_t pid, const wchar_t *ep_id) {
         }
         HRESULT hr1 = fac->lpVtbl->SetPersistedDefaultAudioEndpoint(fac, pid, eRender, eConsole, hdev);
         HRESULT hr2 = fac->lpVtbl->SetPersistedDefaultAudioEndpoint(fac, pid, eRender, eMultimedia, hdev);
+        HRESULT hr3 = fac->lpVtbl->SetPersistedDefaultAudioEndpoint(fac, pid, eRender, eCommunications, hdev);
         if (hdev) g_pWindowsDeleteString(hdev);
         fac->lpVtbl->Release(fac);
-        if (SUCCEEDED(hr1) || SUCCEEDED(hr2)) {
+        if (SUCCEEDED(hr1) || SUCCEEDED(hr2) || SUCCEEDED(hr3)) {
             ok = 1;
             EnterCriticalSection(&g_route_cs);
             if (has_ep) {
-                int exists = 0;
+                int slot = -1;
                 for (int i = 0; i < g_routed_count; i++) {
-                    if (g_routed_pids[i] == pid) { exists = 1; break; }
+                    if (g_routed_pids[i] == pid) { slot = i; break; }
                 }
-                if (!exists && g_routed_count < GIGA_MAX_ROUTED_PIDS) {
-                    g_routed_pids[g_routed_count++] = pid;
+                if (slot < 0 && g_routed_count < GIGA_MAX_ROUTED_PIDS) {
+                    slot = g_routed_count++;
+                    g_routed_pids[slot] = pid;
+                }
+                if (slot >= 0) {
+                    wcsncpy(g_routed_eps[slot], ep_id, BSS_MAX_ID_STR - 1);
+                    g_routed_eps[slot][BSS_MAX_ID_STR - 1] = L'\0';
                 }
             } else {
                 for (int i = 0; i < g_routed_count; i++) {
                     if (g_routed_pids[i] == pid) {
-                        g_routed_pids[i] = g_routed_pids[g_routed_count - 1];
+                        int last = g_routed_count - 1;
+                        g_routed_pids[i] = g_routed_pids[last];
+                        wcsncpy(g_routed_eps[i], g_routed_eps[last], BSS_MAX_ID_STR - 1);
+                        g_routed_eps[i][BSS_MAX_ID_STR - 1] = L'\0';
                         g_routed_count--;
                         break;
                     }
@@ -725,6 +757,7 @@ int32_t giga_os_restore_all_routes(void) {
             uint32_t pid = pids_copy[i];
             fac->lpVtbl->SetPersistedDefaultAudioEndpoint(fac, pid, eRender, eConsole, NULL);
             fac->lpVtbl->SetPersistedDefaultAudioEndpoint(fac, pid, eRender, eMultimedia, NULL);
+            fac->lpVtbl->SetPersistedDefaultAudioEndpoint(fac, pid, eRender, eCommunications, NULL);
         }
         fac->lpVtbl->Release(fac);
         ok = 1;

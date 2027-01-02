@@ -547,3 +547,14 @@ test "parity UI views (MiniMixer, MixEditor, MonitorPicker, 5-tab Settings, Stud
         assert w_s.slab.shown.find(ui.key("root")) is .Some(_)
     }
 }
+
+test "fmt_1dp and round_vu format telemetry cleanly and snap VU micro-jitter" {
+    assert fmt_1dp(0.0) == "0.0"
+    assert fmt_1dp(1.4639796) == "1.5"
+    assert fmt_1dp(2.04) == "2.0"
+    assert fmt_1dp(-0.5) == "0.0"
+    assert round_vu(0.01) == 0.0
+    assert giga_core.abs_f32(round_vu(0.502) - 0.5) < 1.0e-5
+    assert giga_core.abs_f32(round_vu(0.509) - 0.5) < 1.0e-5
+    assert giga_core.abs_f32(round_vu(1.25) - 1.0) < 1.0e-5
+}
